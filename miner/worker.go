@@ -54,6 +54,7 @@ type environment struct {
 	gasPool  *core.GasPool  // available gas used to pack transactions
 	coinbase common.Address
 	evm      *vm.EVM
+	reads    *core.BlockBuildChainContext
 
 	header   *types.Header
 	txs      []*types.Transaction
@@ -96,7 +97,7 @@ type generateParams struct {
 }
 
 // SYSCOIN generates a sealing block based on the given parameters.
-func (miner *Miner) GenerateWorkSyscoin(coinbase common.Address, random common.Hash) *types.Block {
+func (miner *Miner) GenerateWorkSyscoin(coinbase common.Address, random common.Hash) (*types.Block, error) {
 	result := miner.generateWork(&generateParams{
 		timestamp:   uint64(time.Now().Unix()),
 		forceTime:   true,
@@ -106,7 +107,7 @@ func (miner *Miner) GenerateWorkSyscoin(coinbase common.Address, random common.H
 		beaconRoot:  nil,
 		noTxs:       false,
 	}, false)
-	return result.block
+	return result.block, result.err
 }
 
 // generateWork generates a sealing block based on the given parameters.
@@ -125,7 +126,12 @@ func (miner *Miner) generateWork(params *generateParams, witness bool) *newPaylo
 		err := miner.fillTransactions(interrupt, work)
 		if errors.Is(err, errBlockInterruptedByTimeout) {
 			log.Warn("Block building is interrupted", "allowance", common.PrettyDuration(miner.config.Recommit))
+		} else if err != nil {
+			return &newPayloadResult{err: err}
 		}
+	}
+	if err := work.executionError(); err != nil {
+		return &newPayloadResult{err: err}
 	}
 
 	body := types.Body{Transactions: work.txs, Withdrawals: params.withdrawals}
@@ -155,9 +161,15 @@ func (miner *Miner) generateWork(params *generateParams, witness bool) *newPaylo
 		reqHash := types.CalcRequestsHash(requests)
 		work.header.RequestsHash = &reqHash
 	}
+	if err := work.executionError(); err != nil {
+		return &newPayloadResult{err: err}
+	}
 
 	block, err := miner.engine.FinalizeAndAssemble(miner.chain, work.header, work.state, &body, work.receipts)
 	if err != nil {
+		return &newPayloadResult{err: err}
+	}
+	if err := work.executionError(); err != nil {
 		return &newPayloadResult{err: err}
 	}
 	return &newPayloadResult{
@@ -269,6 +281,12 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 		}
 		state.StartPrefetcher("miner", bundle)
 	}
+	var chainContext core.ChainContext = miner.chain
+	var reads *core.BlockBuildChainContext
+	if miner.chainConfig.IsSyscoin(header.Number) {
+		reads = core.NewBlockBuildChainContext(miner.chain)
+		chainContext = reads
+	}
 	// Note the passed coinbase may be different with header.Coinbase.
 	return &environment{
 		signer:   types.MakeSigner(miner.chainConfig, header.Number, header.Time),
@@ -276,8 +294,16 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 		coinbase: coinbase,
 		header:   header,
 		witness:  state.Witness(),
-		evm:      vm.NewEVM(core.NewEVMBlockContext(header, miner.chain, &coinbase), state, miner.chainConfig, vm.Config{}),
+		reads:    reads,
+		evm:      vm.NewEVM(core.NewEVMBlockContext(header, chainContext, &coinbase), state, miner.chainConfig, vm.Config{}),
 	}, nil
+}
+
+func (env *environment) executionError() error {
+	if env.reads != nil && env.reads.Error() != nil {
+		return env.reads.Error()
+	}
+	return env.state.Error()
 }
 
 func (miner *Miner) commitTransaction(env *environment, tx *types.Transaction) error {
@@ -330,6 +356,9 @@ func (miner *Miner) applyTransaction(env *environment, tx *types.Transaction) (*
 	if err != nil {
 		env.state.RevertToSnapshot(snap)
 		env.gasPool.SetGas(gp)
+	}
+	if failure := env.executionError(); failure != nil {
+		return nil, failure
 	}
 	return receipt, err
 }
@@ -423,6 +452,9 @@ func (miner *Miner) commitTransactions(env *environment, plainTxs, blobTxs *tran
 		env.state.SetTxContext(tx.Hash(), env.tcount)
 
 		err := miner.commitTransaction(env, tx)
+		if failure := env.executionError(); failure != nil {
+			return failure
+		}
 		switch {
 		case errors.Is(err, core.ErrNonceTooLow):
 			// New head notification data race between the transaction pool and miner, shift

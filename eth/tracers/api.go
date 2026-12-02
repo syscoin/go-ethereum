@@ -115,6 +115,15 @@ func (api *API) chainContext(ctx context.Context) core.ChainContext {
 	return ethapi.NewChainContext(ctx, api.backend)
 }
 
+func traceExecutionReadError(blockContext vm.BlockContext, statedb *state.StateDB) error {
+	if blockContext.MetadataReadError != nil {
+		if err := blockContext.MetadataReadError(); err != nil {
+			return err
+		}
+	}
+	return statedb.Error()
+}
+
 // SYSCOIN
 func (api *API) ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error) {
 	sysBlockHash, err := api.backend.ReadSYSHash(ctx, number)
@@ -465,6 +474,10 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			if api.backend.ChainConfig().IsPrague(next.Number(), next.Time()) {
 				core.ProcessParentBlockHash(next.ParentHash(), evm)
 			}
+			if err := traceExecutionReadError(context, statedb); err != nil {
+				failed = err
+				break
+			}
 			// Clean out any pending release functions of trace state. Note this
 			// step must be done after constructing tracing state, because the
 			// tracing state of block next depends on the parent state and construction
@@ -676,8 +689,12 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		}
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		statedb.SetTxContext(tx.Hash(), i)
-		if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit)); err != nil {
-			log.Warn("Tracing intermediate roots did not complete", "txindex", i, "txhash", tx.Hash(), "err", err)
+		_, applyErr := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
+		if err := traceExecutionReadError(vmctx, statedb); err != nil {
+			return nil, err
+		}
+		if applyErr != nil {
+			log.Warn("Tracing intermediate roots did not complete", "txindex", i, "txhash", tx.Hash(), "err", applyErr)
 			// We intentionally don't return the error here: if we do, then the RPC server will not
 			// return the roots. Most likely, the caller already knows that a certain transaction fails to
 			// be included, but still want the intermediate roots that led to that point.
@@ -855,6 +872,10 @@ txloop:
 			failed = err
 			break txloop
 		}
+		if err := traceExecutionReadError(blockCtx, statedb); err != nil {
+			failed = err
+			break txloop
+		}
 		// Finalize the state so any modifications are written to the trie
 		// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
 		statedb.Finalise(evm.ChainConfig().IsEIP158(block.Number()))
@@ -969,6 +990,9 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 			vmConf.Tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
 		}
 		vmRet, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
+		if fault := traceExecutionReadError(vmctx, statedb); fault != nil {
+			return dumps, fault
+		}
 		if vmConf.Tracer.OnTxEnd != nil {
 			vmConf.Tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.UsedGas}, err)
 		}
@@ -1199,6 +1223,9 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	// Call Prepare to clear out the statedb access list
 	statedb.SetTxContext(txctx.TxHash, txctx.TxIndex)
 	_, err = core.ApplyTransactionWithEVM(message, new(core.GasPool).AddGas(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, tx, &usedGas, evm)
+	if fault := traceExecutionReadError(vmctx, statedb); fault != nil {
+		return nil, fault
+	}
 	if err != nil {
 		return nil, fmt.Errorf("tracing failed: %w", err)
 	}

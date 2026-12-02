@@ -69,6 +69,7 @@ type BlockContext struct {
 	BTCCheckpointHashByIndex BTCCheckpointHashByIndexFunc
 	ReadDataHash             ReadDataHashFunc
 	GetNEVMAddress           GetNEVMAddressFunc
+	MetadataReadError        func() error
 	// Block information
 	Coinbase    common.Address // Provides information for COINBASE
 	GasLimit    uint64         // Provides information for GASLIMIT

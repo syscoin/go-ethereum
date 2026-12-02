@@ -188,7 +188,7 @@ func TestDataHashIndexBoundedHistoryFailsClosed(t *testing.T) {
 	if err := writeDataHashesRecord(db, 1, []*common.Hash{old}); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeDataHashIndexState(db, dataHashIndexState{head: 2 * DataBlockLimit}); err != nil {
+	if err := writeDataHashIndexState(db, dataHashIndexState{head: 2 * DataBlockLimit, completeFloor: 2*DataBlockLimit + 1}); err != nil {
 		t.Fatal(err)
 	}
 	WriteDataHashes(db, db, 2*DataBlockLimit+1, nil)
@@ -202,6 +202,90 @@ func TestDataHashIndexBoundedHistoryFailsClosed(t *testing.T) {
 	batch := db.NewBatch()
 	if err := RebuildDataHashIndex(batch, db, DataBlockLimit); err == nil {
 		t.Fatal("deep rewind rebuilt from unavailable history")
+	}
+}
+
+func TestDataHashIndexDetectsMissingCompleteJournal(t *testing.T) {
+	db := NewMemoryDatabase()
+	t.Cleanup(func() { db.Close() })
+	if err := EnsureDataHashIndex(db, 0); err != nil {
+		t.Fatal(err)
+	}
+	hash := testDataHash(0x73)
+	WriteDataHashes(db, db, 1, nil)
+	WriteDataHashes(db, db, 2, []*common.Hash{hash})
+	for _, number := range []uint64{1, 2} {
+		journal, err := db.Get(dataHashesKey(number))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Delete(dataHashesKey(number)); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsureDataHashIndex(db, 2); err == nil {
+			t.Fatalf("missing complete journal at height %d was treated as empty", number)
+		}
+		if err := db.Put(dataHashesKey(number), journal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := EnsureDataHashIndex(db, 2); err != nil {
+		t.Fatalf("complete journals did not rebuild: %v", err)
+	}
+}
+
+func TestDataHashIndexCompleteFloorAfterRewind(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	if err := writeDataHashIndexState(db, dataHashIndexState{head: 10, completeFloor: 11}); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDataHashIndex(db, 3); err != nil {
+		t.Fatal(err)
+	}
+	state, _, err := readDataHashIndexState(db)
+	if err != nil || state.completeFloor != 4 {
+		t.Fatalf("rewound journal floor = %d, err = %v", state.completeFloor, err)
+	}
+	data, err := db.Get(dataHashIndexStateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.BigEndian.PutUint64(data[17:25], 10)
+	if err := db.Put(dataHashIndexStateKey, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDataHashIndex(db, 3); err == nil {
+		t.Fatal("accepted a journal floor beyond the next canonical height")
+	}
+}
+
+func TestDataHashIndexUpgradeRequiresCompleteNewHeights(t *testing.T) {
+	db := NewMemoryDatabase()
+	t.Cleanup(func() { db.Close() })
+	hash := testDataHash(0x74)
+	if err := writeDataHashesRecord(db, 2, []*common.Hash{hash}); err != nil {
+		t.Fatal(err)
+	}
+	var legacy [17]byte
+	legacy[0] = 1
+	binary.BigEndian.PutUint64(legacy[1:9], 2)
+	if err := db.Put(dataHashIndexStateKey, legacy[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDataHashIndex(db, 2); err != nil {
+		t.Fatalf("sparse historical journal did not migrate: %v", err)
+	}
+	state, _, err := readDataHashIndexState(db)
+	if err != nil || state.completeFloor != 3 {
+		t.Fatalf("complete-journal floor = %d, err=%v", state.completeFloor, err)
+	}
+	WriteDataHashes(db, db, 3, nil)
+	if err := db.Delete(dataHashesKey(3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDataHashIndex(db, 3); err == nil {
+		t.Fatal("missing post-migration empty journal was accepted")
 	}
 }
 

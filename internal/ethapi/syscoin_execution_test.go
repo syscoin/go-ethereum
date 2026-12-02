@@ -26,6 +26,7 @@ type syscoinExecutionBackend struct {
 	generation, begins, checks, metadataReads int
 	changeAfterSelection, changeDuringReads   bool
 	selectionError                            error
+	readError                                 error
 }
 
 func (b *syscoinExecutionBackend) BeginSyscoinMetadataRead() func() error {
@@ -53,10 +54,50 @@ func (b *syscoinExecutionBackend) StateAndHeaderByNumberOrHash(ctx context.Conte
 
 func (b *syscoinExecutionBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
 	b.metadataReads++
+	if b.readError != nil {
+		return nil, b.readError
+	}
 	if b.changeDuringReads && b.metadataReads == 2 {
 		b.generation++
 	}
 	return b.testBackend.ReadDataHash(ctx, hash)
+}
+
+func TestSyscoinExecutionReadFailureDoesNotReturnAResult(t *testing.T) {
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
+	contract := common.HexToAddress("0x7777")
+	genesis := &core.Genesis{
+		Config: &config, BaseFee: big.NewInt(params.InitialBaseFee), GasLimit: 5_000_000,
+		Alloc: types.GenesisAlloc{
+			contract: {Code: common.FromHex("6112346000526020600060206000606361fffffa5060206000f3")},
+		},
+	}
+	base := newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)
+	t.Cleanup(func() { base.chain.Stop(); base.db.Close(); base.accman.Close() })
+	wantErr := errors.New("local DA metadata unavailable")
+	backend := &syscoinExecutionBackend{testBackend: base, readError: wantErr}
+	gas := hexutil.Uint64(1_000_000)
+	args := TransactionArgs{From: &base.acc.Address, To: &contract, Gas: &gas}
+	number := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	for _, entry := range []string{"call", "estimate", "accesslist", "simulate"} {
+		t.Run(entry, func(t *testing.T) {
+			var err error
+			switch entry {
+			case "call":
+				_, err = DoCall(context.Background(), backend, args, number, nil, nil, 0, uint64(gas))
+			case "estimate":
+				_, err = DoEstimateGas(context.Background(), backend, args, number, nil, nil, uint64(gas))
+			case "accesslist":
+				_, _, _, err = AccessList(context.Background(), backend, number, args, nil)
+			case "simulate":
+				_, err = NewBlockChainAPI(backend).SimulateV1(context.Background(), simOpts{BlockStateCalls: []simBlock{{Calls: []TransactionArgs{args}}}}, &number)
+			}
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("execution returned %v, want metadata failure", err)
+			}
+		})
+	}
 }
 
 func (b *syscoinExecutionBackend) GetEVM(ctx context.Context, statedb *state.StateDB, header *types.Header, config *vm.Config, blockContext *vm.BlockContext) *vm.EVM {

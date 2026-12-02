@@ -20,6 +20,18 @@ type executionChainContext struct {
 	err error
 }
 
+// BlockBuildChainContext records metadata failures while constructing a
+// template, just as executionChainContext does when importing a block.
+type BlockBuildChainContext struct {
+	*executionChainContext
+}
+
+func NewBlockBuildChainContext(chain *BlockChain) *BlockBuildChainContext {
+	return &BlockBuildChainContext{&executionChainContext{HeaderChain: chain.hc}}
+}
+
+func (c *BlockBuildChainContext) Error() error { return c.err }
+
 func (c *executionChainContext) fail(err error) {
 	if c.err == nil && err != nil {
 		c.err = fmt.Errorf("execution chain read: %w", err)

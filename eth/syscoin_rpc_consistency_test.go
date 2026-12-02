@@ -220,6 +220,41 @@ func TestSyscoinRPCCanonicalChangeInvalidatesCall(t *testing.T) {
 	}
 }
 
+func TestSyscoinRPCBackendReturnsLocalMetadataReadError(t *testing.T) {
+	f := newSyscoinRPCFixture(t, rawdb.HashScheme, "disconnect")
+	wantErr := errors.New("local metadata storage unavailable")
+	for _, test := range []struct {
+		name string
+		key  []byte
+		read func() error
+	}{
+		{"data hash", append([]byte{'w'}, f.da.Bytes()...), func() error {
+			_, err := f.backend.ReadDataHash(context.Background(), f.da)
+			return err
+		}},
+		{"address", append([]byte("nevm-address-"), f.address.Bytes()...), func() error {
+			_, err := f.backend.GetNEVMAddress(context.Background(), f.address)
+			return err
+		}},
+		{"BTC last index", []byte("btcchk-last"), func() error {
+			_, err := f.backend.ReadBTCCheckpointLastIndex(context.Background())
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f.db.readMu.Lock()
+			f.db.readKey, f.db.readErr = test.key, wantErr
+			f.db.readMu.Unlock()
+			if err := test.read(); !errors.Is(err, wantErr) {
+				t.Fatalf("metadata read returned %v, want storage error", err)
+			}
+			f.db.readMu.Lock()
+			f.db.readKey, f.db.readErr = nil, nil
+			f.db.readMu.Unlock()
+		})
+	}
+}
+
 // Begin must not capture an apparently stable generation between durable commit
 // and publication of the matching cache/head. Existing atomic-write tests inspect
 // this exact boundary; the callback cannot call a read scope synchronously because

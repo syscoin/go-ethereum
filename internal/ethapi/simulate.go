@@ -216,7 +216,8 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		}
 		header.ExcessBlobGas = &excess
 	}
-	blockContext := core.NewEVMBlockContext(header, sim.newSimulatedChainContext(ctx, headers), nil)
+	chainContext := sim.newSimulatedChainContext(ctx, headers)
+	blockContext := core.NewEVMBlockContext(header, chainContext, nil)
 	if block.BlockOverrides.BlobBaseFee != nil {
 		blockContext.BlobBaseFee = block.BlockOverrides.BlobBaseFee.ToInt()
 	}
@@ -271,6 +272,12 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		// EoA check is always skipped, even in validation mode.
 		msg := call.ToMessage(header.BaseFee, !sim.validate, true)
 		result, err := applyMessageWithEVM(ctx, evm, msg, timeout, sim.gp)
+		if readErr := chainContext.Error(); readErr != nil {
+			return nil, nil, readErr
+		}
+		if stateErr := sim.state.Error(); stateErr != nil {
+			return nil, nil, stateErr
+		}
 		if err != nil {
 			txErr := txValidationError(err)
 			return nil, nil, txErr
@@ -333,6 +340,12 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	b, err := sim.b.Engine().FinalizeAndAssemble(chainHeadReader, header, sim.state, blockBody, receipts)
 	if err != nil {
 		return nil, nil, err
+	}
+	if readErr := chainContext.Error(); readErr != nil {
+		return nil, nil, readErr
+	}
+	if stateErr := sim.state.Error(); stateErr != nil {
+		return nil, nil, stateErr
 	}
 	repairLogs(callResults, b.Hash())
 	return b, callResults, nil

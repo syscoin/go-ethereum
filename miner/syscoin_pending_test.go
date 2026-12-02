@@ -5,6 +5,7 @@ package miner
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/syscoin/syscoinwire/syscoin/wire"
@@ -27,6 +29,53 @@ import (
 type syscoinPendingTestDB struct{ ethdb.Database }
 
 func (*syscoinPendingTestDB) SyncKeyValue() error { return nil }
+
+type syscoinPendingReadFaultDB struct {
+	*syscoinPendingTestDB
+	key []byte
+	err error
+}
+
+func (db *syscoinPendingReadFaultDB) Get(key []byte) ([]byte, error) {
+	if db.err != nil && bytes.Equal(key, db.key) {
+		return nil, db.err
+	}
+	return db.Database.Get(key)
+}
+
+func TestSyscoinTemplateReadFailureIsNotPublished(t *testing.T) {
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
+	engine := ethash.NewFaker()
+	db := &syscoinPendingReadFaultDB{syscoinPendingTestDB: &syscoinPendingTestDB{Database: rawdb.NewMemoryDatabase()}}
+	backend := newTestWorkerBackend(t, &config, engine, db, 0)
+	t.Cleanup(func() { backend.txPool.Close(); backend.chain.Stop(); db.Close() })
+	hash := common.HexToHash("0x1234")
+	to := common.BytesToAddress([]byte{0x63})
+	tx := types.MustSignNewTx(testBankKey, types.MakeSigner(&config, big.NewInt(1), 0), &types.LegacyTx{
+		Nonce: 0, To: &to, Gas: 100_000, GasPrice: big.NewInt(params.InitialBaseFee * 2), Data: hash.Bytes(),
+	})
+	if errs := backend.txPool.Add([]*types.Transaction{tx}, true); len(errs) != 1 || errs[0] != nil {
+		t.Fatalf("pending precompile transaction: %v", errs)
+	}
+	miner := New(backend, testConfig, engine)
+	block, err := miner.GenerateWorkSyscoin(testBankAddress, crypto.Keccak256Hash([]byte("template")))
+	if err != nil || block == nil || len(block.Transactions()) != 1 {
+		t.Fatalf("ordinary template: block=%v err=%v", block, err)
+	}
+	wantErr := errors.New("local DA index read unavailable")
+	db.key, db.err = append([]byte{'w'}, hash.Bytes()...), wantErr
+	if block, err = miner.GenerateWorkSyscoin(testBankAddress, crypto.Keccak256Hash([]byte("template"))); block != nil || !errors.Is(err, wantErr) {
+		t.Fatalf("failed read produced template=%v err=%v", block, err)
+	}
+	if pending, _, _ := miner.Pending(); pending != nil {
+		t.Fatal("failed metadata read produced pending block")
+	}
+	db.err = nil
+	if block, err = miner.GenerateWorkSyscoin(testBankAddress, crypto.Keccak256Hash([]byte("template"))); err != nil || block == nil {
+		t.Fatalf("template did not recover after storage read resumed: %v", err)
+	}
+}
 
 // Pause only the miner's engine after assembly. Canonical import uses the
 // underlying engine and must be able to publish while pending work is paused.

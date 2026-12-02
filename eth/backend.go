@@ -366,10 +366,13 @@ func (s *Ethereum) CreateBlock() (*types.Block, error) {
 		return nil, err
 	}
 
-	block := s.miner.GenerateWorkSyscoin(
+	block, err := s.miner.GenerateWorkSyscoin(
 		s.config.Miner.Etherbase,
 		crypto.Keccak256Hash([]byte{123}),
 	)
+	if err != nil {
+		return nil, err
+	}
 	if block == nil {
 		return nil, errors.New("template assembly returned no block")
 	}

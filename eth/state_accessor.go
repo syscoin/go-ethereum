@@ -238,7 +238,13 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	// Match StateProcessor.Process hard-fork mutations before replaying txs.
 	misc.ApplyBlockHardForks(eth.blockchain.Config(), block.Number(), statedb)
 	// Insert parent beacon block root in the state as per EIP-4788.
-	context := core.NewEVMBlockContext(block.Header(), eth.blockchain, nil)
+	var chainContext core.ChainContext = eth.blockchain
+	var reads *core.BlockBuildChainContext
+	if eth.blockchain.Config().IsSyscoin(block.Number()) {
+		reads = core.NewBlockBuildChainContext(eth.blockchain)
+		chainContext = reads
+	}
+	context := core.NewEVMBlockContext(block.Header(), chainContext, nil)
 	evm := vm.NewEVM(context, statedb, eth.blockchain.Config(), vm.Config{})
 	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
 		core.ProcessBeaconBlockRoot(*beaconRoot, evm)
@@ -246,6 +252,14 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	// If prague hardfork, insert parent block hash in the state as per EIP-2935.
 	if eth.blockchain.Config().IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
+	}
+	if reads != nil && reads.Error() != nil {
+		release()
+		return nil, vm.BlockContext{}, nil, nil, reads.Error()
+	}
+	if stateErr := statedb.Error(); stateErr != nil {
+		release()
+		return nil, vm.BlockContext{}, nil, nil, stateErr
 	}
 	if txIndex == 0 && len(block.Transactions()) == 0 {
 		return nil, vm.BlockContext{}, statedb, release, nil
@@ -262,7 +276,16 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 		// Not yet the searched for transaction, execute on top of the current state
 		statedb.SetTxContext(tx.Hash(), idx)
 		if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
+			release()
 			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
+		}
+		if reads != nil && reads.Error() != nil {
+			release()
+			return nil, vm.BlockContext{}, nil, nil, reads.Error()
+		}
+		if stateErr := statedb.Error(); stateErr != nil {
+			release()
+			return nil, vm.BlockContext{}, nil, nil, stateErr
 		}
 		// Ensure any modifications are committed to the state
 		// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
