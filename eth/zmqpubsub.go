@@ -76,6 +76,8 @@ func (zmq *ZMQRep) handleNEVMComms(command string) string {
 		return text
 	}
 	switch command {
+	case "\x0fconnect-pair-v1":
+		return "connect-pair-v1"
 	case "\x0aconnect-v1":
 		return "connect-v1"
 	case "\x0apayload-v1":
@@ -179,9 +181,14 @@ func (zmq *ZMQRep) InitZMQListener() error {
 					if err := zmq.rep.SendMulti(msgSend); err != nil {
 						log.Error("ZMQ send error", "topic", strTopic, "err", err)
 					}
-				} else if strTopic == "nevmconnect" {
-					result := zmq.handleNEVMConnect(msg.Frames[1])
-					msgSend := zmq4.NewMsgFrom([]byte("nevmconnect"), []byte(result))
+				} else if strTopic == "nevmconnect" || strTopic == "nevmconnectpair" {
+					var result string
+					if strTopic == "nevmconnectpair" {
+						result = zmq.handleNEVMConnectPair(msg.Frames[1])
+					} else {
+						result = zmq.handleNEVMConnect(msg.Frames[1])
+					}
+					msgSend := zmq4.NewMsgFrom([]byte(strTopic), []byte(result))
 					if err := zmq.rep.SendMulti(msgSend); err != nil {
 						log.Error("ZMQ send error", "topic", strTopic, "err", err)
 					}

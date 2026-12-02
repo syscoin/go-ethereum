@@ -6,6 +6,7 @@ package eth
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -139,9 +140,11 @@ func TestNEVMConnectWireContract(t *testing.T) {
 	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, nil)
 	defer genDB.Close()
 	reply := nevmConnectTestReply(t, eth)
-	for _, command := range []string{"\x0aconnect-v1", "\x0apayload-v1", "connect-v1", "payload-v1", "\x09connect-v1", "\x09payload-v1", "\x0aconnect-v1\x00", "\x0apayload-v1\x00", "\x06status", "\x04ping"} {
+	for _, command := range []string{"\x0fconnect-pair-v1", "connect-pair-v1", "\x0econnect-pair-v1", "\x0fconnect-pair-v1\x00", "\x0aconnect-v1", "\x0apayload-v1", "connect-v1", "payload-v1", "\x09connect-v1", "\x09payload-v1", "\x0aconnect-v1\x00", "\x0apayload-v1\x00", "\x06status", "\x04ping"} {
 		want := "ack"
-		if command == "\x0aconnect-v1" {
+		if command == "\x0fconnect-pair-v1" {
+			want = "connect-pair-v1"
+		} else if command == "\x0aconnect-v1" {
 			want = "connect-v1"
 		} else if command == "\x0apayload-v1" {
 			want = "payload-v1"
@@ -297,5 +300,134 @@ func TestNEVMConnectStorageFailureWireRetry(t *testing.T) {
 	}
 	if chain.CurrentBlock().Hash() != pair.Block.Hash() || !bytes.Equal(chain.ReadSYSHash(1), []byte(pair.Sysblockhash)) {
 		t.Fatal("same candidate retry failed to commit its exact pair")
+	}
+}
+
+func nevmTestPositionedPayload(number uint64, parent common.Hash, body []byte) []byte {
+	payload := binary.LittleEndian.AppendUint64(nil, number)
+	payload = append(payload, parent[:]...)
+	return append(payload, body...)
+}
+
+func TestNEVMConnectPairWire(t *testing.T) {
+	eth, genesis, engine := newNEVMPairTestEthereum(t, false)
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 3, nil)
+	defer genDB.Close()
+	reply := nevmConnectTestReply(t, eth)
+	zero := common.Hash{}
+	sys1, sys2, sys3 := common.HexToHash("0xa123"), common.HexToHash("0xb456"), common.HexToHash("0xc789")
+	candidate := func(i int, sys common.Hash) []byte {
+		return nevmConnectTestPayload(t, makeNEVMConnect(blocks[i], sys.Bytes()))
+	}
+	check := func(number uint64, parent common.Hash, body []byte, expected string) {
+		t.Helper()
+		got := reply("nevmconnectpair", nevmTestPositionedPayload(number, parent, body))
+		if !strings.HasPrefix(got, expected) {
+			t.Fatalf("position #%d parent %x: got %q want %q", number, parent, got, expected)
+		}
+	}
+	first := candidate(0, sys1)
+	if got := reply("nevmconnectpair", make([]byte, 39)); !strings.HasPrefix(got, "error:") {
+		t.Fatalf("short pair prefix: %q", got)
+	}
+	// A restarted Geth at genesis can build a locally valid EVM #1. It cannot
+	// accept it as Core's seventh execution block, even with zero child SYS.
+	check(7, sys3, first, "error:")
+	check(7, sys3, candidate(0, zero), "error:")
+	check(1, sys3, first, "error:")
+	check(1, zero, candidate(1, sys2), "error:")
+	check(0, zero, first, "error:")
+	if len(eth.blockConnectBuffer) != 0 || eth.timeLastBlock != 0 || eth.blockchain.CurrentBlock().Number.Uint64() != 0 {
+		t.Fatal("mismatched requests changed the head, buffer or timestamp")
+	}
+	check(1, zero, candidate(0, zero), "connected")
+	check(1, zero, first, "connected")
+	check(1, zero, first, "connected")
+	second := candidate(1, sys2)
+	check(2, zero, second, "error:")
+	check(2, sys3, second, "error:")
+	check(2, sys1, second, "connected")
+	check(2, sys3, second, "error:")
+	check(2, sys1, second, "connected")
+	if len(eth.blockConnectBuffer) != 2 {
+		t.Fatal("buffer did not retain exactly the two admitted pairs")
+	}
+	if err := eth.flushBufferedBlocks(); err != nil {
+		t.Fatal(err)
+	}
+	check(2, sys3, second, "error:")
+	check(2, sys1, second, "connected")
+	third := candidate(2, sys3)
+	check(3, sys1, third, "error:")
+	check(3, sys2, third, "connected")
+	// Retrying the lone buffered tip must find its parent on disk.
+	check(3, sys1, third, "error:")
+	check(3, sys2, third, "connected")
+	if len(eth.blockConnectBuffer) != 1 || !bytes.Equal(eth.blockchain.ReadSYSHash(2), sys2[:]) {
+		t.Fatal("guarded retry changed the persisted predecessor or buffer")
+	}
+}
+
+func TestNEVMConnectPairGuardsPayloadClassification(t *testing.T) {
+	eth, genesis, engine := newNEVMPairTestEthereum(t, true)
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, nil)
+	defer genDB.Close()
+	reply := nevmConnectTestReply(t, eth)
+	pair := makeNEVMConnect(blocks[0], common.HexToHash("0x123456").Bytes())
+	var payload wire.NEVMBlockWire
+	if err := payload.Deserialize(bytes.NewReader(nevmConnectTestPayload(t, pair))); err != nil {
+		t.Fatal(err)
+	}
+	payload.NEVMBlockData = []byte{0xff}
+	var buf bytes.Buffer
+	if err := payload.Serialize(&buf); err != nil {
+		t.Fatal(err)
+	}
+	// The same bad body has a classified error only at Core's correct prefix.
+	for _, number := range []uint64{1, 7} {
+		want := nevmPayloadTestReply(t, buf.Bytes())
+		if number == 7 {
+			want = "error:"
+		}
+		got := reply("nevmconnectpair", nevmTestPositionedPayload(number, common.Hash{}, buf.Bytes()))
+		if !strings.HasPrefix(got, want) {
+			t.Fatalf("NEVM #%d: got %q want %q", number, got, want)
+		}
+	}
+}
+
+func TestNEVMConnectPairRechecksBufferedPredecessorAtImport(t *testing.T) {
+	eth, genesis, engine := newNEVMPairTestEthereum(t, false)
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 2, nil)
+	defer genDB.Close()
+	sysA, sysB, child := common.HexToHash("0xa1"), common.HexToHash("0xb1"), common.HexToHash("0xa2")
+	reply := nevmConnectTestReply(t, eth)
+	connect := func(i int, sys, parent common.Hash) {
+		t.Helper()
+		body := nevmConnectTestPayload(t, makeNEVMConnect(blocks[i], sys.Bytes()))
+		if got := reply("nevmconnectpair", nevmTestPositionedPayload(uint64(i+1), parent, body)); got != "connected" {
+			t.Fatalf("connect #%d: %q", i+1, got)
+		}
+	}
+	connect(0, sysA, common.Hash{})
+	if err := eth.flushBufferedBlocks(); err != nil {
+		t.Fatal(err)
+	}
+	connect(1, child, sysA)
+	// Simulate the applied pair changing during the buffering interval, even
+	// though the EVM header, height and state remain identical.
+	if err := eth.blockchain.DisconnectSyscoinBlock(makeNEVMDisconnect(sysA[:])); err != nil {
+		t.Fatal(err)
+	}
+	blocks[0].NevmBlockConnect = makeNEVMConnect(blocks[0], sysB[:])
+	if _, err := eth.blockchain.InsertChain(blocks[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := nevmFlushResult(eth.flushBufferedBlocks()); !strings.HasPrefix(got, "flush-failed:") {
+		t.Fatalf("accepted stale buffered predecessor: %q", got)
+	}
+	if eth.blockchain.CurrentBlock().Number.Uint64() != 1 ||
+		!bytes.Equal(eth.blockchain.ReadSYSHash(1), sysB[:]) || len(eth.blockchain.ReadSYSHash(2)) != 0 {
+		t.Fatal("stale admission changed the replacement branch")
 	}
 }

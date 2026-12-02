@@ -1862,6 +1862,18 @@ func (bc *BlockChain) insertChain(chain types.Blocks, setHead bool, makeWitness 
 		if !setHead || chain[0].NumberU64() != current.Number.Uint64()+1 || chain[0].ParentHash() != current.Hash() {
 			return nil, 0, errors.New("Syscoin imports require a paired canonical extension")
 		}
+		// SYSCOIN: admission may buffer across a rewind. Bind the first guarded
+		// pair to the applied predecessor under chainmu before executing the batch.
+		// Later pairs have their immutable in-batch predecessors.
+		if pair := chain[0].NevmBlockConnect; pair != nil && pair.Position != nil {
+			var parentSYS []byte
+			if current.Number.Sign() > 0 {
+				parentSYS = bc.ReadSYSHash(current.Number.Uint64())
+			}
+			if pair.Position.Number != chain[0].NumberU64() || !pair.Position.MatchesParent(parentSYS) {
+				return nil, 0, errors.New("Core Syscoin predecessor does not match applied NEVM tip")
+			}
+		}
 	}
 
 	if atomic.AddInt32(&bc.blockProcCounter, 1) == 1 {

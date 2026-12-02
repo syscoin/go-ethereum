@@ -266,7 +266,22 @@ func (n *NEVMBlockDisconnect) Deserialize(bytesIn []byte) error {
 	return nil
 }
 
+// NEVMPairPosition binds the live Core request to its expected execution height
+// and previous Syscoin block. It is transient, like the rest of the pairing data.
+type NEVMPairPosition struct {
+	Number        uint64
+	ParentSYSHash common.Hash
+}
+
+func (p *NEVMPairPosition) MatchesParent(hash []byte) bool {
+	if p.Number == 1 {
+		return p.ParentSYSHash == (common.Hash{}) && len(hash) == 0
+	}
+	return p.Number > 1 && p.ParentSYSHash != (common.Hash{}) && bytes.Equal(p.ParentSYSHash[:], hash)
+}
+
 type NEVMBlockConnect struct {
+	Position     *NEVMPairPosition
 	Blockhash    common.Hash
 	Sysblockhash string
 	// BTCPrevHash is the auxpow parent prev-block hash selected by Syscoin chainlocks (from CL receipt).
@@ -287,6 +302,7 @@ func (n *NEVMBlockDisconnect) HasDiff() bool {
 func (n *NEVMBlockConnect) Deserialize(bytesIn []byte) error {
 	// A reused receiver must never retain evidence from an earlier request.
 	n.payload = nil
+	n.Position = nil
 	var NEVMBlockWire wire.NEVMBlockWire
 	r := bytes.NewReader(bytesIn)
 	err := NEVMBlockWire.Deserialize(r)

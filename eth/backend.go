@@ -377,16 +377,17 @@ func (s *Ethereum) CreateBlock() (*types.Block, error) {
 }
 
 func (s *Ethereum) AddBlock(nevmBlockConnectIn *types.NEVMBlockConnect) error {
-	if nevmBlockConnectIn == nil || nevmBlockConnectIn.Block == nil {
+	s.bufferLock.Lock()
+	defer s.bufferLock.Unlock()
+	return s.addBlockLocked(nevmBlockConnectIn, nil)
+}
+
+// SYSCOIN: serialize the predecessor check with admission, flush and disconnect.
+func (s *Ethereum) addBlockLocked(nevmBlockConnectIn *types.NEVMBlockConnect, decodeErr error) error {
+	if nevmBlockConnectIn == nil {
 		return errors.New("addBlock: Empty block")
 	}
 
-	incomingBlockNumber := nevmBlockConnectIn.Block.NumberU64()
-	incomingBlockHash := nevmBlockConnectIn.Block.Hash()
-	incomingParentHash := nevmBlockConnectIn.Block.ParentHash()
-	incomingSysHash := common.BytesToHash([]byte(nevmBlockConnectIn.Sysblockhash))
-
-	s.bufferLock.Lock()
 	bufferLen := len(s.blockConnectBuffer)
 	var lastBlockNumber uint64
 	var lastBlockHash common.Hash
@@ -403,15 +404,53 @@ func (s *Ethereum) AddBlock(nevmBlockConnectIn *types.NEVMBlockConnect) error {
 		lastSysHash = common.BytesToHash([]byte(lastInBatch.Sysblockhash))
 	}
 
+	if position := nevmBlockConnectIn.Position; position != nil {
+		if position.Number == 0 || (position.Number != lastBlockNumber && position.Number != lastBlockNumber+1) {
+			return fmt.Errorf("Core expects NEVM block #%d at local tip #%d", position.Number, lastBlockNumber)
+		}
+		// The last buffered pair may be an exact retry. In that case its
+		// predecessor is one entry earlier, possibly on disk.
+		parentNumber := position.Number - 1
+		var parent []byte
+		if parentNumber > 0 {
+			offset := lastBlockNumber - parentNumber
+			if offset < uint64(bufferLen) {
+				parent = []byte(s.blockConnectBuffer[bufferLen-1-int(offset)].Sysblockhash)
+			} else {
+				parent = s.blockchain.ReadSYSHash(parentNumber)
+			}
+		}
+		if !position.MatchesParent(parent) {
+			return fmt.Errorf("Core Syscoin parent mismatch for NEVM block #%d", position.Number)
+		}
+		if block := nevmBlockConnectIn.Block; block != nil && block.Hash() == nevmBlockConnectIn.Blockhash &&
+			(!block.Number().IsUint64() || block.NumberU64() != position.Number) {
+			return fmt.Errorf("Core expects NEVM block #%d, supplied header has number %v", position.Number, block.Number())
+		}
+		if position.Number == lastBlockNumber && (nevmBlockConnectIn.Blockhash != lastBlockHash ||
+			lastSysHash == (common.Hash{}) || common.BytesToHash([]byte(nevmBlockConnectIn.Sysblockhash)) != lastSysHash) {
+			return errors.New("NEVM block already paired with a different block")
+		}
+	}
+	if decodeErr != nil {
+		return nevmConnectError(decodeErr, nevmBlockConnectIn)
+	}
+	if nevmBlockConnectIn.Block == nil {
+		return errors.New("addBlock: Empty block")
+	}
+
+	incomingBlockNumber := nevmBlockConnectIn.Block.NumberU64()
+	incomingBlockHash := nevmBlockConnectIn.Block.Hash()
+	incomingParentHash := nevmBlockConnectIn.Block.ParentHash()
+	incomingSysHash := common.BytesToHash([]byte(nevmBlockConnectIn.Sysblockhash))
+
 	// Exact idempotent retry of the current tip/buffer pair only.
 	// Zero SYS hash is never an exact retry (including zero==zero on unpaired tips);
 	// it is only for next-candidate validation below.
 	if incomingBlockNumber == lastBlockNumber && incomingBlockHash == lastBlockHash {
 		if incomingSysHash == (common.Hash{}) || lastSysHash == (common.Hash{}) || incomingSysHash != lastSysHash {
-			s.bufferLock.Unlock()
 			return errors.New("NEVM block already paired with a different Syscoin block")
 		}
-		s.bufferLock.Unlock()
 		// Retrying an already-present pair bypasses import validation. Check only
 		// this supplied retry, without replacing the original buffered provenance.
 		if err := core.ValidateNEVMPayload(nevmBlockConnectIn.Block); err != nil {
@@ -420,7 +459,6 @@ func (s *Ethereum) AddBlock(nevmBlockConnectIn *types.NEVMBlockConnect) error {
 		log.Trace("Exact NEVM/Syscoin pair retry, skipping insert", "number", incomingBlockNumber, "hash", incomingBlockHash)
 		return nil
 	}
-	s.bufferLock.Unlock()
 
 	if incomingBlockNumber != lastBlockNumber+1 || incomingParentHash != lastBlockHash {
 		// Includes replaying an older canonical NEVM block: must not return success.
@@ -446,9 +484,6 @@ func (s *Ethereum) AddBlock(nevmBlockConnectIn *types.NEVMBlockConnect) error {
 		return nil
 	}
 
-	// SYSCOIN: admission and its buffering decision share the activation drain lock.
-	s.bufferLock.Lock()
-	defer s.bufferLock.Unlock()
 	s.blockConnectBuffer = append(s.blockConnectBuffer, nevmBlockConnectIn)
 	bufferLen = len(s.blockConnectBuffer)
 
@@ -503,10 +538,7 @@ func (s *Ethereum) flushBufferedBlocksLocked() error {
 	return nil
 }
 
-func (s *Ethereum) disconnectBufferedBlock(blockHash common.Hash) (bool, error) {
-	s.bufferLock.Lock()
-	defer s.bufferLock.Unlock()
-
+func (s *Ethereum) disconnectBufferedBlockLocked(blockHash common.Hash) (bool, error) {
 	if len(s.blockConnectBuffer) == 0 {
 		// Buffer empty, safely signal caller to proceed with disk rollback
 		log.Info("Buffer empty, block must be disconnected from persisted chain", "hash", blockHash)
@@ -542,9 +574,11 @@ func (s *Ethereum) disconnectBufferedBlock(blockHash common.Hash) (bool, error) 
 
 // deleteBlock reverts the blockchain by one NEVM block
 func (s *Ethereum) DeleteBlock(nevmBlockDisconnect *types.NEVMBlockDisconnect) error {
+	s.bufferLock.Lock()
+	defer s.bufferLock.Unlock()
 	disconnectHash := common.BytesToHash([]byte(nevmBlockDisconnect.Sysblockhash))
 	// Attempt disconnect from buffer first
-	buffered, err := s.disconnectBufferedBlock(disconnectHash)
+	buffered, err := s.disconnectBufferedBlockLocked(disconnectHash)
 	if err != nil {
 		return err
 	}

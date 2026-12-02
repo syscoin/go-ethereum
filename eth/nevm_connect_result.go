@@ -4,6 +4,7 @@
 package eth
 
 import (
+	"encoding/binary"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -97,6 +98,25 @@ func (zmq *ZMQRep) handleNEVMConnect(payload []byte) string {
 		log.Error("addBlockSub AddBlock", "err", err)
 	}
 	return nevmConnectResult(err)
+}
+
+// SYSCOIN: the fixed prefix uses uint64 little endian and the raw serialized
+// Syscoin uint256. The remaining bytes are the original connect format.
+func (zmq *ZMQRep) handleNEVMConnectPair(payload []byte) string {
+	const prefixSize = 8 + common.HashLength
+	if len(payload) < prefixSize {
+		return "error:short NEVM connect pair prefix"
+	}
+	position := types.NEVMPairPosition{
+		Number:        binary.LittleEndian.Uint64(payload[:8]),
+		ParentSYSHash: common.BytesToHash(payload[8:prefixSize]),
+	}
+	var pair types.NEVMBlockConnect
+	decodeErr := pair.Deserialize(payload[prefixSize:])
+	pair.Position = &position
+	zmq.eth.bufferLock.Lock()
+	defer zmq.eth.bufferLock.Unlock()
+	return nevmConnectResult(zmq.eth.addBlockLocked(&pair, decodeErr))
 }
 
 // handleNEVMValidate is a pure recovery check. In particular, a successful reply
