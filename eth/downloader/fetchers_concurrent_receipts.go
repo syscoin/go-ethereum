@@ -89,19 +89,31 @@ func (q *receiptQueue) request(peer *peerConnection, req *fetchRequest, resCh ch
 // fetcher, unpacking the receipt data and delivering it to the downloader's queue.
 // SYSCOIN BEGIN: Adapt upstream receipt delivery for raw payloads and decoded in-process callers.
 func (q *receiptQueue) deliver(peer *peerConnection, packet *eth.Response) (int, error) {
-	hashes := packet.Meta.([]common.Hash) // {receipt hashes}
+	if packet == nil {
+		return q.queue.rejectReceiptDelivery(peer.id)
+	}
+	hashes, ok := packet.Meta.([]common.Hash)
+	if !ok {
+		return q.queue.rejectReceiptDelivery(peer.id)
+	}
 	var count, accepted int
 	var err error
 	switch receipts := packet.Res.(type) {
 	case *eth.ReceiptsRLPResponse:
+		if receipts == nil {
+			return q.queue.rejectReceiptDelivery(peer.id)
+		}
 		count = len(*receipts)
 		accepted, err = q.queue.DeliverReceiptsRLP(peer.id, *receipts, hashes)
 	case *eth.ReceiptsResponse:
 		// In-process callers may already own decoded receipts.
+		if receipts == nil {
+			return q.queue.rejectReceiptDelivery(peer.id)
+		}
 		count = len(*receipts)
 		accepted, err = q.queue.DeliverReceipts(peer.id, *receipts, hashes)
 	default:
-		panic("unexpected receipts response")
+		return q.queue.rejectReceiptDelivery(peer.id)
 	}
 	switch {
 	case err == nil && count == 0:

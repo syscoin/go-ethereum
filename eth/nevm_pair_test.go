@@ -227,6 +227,17 @@ func TestMigratedDataHashDisconnectFailsBeforeHeadMove(t *testing.T) {
 	if err := db.Put(journalKey, journal); err != nil {
 		t.Fatal(err)
 	}
+	// The retained range has been recovered from canonical Core block bodies.
+	// Only the older, expired height remains unavailable to a rollback.
+	journals := db.NewBatch()
+	for n := headNumber - rawdb.DataBlockLimit + 1; n < headNumber; n++ {
+		if err := journals.Put(strconv.AppendUint([]byte("y"), n, 10), []byte{0xc0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := journals.Write(); err != nil {
+		t.Fatal(err)
+	}
 	membershipKey := append([]byte("w"), dataHash[:]...)
 	if err := db.Put(membershipKey, []byte{0}); err != nil {
 		t.Fatal(err)

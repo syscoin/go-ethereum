@@ -5,21 +5,18 @@ one-byte presence entries with reference counts and makes the persisted index,
 not an in-memory cache, authoritative. The membership window remains exactly
 50,001 blocks.
 
-Deploy all block-producing and validating Syscoin NEVM nodes together while
-stopped. Do not run old and new binaries against the same database, perform a
-rolling mixed-version deployment, or downgrade after the new binary writes the
-database. Old code overwrites reference counts with a one-byte sentinel and
-deletes rollback journal entries. No activation height is embedded in this
-patch. Before a live L1 release, protocol operators must choose and validate a
-coordinated historical-index rebuild or add an explicit consensus activation;
-the local regression tests do not authorize an immediate network cutover.
+The PQ cutover resets managed Geth and replays the retained Core blocks. That
+replay creates a journal entry for each execution block, including an empty
+list for a block with no publications. A bootstrap snapshot for the upgraded
+network needs the same complete journal. Use full paired replay when an older
+snapshot or standalone Geth database lacks these entries.
 
-On first startup the node atomically rebuilds membership from the retained
-50,001-block per-height journal. Rewind coverage then grows by one block per
-new canonical block, up to 50,001 blocks. A rewind crossing the pre-upgrade or
-pruned history floor fails closed and requires explicit recovery. The DA index
-alone can reset to genesis; a full metadata rewind must also have address undo
-coverage and usable trie state.
+Startup rebuilds membership from the latest 50,001 blocks and reports the
+first missing non-genesis journal without changing the previous index. The
+retained journal supports up to another 50,001 blocks of rewind history as
+the chain advances. Rewind also requires address undo and usable trie state.
+The cutover rehearsal must use the matching Core and Geth builds. An operator
+rollback to the old binaries requires their matching saved databases.
 
 A paired Core disconnect preflights this history and requires available parent
 state before moving the head. It commits head/canonical/transaction indexes and

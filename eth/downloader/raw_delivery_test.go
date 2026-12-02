@@ -101,3 +101,20 @@ func TestRawReceiptDelivery(t *testing.T) {
 		t.Fatalf("valid raw receipts: accepted %d, error %v", accepted, err)
 	}
 }
+
+func TestIncompleteDeliveriesReleaseReservation(t *testing.T) {
+	body, _ := newRawDeliveryQueue(t, false, true)
+	if n, err := body.DeliverBodiesRLP("raw-peer", nil, nil); n != 0 || err != errInvalidBody {
+		t.Fatalf("body result %d, %v", n, err)
+	}
+	if req, _, _ := body.ReserveBodies(dummyPeer("next-peer"), 1); req == nil {
+		t.Fatal("body was not returned to the queue")
+	}
+	receipts, _ := newRawDeliveryQueue(t, true, true)
+	if n, err := receipts.DeliverReceiptsRLP("raw-peer", eth.ReceiptsRLPResponse{rlp.RawValue{0xc0}}, nil); n != 0 || err != errInvalidReceipt {
+		t.Fatalf("receipt result %d, %v", n, err)
+	}
+	if req, _, _ := receipts.ReserveReceipts(dummyPeer("next-peer"), 1); req == nil {
+		t.Fatal("receipts were not returned to the queue")
+	}
+}

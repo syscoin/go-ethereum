@@ -89,20 +89,37 @@ func (q *bodyQueue) request(peer *peerConnection, req *fetchRequest, resCh chan 
 // fetcher, unpacking the body data and delivering it to the downloader's queue.
 // SYSCOIN BEGIN: Adapt upstream body delivery for raw payloads and decoded in-process callers.
 func (q *bodyQueue) deliver(peer *peerConnection, packet *eth.Response) (int, error) {
-	hashsets := packet.Meta.([][]common.Hash) // {txs hashes, uncle hashes, withdrawal hashes}
+	if packet == nil {
+		return q.queue.rejectBodyDelivery(peer.id)
+	}
+	hashsets, ok := packet.Meta.([][]common.Hash)
+	if !ok || len(hashsets) != 3 {
+		return q.queue.rejectBodyDelivery(peer.id)
+	}
 	var count, accepted int
 	var err error
 	switch bodies := packet.Res.(type) {
 	case *eth.BlockBodiesRawResponse:
+		if bodies == nil {
+			return q.queue.rejectBodyDelivery(peer.id)
+		}
 		count = len(*bodies)
 		accepted, err = q.queue.DeliverBodiesRLP(peer.id, *bodies, hashsets)
 	case *eth.BlockBodiesResponse:
 		// In-process callers may already own decoded bodies.
+		if bodies == nil {
+			return q.queue.rejectBodyDelivery(peer.id)
+		}
+		for _, body := range *bodies {
+			if body == nil {
+				return q.queue.rejectBodyDelivery(peer.id)
+			}
+		}
 		txs, uncles, withdrawals := bodies.Unpack()
 		count = len(txs)
 		accepted, err = q.queue.DeliverBodies(peer.id, txs, hashsets[0], uncles, hashsets[1], withdrawals, hashsets[2])
 	default:
-		panic("unexpected block bodies response")
+		return q.queue.rejectBodyDelivery(peer.id)
 	}
 	switch {
 	case err == nil && count == 0:

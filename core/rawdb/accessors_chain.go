@@ -839,14 +839,13 @@ func ReadDataHashesRLP(db ethdb.Reader, number uint64) rlp.RawValue {
 // SYSCOIN: Data-hash membership is consensus-visible through a precompile. Keep the
 // canonical database authoritative; an in-memory cache must never extend membership.
 const (
-	dataHashIndexVersion = byte(2)
-	dataHashIndexSize    = 25 // version + indexed head + retained-history floor + complete-journal floor
+	dataHashIndexVersion = byte(1)
+	dataHashIndexSize    = 17 // version + indexed head + retained-history floor
 )
 
 type dataHashIndexState struct {
-	head          uint64
-	historyFloor  uint64
-	completeFloor uint64
+	head         uint64
+	historyFloor uint64
 }
 
 type dataHashIndexReader interface {
@@ -866,44 +865,23 @@ func readDataHashIndexState(db ethdb.KeyValueReader) (dataHashIndexState, bool, 
 	if err != nil {
 		return dataHashIndexState{}, false, err
 	}
-	if len(data) == 17 && data[0] == 1 {
-		head := binary.BigEndian.Uint64(data[1:9])
-		if head == ^uint64(0) {
-			return dataHashIndexState{}, false, fmt.Errorf("data-hash head overflows complete-journal floor")
-		}
-		return dataHashIndexState{head: head, historyFloor: binary.BigEndian.Uint64(data[9:17]), completeFloor: head + 1}, true, nil
-	}
 	if len(data) != dataHashIndexSize {
 		return dataHashIndexState{}, false, fmt.Errorf("invalid data-hash index state size %d", len(data))
 	}
 	if data[0] != dataHashIndexVersion {
-		return dataHashIndexState{}, false, fmt.Errorf("unsupported data-hash index state version %d size %d", data[0], len(data))
+		return dataHashIndexState{}, false, fmt.Errorf("unsupported data-hash index version %d", data[0])
 	}
-	state := dataHashIndexState{
-		head:          binary.BigEndian.Uint64(data[1:9]),
-		historyFloor:  binary.BigEndian.Uint64(data[9:17]),
-		completeFloor: binary.BigEndian.Uint64(data[17:25]),
-	}
-	if state.completeFloor == 0 || (state.completeFloor > state.head && state.completeFloor-state.head > 1) {
-		return dataHashIndexState{}, false, fmt.Errorf("invalid data-hash complete-journal floor %d at head %d", state.completeFloor, state.head)
-	}
-	return state, true, nil
+	return dataHashIndexState{
+		head:         binary.BigEndian.Uint64(data[1:9]),
+		historyFloor: binary.BigEndian.Uint64(data[9:17]),
+	}, true, nil
 }
 
 func writeDataHashIndexState(db ethdb.KeyValueWriter, state dataHashIndexState) error {
-	if state.completeFloor == 0 {
-		return fmt.Errorf("missing data-hash complete-journal floor")
-	}
-	// After a rewind into sparse history, the next connected height starts a
-	// new contiguous journal. A floor beyond that boundary has no meaning.
-	if state.completeFloor > state.head {
-		state.completeFloor = state.head + 1
-	}
 	data := make([]byte, dataHashIndexSize)
 	data[0] = dataHashIndexVersion
 	binary.BigEndian.PutUint64(data[1:9], state.head)
 	binary.BigEndian.PutUint64(data[9:17], state.historyFloor)
-	binary.BigEndian.PutUint64(data[17:25], state.completeFloor)
 	return db.Put(dataHashIndexStateKey, data)
 }
 
@@ -925,7 +903,7 @@ func readDataHashesWithCompleteness(db ethdb.Reader, number uint64, required boo
 	data, err := db.Get(dataHashesKey(number))
 	if errors.Is(err, ethdb.ErrKeyNotFound) {
 		if required {
-			return nil, fmt.Errorf("missing complete data-hash journal at block %d", number)
+			return nil, fmt.Errorf("missing data-hash journal at block %d; rebuild from canonical Syscoin block data", number)
 		}
 		return nil, nil
 	}
@@ -944,8 +922,15 @@ func readDataHashesWithCompleteness(db ethdb.Reader, number uint64, required boo
 	return hashes, nil
 }
 
-func readCompleteDataHashes(db ethdb.Reader, number, completeFloor uint64) ([]*common.Hash, error) {
-	return readDataHashesWithCompleteness(db, number, number >= completeFloor)
+// SYSCOIN: only genesis is known to be empty without a Core journal. This
+// holds for legacy databases too, where a lost record is indistinguishable
+// from a height at which no record was written.
+func readCompleteDataHashes(db ethdb.Reader, number uint64) ([]*common.Hash, error) {
+	hashes, err := readDataHashesWithCompleteness(db, number, number != 0)
+	if err == nil && number == 0 && len(hashes) != 0 {
+		return nil, fmt.Errorf("unexpected data-hash journal entries at genesis")
+	}
+	return hashes, err
 }
 
 // ReadRawDataHashes retrieves all the data hashes belonging to a block.
@@ -1052,15 +1037,8 @@ func RebuildDataHashIndex(dbw ethdb.KeyValueWriter, dbr dataHashIndexReader, hea
 		// Resetting to genesis is always reconstructable: genesis cannot carry
 		// NEVM data hashes, and subsequent Core connects rebuild the journal.
 		state.historyFloor = 0
-		state.completeFloor = 1
 	} else if !initialized {
 		state.historyFloor = start
-		// Earlier sparse journals cannot prove whether an absent key was empty.
-		// Every height written after migration has an explicit empty marker.
-		if head == ^uint64(0) {
-			return fmt.Errorf("data-hash head overflows complete-journal floor")
-		}
-		state.completeFloor = head + 1
 	} else if start < state.historyFloor {
 		return fmt.Errorf("data-hash history unavailable: requested window starts at %d, retained floor is %d", start, state.historyFloor)
 	}
@@ -1083,7 +1061,7 @@ func RebuildDataHashIndex(dbw ethdb.KeyValueWriter, dbr dataHashIndexReader, hea
 
 	counts := make(map[common.Hash]uint64)
 	for number := start; ; number++ {
-		hashes, err := readCompleteDataHashes(dbr, number, state.completeFloor)
+		hashes, err := readCompleteDataHashes(dbr, number)
 		if err != nil {
 			return err
 		}
@@ -1133,7 +1111,7 @@ func writeDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataH
 	deltas := make(map[common.Hash]dataHashDelta)
 	switch {
 	case n == state.head:
-		previous, err := readCompleteDataHashes(dbr, n, state.completeFloor)
+		previous, err := readCompleteDataHashes(dbr, n)
 		if err != nil {
 			return err
 		}
@@ -1149,11 +1127,8 @@ func writeDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataH
 		}
 		return nil
 	case state.head != ^uint64(0) && n == state.head+1:
-		if n < state.completeFloor {
-			state.completeFloor = n
-		}
 		if n > DataBlockLimit {
-			expired, err := readCompleteDataHashes(dbr, n-DataBlockLimit, state.completeFloor)
+			expired, err := readCompleteDataHashes(dbr, n-DataBlockLimit)
 			if err != nil {
 				return err
 			}
@@ -1203,7 +1178,7 @@ func deleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) ([]*
 	if n == 0 || n != state.head {
 		return nil, fmt.Errorf("non-tail data-hash delete: indexed head=%d delete=%d", state.head, n)
 	}
-	removed, err := readCompleteDataHashes(dbr, n, state.completeFloor)
+	removed, err := readCompleteDataHashes(dbr, n)
 	if err != nil {
 		return nil, err
 	}
@@ -1216,7 +1191,7 @@ func deleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) ([]*
 		if restoredNumber < state.historyFloor {
 			return nil, fmt.Errorf("data-hash history unavailable at block %d (retained floor %d); resync required", restoredNumber, state.historyFloor)
 		}
-		restored, err := readCompleteDataHashes(dbr, restoredNumber, state.completeFloor)
+		restored, err := readCompleteDataHashes(dbr, restoredNumber)
 		if err != nil {
 			return nil, err
 		}

@@ -557,6 +557,21 @@ func (q *queue) expire(peer string, pendPool map[string]*fetchRequest, taskQueue
 }
 
 // SYSCOIN BEGIN: Retain upstream root and body checks while deferring nested decoding until authentication.
+// Return the reserved work to the queue when an adapter violates its delivery contract.
+func (q *queue) rejectBodyDelivery(id string) (int, error) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	q.expire(id, q.blockPendPool, q.blockTaskQueue)
+	return 0, errInvalidBody
+}
+
+func (q *queue) rejectReceiptDelivery(id string) (int, error) {
+	q.lock.Lock()
+	defer q.lock.Unlock()
+	q.expire(id, q.receiptPendPool, q.receiptTaskQueue)
+	return 0, errInvalidReceipt
+}
+
 // DeliverBodies injects a block body retrieval response into the results queue.
 // The method returns the number of blocks bodies accepted from the delivery and
 // also wakes any threads waiting for data delivery.
@@ -564,6 +579,9 @@ func (q *queue) DeliverBodies(id string, txLists [][]*types.Transaction, txListH
 	uncleLists [][]*types.Header, uncleListHashes []common.Hash,
 	withdrawalLists [][]*types.Withdrawal, withdrawalListHashes []common.Hash,
 ) (int, error) {
+	if len(uncleLists) != len(txLists) || (withdrawalLists != nil && len(withdrawalLists) != len(txLists)) {
+		return q.rejectBodyDelivery(id)
+	}
 	return q.deliverBodies(id, len(txLists), txListHashes, uncleListHashes, withdrawalListHashes,
 		func(i int) bool { return withdrawalLists != nil && withdrawalLists[i] != nil },
 		func(i int) (*eth.BlockBody, error) {
@@ -577,6 +595,9 @@ func (q *queue) DeliverBodies(id string, txLists [][]*types.Transaction, txListH
 
 // DeliverBodiesRLP authenticates all body roots before decoding nested items.
 func (q *queue) DeliverBodiesRLP(id string, bodies eth.BlockBodiesRawResponse, hashes [][]common.Hash) (int, error) {
+	if len(hashes) != 3 {
+		return q.rejectBodyDelivery(id)
+	}
 	return q.deliverBodies(id, len(bodies), hashes[0], hashes[1], hashes[2],
 		func(i int) bool { return bodies[i].Withdrawals != nil },
 		func(i int) (*eth.BlockBody, error) { return bodies[i].Decode() })
@@ -585,6 +606,9 @@ func (q *queue) DeliverBodiesRLP(id string, bodies eth.BlockBodiesRawResponse, h
 func (q *queue) deliverBodies(id string, count int, txListHashes, uncleListHashes, withdrawalListHashes []common.Hash,
 	hasWithdrawals func(int) bool, decode func(int) (*eth.BlockBody, error),
 ) (int, error) {
+	if len(txListHashes) != count || len(uncleListHashes) != count || (withdrawalListHashes != nil && len(withdrawalListHashes) != count) {
+		return q.rejectBodyDelivery(id)
+	}
 	q.lock.Lock()
 	defer q.lock.Unlock()
 	bodies := make([]*eth.BlockBody, count)
@@ -605,7 +629,7 @@ func (q *queue) deliverBodies(id string, count int, txListHashes, uncleListHashe
 			if !hasWithdrawals(index) {
 				return errInvalidBody
 			}
-			if withdrawalListHashes[index] != *header.WithdrawalsHash {
+			if withdrawalListHashes == nil || withdrawalListHashes[index] != *header.WithdrawalsHash {
 				return errInvalidBody
 			}
 		}
@@ -613,12 +637,25 @@ func (q *queue) deliverBodies(id string, count int, txListHashes, uncleListHashe
 		if err != nil {
 			return errInvalidBody
 		}
+		for _, uncle := range body.Uncles {
+			if uncle == nil {
+				return errInvalidBody
+			}
+		}
+		for _, withdrawal := range body.Withdrawals {
+			if withdrawal == nil {
+				return errInvalidBody
+			}
+		}
 		bodies[index] = body
 		// Blocks must have a number of blobs corresponding to the header gas usage,
 		// and zero before the Cancun hardfork.
 		var blobs int
 		for _, tx := range body.Transactions {
 			// Count the number of blobs to validate against the header's blobGasUsed
+			if tx == nil {
+				return errInvalidBody
+			}
 			blobs += len(tx.BlobHashes())
 
 			// Validate the data blobs individually too
@@ -676,6 +713,9 @@ func (q *queue) DeliverReceiptsRLP(id string, receipts eth.ReceiptsRLPResponse, 
 }
 
 func (q *queue) deliverReceipts(id string, count int, receiptListHashes []common.Hash, decode func(int) ([]*types.Receipt, error)) (int, error) {
+	if len(receiptListHashes) != count {
+		return q.rejectReceiptDelivery(id)
+	}
 	q.lock.Lock()
 	defer q.lock.Unlock()
 	receiptList := make([][]*types.Receipt, count)
@@ -687,6 +727,16 @@ func (q *queue) deliverReceipts(id string, count int, receiptListHashes []common
 		receipts, err := decode(index)
 		if err != nil {
 			return errInvalidReceipt
+		}
+		for _, receipt := range receipts {
+			if receipt == nil {
+				return errInvalidReceipt
+			}
+			for _, entry := range receipt.Logs {
+				if entry == nil {
+					return errInvalidReceipt
+				}
+			}
 		}
 		receiptList[index] = receipts
 		return nil

@@ -19,6 +19,19 @@ func testDataHash(tag byte) *common.Hash {
 	return hash
 }
 
+func writeEmptyJournals(t *testing.T, db ethdb.Database, first, last uint64) {
+	t.Helper()
+	batch := db.NewBatch()
+	for number := first; number <= last; number++ {
+		if err := writeDataHashesRecord(batch, number, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := batch.Write(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func testDataHashCount(t *testing.T, db ethdb.KeyValueReader, hash common.Hash) uint64 {
 	t.Helper()
 	count, err := readDataHashRefCount(db, hash)
@@ -139,6 +152,7 @@ func TestDataHashIndexDuplicateExpiryRollbackAndRestart(t *testing.T) {
 	if err := writeDataHashesRecord(db, 2, []*common.Hash{shared}); err != nil {
 		t.Fatal(err)
 	}
+	writeEmptyJournals(t, db, 3, DataBlockLimit)
 	if err := EnsureDataHashIndex(db, DataBlockLimit); err != nil {
 		t.Fatal(err)
 	}
@@ -188,9 +202,10 @@ func TestDataHashIndexBoundedHistoryFailsClosed(t *testing.T) {
 	if err := writeDataHashesRecord(db, 1, []*common.Hash{old}); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeDataHashIndexState(db, dataHashIndexState{head: 2 * DataBlockLimit, completeFloor: 2*DataBlockLimit + 1}); err != nil {
+	if err := writeDataHashIndexState(db, dataHashIndexState{head: 2 * DataBlockLimit}); err != nil {
 		t.Fatal(err)
 	}
+	writeEmptyJournals(t, db, DataBlockLimit+1, DataBlockLimit+1)
 	WriteDataHashes(db, db, 2*DataBlockLimit+1, nil)
 	if got := ReadRawDataHashes(db, 1); len(got) != 0 {
 		t.Fatalf("journal beyond bounded history was retained: %v", got)
@@ -234,33 +249,27 @@ func TestDataHashIndexDetectsMissingCompleteJournal(t *testing.T) {
 	}
 }
 
-func TestDataHashIndexCompleteFloorAfterRewind(t *testing.T) {
+func TestDataHashIndexRewindRequiresHistoricalRecords(t *testing.T) {
 	db := NewMemoryDatabase()
 	defer db.Close()
-	if err := writeDataHashIndexState(db, dataHashIndexState{head: 10, completeFloor: 11}); err != nil {
+	if err := writeDataHashIndexState(db, dataHashIndexState{head: 10}); err != nil {
 		t.Fatal(err)
 	}
+	writeEmptyJournals(t, db, 1, 2)
+	if err := EnsureDataHashIndex(db, 3); err == nil {
+		t.Fatal("rewind inferred an empty third journal")
+	}
+	writeEmptyJournals(t, db, 3, 3)
 	if err := EnsureDataHashIndex(db, 3); err != nil {
 		t.Fatal(err)
 	}
 	state, _, err := readDataHashIndexState(db)
-	if err != nil || state.completeFloor != 4 {
-		t.Fatalf("rewound journal floor = %d, err = %v", state.completeFloor, err)
-	}
-	data, err := db.Get(dataHashIndexStateKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary.BigEndian.PutUint64(data[17:25], 10)
-	if err := db.Put(dataHashIndexStateKey, data); err != nil {
-		t.Fatal(err)
-	}
-	if err := EnsureDataHashIndex(db, 3); err == nil {
-		t.Fatal("accepted a journal floor beyond the next canonical height")
+	if err != nil || state.head != 3 {
+		t.Fatalf("rewound index = %+v, err = %v", state, err)
 	}
 }
 
-func TestDataHashIndexUpgradeRequiresCompleteNewHeights(t *testing.T) {
+func TestDataHashIndexUpgradeRequiresCompleteHistory(t *testing.T) {
 	db := NewMemoryDatabase()
 	t.Cleanup(func() { db.Close() })
 	hash := testDataHash(0x74)
@@ -273,12 +282,16 @@ func TestDataHashIndexUpgradeRequiresCompleteNewHeights(t *testing.T) {
 	if err := db.Put(dataHashIndexStateKey, legacy[:]); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnsureDataHashIndex(db, 2); err != nil {
-		t.Fatalf("sparse historical journal did not migrate: %v", err)
+	if err := EnsureDataHashIndex(db, 2); err == nil {
+		t.Fatal("accepted a missing pre-upgrade journal")
 	}
-	state, _, err := readDataHashIndexState(db)
-	if err != nil || state.completeFloor != 3 {
-		t.Fatalf("complete-journal floor = %d, err=%v", state.completeFloor, err)
+	stored, err := db.Get(dataHashIndexStateKey)
+	if err != nil || !bytes.Equal(stored, legacy[:]) {
+		t.Fatalf("failed migration changed the original index state: %x (%v)", stored, err)
+	}
+	writeEmptyJournals(t, db, 1, 1)
+	if err := EnsureDataHashIndex(db, 2); err != nil {
+		t.Fatalf("verified historical journal did not migrate: %v", err)
 	}
 	WriteDataHashes(db, db, 3, nil)
 	if err := db.Delete(dataHashesKey(3)); err != nil {
@@ -354,6 +367,7 @@ func TestMigratedDataHashIndexUnavailableRollbackIsNonMutating(t *testing.T) {
 	db := NewMemoryDatabase()
 	t.Cleanup(func() { db.Close() })
 	head := uint64(DataBlockLimit + 1)
+	writeEmptyJournals(t, db, dataHashWindowStart(head), head-1)
 	tip := testDataHash(0x61)
 	if err := writeDataHashesRecord(db, head, []*common.Hash{tip}); err != nil {
 		t.Fatal(err)
