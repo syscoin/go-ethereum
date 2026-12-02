@@ -7,8 +7,10 @@ not an in-memory cache, authoritative. The membership window remains exactly
 
 The PQ cutover resets managed Geth and replays the retained Core blocks. That
 replay creates a journal entry for each execution block, including an empty
-list for a block with no publications. A bootstrap snapshot for the upgraded
-network needs the same complete journal. Use full paired replay when an older
+list for a block with no publications. Automatic mainnet and Tanenbaum snapshot
+downloads require a release pin for an archive with the same complete journal.
+The PQ branch defaults to paired replay until those snapshots are qualified.
+An operator can select a verified replacement with its SHA-256 and URL. Use full paired replay when an older
 snapshot or standalone Geth database lacks these entries.
 
 Startup rebuilds membership from the latest 50,001 blocks and reports the

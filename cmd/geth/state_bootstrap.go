@@ -57,11 +57,12 @@ const (
 	stateBootstrapStatusFilename     = "state-bootstrap.status"
 	stateBootstrapDownloadTimeout    = 2 * time.Hour
 	stateBootstrapDownloadMaxRetries = 3
-	// Release-managed defaults. Update these on each release when bootstrap artifacts rotate.
+	// Release pins must point to snapshots with complete per-height DA journals.
+	// An empty pin selects paired replay until a replacement is qualified.
 	stateBootstrapDefaultURLSyscoinMain    = "https://download.syscoin.org/state-bootstrap/syscoin-mainnet-latest.tar.gz"
 	stateBootstrapDefaultURLTanenbaum      = "https://download.syscoin.org/state-bootstrap/tanenbaum-latest.tar.gz"
-	stateBootstrapDefaultSHA256SyscoinMain = "658639bbc6c9e15495c7dcb5901637e27e6f9090ede0e56b28a9789a3efc2dfa"
-	stateBootstrapDefaultSHA256Tanenbaum   = "c41deb5b54f93caaf748eee7f17464d3169b10cf4865181ed085c9cc2cbd2ddd"
+	stateBootstrapDefaultSHA256SyscoinMain = ""
+	stateBootstrapDefaultSHA256Tanenbaum   = ""
 )
 
 type stateBootstrapManifest struct {
@@ -100,8 +101,8 @@ func maybeBootstrapState(ctx *cli.Context, stack *node.Node) error {
 		return nil
 	}
 
-	effectiveURL, defaultURLNetwork, usingDefaultURL := resolveStateBootstrapURL(ctx, cfg.url)
 	effectiveSHA256, defaultNetwork, usingDefaultSHA256 := resolveStateBootstrapSHA256(ctx, cfg.sha256)
+	effectiveURL, defaultURLNetwork, usingDefaultURL := resolveStateBootstrapURL(ctx, cfg.url, effectiveSHA256)
 	if cfg.filePath == "" && effectiveURL == "" {
 		return nil
 	}
@@ -114,8 +115,8 @@ func maybeBootstrapState(ctx *cli.Context, stack *node.Node) error {
 	if usingDefaultSHA256 {
 		log.Info("Using built-in state bootstrap SHA-256", "network", defaultNetwork, "sha256", effectiveSHA256)
 	}
-	if effectiveURL != "" && effectiveSHA256 == "" {
-		return fmt.Errorf("state bootstrap URL download requires SHA-256 via --%s or a built-in default for the selected network", utils.StateBootstrapSHA256Flag.Name)
+	if effectiveSHA256 == "" && (effectiveURL != "" || ctx.Bool(utils.SyscoinFlag.Name) || ctx.Bool(utils.TanenbaumFlag.Name)) {
+		return fmt.Errorf("state bootstrap requires SHA-256 via --%s or a built-in default for the selected network", utils.StateBootstrapSHA256Flag.Name)
 	}
 
 	archivePath, err := resolveBootstrapArchivePath(stack.InstanceDir(), cfg.filePath, effectiveURL)
@@ -141,10 +142,13 @@ func maybeBootstrapState(ctx *cli.Context, stack *node.Node) error {
 	return nil
 }
 
-func resolveStateBootstrapURL(ctx *cli.Context, configuredURL string) (url string, network string, fromDefault bool) {
+func resolveStateBootstrapURL(ctx *cli.Context, configuredURL, sha256 string) (url string, network string, fromDefault bool) {
 	configuredURL = strings.TrimSpace(configuredURL)
 	if configuredURL != "" {
 		return configuredURL, "", false
+	}
+	if sha256 == "" {
+		return "", "", false
 	}
 	switch {
 	case ctx.Bool(utils.TanenbaumFlag.Name):
