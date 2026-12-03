@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"math/big"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +20,9 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/program"
+	"github.com/ethereum/go-ethereum/eth/ethconfig"
+	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -217,6 +222,125 @@ func TestSyscoinRPCCanonicalChangeInvalidatesCall(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestSyscoinRPCHistoricalSYSHash(t *testing.T) {
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(2), big.NewInt(2)
+	sender := common.HexToAddress("0x7654")
+	reader := common.HexToAddress("0x7777")
+	genesis := &core.Genesis{Config: &config, BaseFee: big.NewInt(params.InitialBaseFee), GasLimit: 5_000_000,
+		Alloc: types.GenesisAlloc{
+			sender: {Balance: big.NewInt(params.Ether)},
+			reader: {Code: program.New().Push(2).Op(vm.SYSBLOCKHASH).Push(0).Op(vm.MSTORE).Return(0, 32).Bytes()},
+		},
+	}
+	db := newNEVMTestMemoryDatabase()
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(db, nil, genesis, nil, engine, vm.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { chain.Stop(); db.Close() })
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 3, nil)
+	t.Cleanup(func() { genDB.Close() })
+	for _, block := range blocks[1:] {
+		block.NevmBlockConnect = makeNEVMConnect(block, block.Hash().Bytes())
+	}
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatal(err)
+	}
+	backend := &EthAPIBackend{eth: &Ethereum{blockchain: chain, chainDb: db, engine: engine, config: &ethconfig.Defaults}}
+	server := rpc.NewServer()
+	defer server.Stop()
+	if err := server.RegisterName("eth", ethapi.NewBlockChainAPI(backend)); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.RegisterName("debug", tracers.NewAPI(backend)); err != nil {
+		t.Fatal(err)
+	}
+	client := rpc.DialInProc(server)
+	defer client.Close()
+	ctx := context.Background()
+	precompile := common.HexToAddress("0x61")
+	gas := hexutil.Uint64(100_000)
+	argsFor := func(height uint64) ethapi.TransactionArgs {
+		data := hexutil.Bytes(binary.BigEndian.AppendUint64(nil, height))
+		return ethapi.TransactionArgs{From: &sender, To: &precompile, Input: &data, Gas: &gas}
+	}
+	for _, tc := range []struct {
+		name   string
+		height uint64
+		want   []byte
+	}{
+		{"genesis", 0, nil},
+		{"preactivation", 1, nil},
+		{"paired", 2, blocks[1].Hash().Bytes()},
+		{"current", 3, nil},
+		{"future", 4, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got hexutil.Bytes
+			if err := client.CallContext(ctx, &got, "eth_call", argsFor(tc.height), "latest"); err != nil || !bytes.Equal(got, tc.want) {
+				t.Fatalf("historical SYS hash at %d returned %x, err %v, want %x", tc.height, got, err, tc.want)
+			}
+		})
+	}
+	rawdb.DeleteSYSHash(db, 2)
+	args := argsFor(2)
+	opcodeArgs := ethapi.TransactionArgs{From: &sender, To: &reader, Gas: &gas}
+	accessListArgs := args
+	accessListArgs.GasPrice = (*hexutil.Big)(big.NewInt(params.GWei))
+	simulation := map[string]any{"blockStateCalls": []any{map[string]any{"calls": []any{args}}}}
+	for _, tc := range []struct {
+		method string
+		params []any
+	}{
+		{"eth_call", []any{args, "latest"}},
+		{"eth_estimateGas", []any{opcodeArgs, "latest"}},
+		{"eth_createAccessList", []any{accessListArgs, "latest"}},
+		{"eth_simulateV1", []any{simulation, "latest"}},
+		{"debug_traceCall", []any{opcodeArgs, "latest"}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			var result json.RawMessage
+			err := client.CallContext(ctx, &result, tc.method, tc.params...)
+			if err == nil || !strings.Contains(err.Error(), "missing Syscoin pair at height 2") || result != nil {
+				t.Fatalf("missing required SYS hash returned %s, err %v", result, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		height uint64
+		block  uint64
+	}{
+		{"expired", 2, 50_003},
+		{"above_canonical_head", 4, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got hexutil.Bytes
+			blockOverride := map[string]any{"number": hexutil.Uint64(tc.block)}
+			if err := client.CallContext(ctx, &got, "eth_call", argsFor(tc.height), "latest", nil, blockOverride); err != nil || len(got) != 0 {
+				t.Fatalf("SYS hash at %d in overridden block %d returned %x, err %v", tc.height, tc.block, got, err)
+			}
+		})
+	}
+	// A simulation based at block 1 never receives a real Syscoin pair for
+	// its synthetic block 2, even when the local chain has reached block 3.
+	var simulated []struct {
+		Calls []struct {
+			ReturnData hexutil.Bytes
+			Status     hexutil.Uint64
+		}
+	}
+	simulation["blockStateCalls"] = []any{map[string]any{}, map[string]any{"calls": []any{args}}}
+	if err := client.CallContext(ctx, &simulated, "eth_simulateV1", simulation, "0x1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(simulated) != 2 || len(simulated[1].Calls) != 1 || simulated[1].Calls[0].Status != 1 || len(simulated[1].Calls[0].ReturnData) != 0 {
+		t.Fatalf("unexpected simulated SYS hash: %+v", simulated)
 	}
 }
 

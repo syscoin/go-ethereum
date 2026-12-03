@@ -75,7 +75,14 @@ func (b *EthAPIBackend) BeginSyscoinMetadataRead() func() error {
 
 func (b *EthAPIBackend) ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error) {
 	defer b.eth.blockchain.LockSyscoinMetadataRead()()
-	return rawdb.ReadSYSHashWithError(b.eth.chainDb, uint64(number))
+	hash, err := rawdb.ReadSYSHashWithError(b.eth.chainDb, uint64(number))
+	// Every executed non-genesis Syscoin block has a pair. A block-number
+	// override can also request a height beyond the real canonical head.
+	if err == nil && hash == nil && number > 0 && uint64(number) <= b.CurrentBlock().Number.Uint64() &&
+		b.ChainConfig().IsSyscoin(big.NewInt(int64(number))) {
+		return nil, fmt.Errorf("missing Syscoin pair at height %d", number)
+	}
+	return hash, err
 }
 func (b *EthAPIBackend) BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error) {
 	defer b.eth.blockchain.LockSyscoinMetadataRead()()
