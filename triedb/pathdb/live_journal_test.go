@@ -97,6 +97,32 @@ func verifyLiveJournalRoots(t *testing.T, fixture *tester, db *Database, roots .
 	}
 }
 
+func TestShutdownJournalOrdinaryFlush(t *testing.T) {
+	fixture := newTester(t, 0, false, maxDiffLayers)
+	defer fixture.release()
+	head := fixture.lastHash()
+	if err := fixture.db.Journal(head); err != nil {
+		t.Fatal(err)
+	}
+	cold := reopenLiveJournalImage(t, fixture.db.diskdb)
+	verifyLiveJournalRoots(t, fixture, cold, head)
+	store := &liveJournalFaultDB{Database: cold.diskdb}
+	cold.diskdb = store
+	cold.tree.bottom().buffer.limit = 1
+	restarted := *fixture
+	restarted.db = cold
+	for i := 0; i < 2; i++ {
+		child, nodes, states := restarted.generate(head, false)
+		if err := cold.Update(child, head, uint64(maxDiffLayers+i), nodes, states); err != nil {
+			t.Fatal(err)
+		}
+		head = child
+	}
+	if id := rawdb.ReadPersistentStateID(store); id != 2 || store.journalPuts != 0 {
+		t.Fatalf("two ordinary flushes advanced the base to %d and staged %d journals", id, store.journalPuts)
+	}
+}
+
 func TestLiveJournalAtomicFlushFailures(t *testing.T) {
 	for _, mode := range []string{"journal-put", "batch-write"} {
 		t.Run(mode, func(t *testing.T) {
@@ -137,6 +163,7 @@ func TestLiveJournalAtomicFlushFailures(t *testing.T) {
 
 			// A restarted checkpoint must keep protecting its endpoint during
 			// another ordinary flush, without an explicit new Checkpoint call.
+			cold.ResumeCheckpoint()
 			cold.tree.bottom().buffer.limit = 1
 			if err := cold.Update(child, acknowledged, uint64(maxDiffLayers), nodes, states); err != nil {
 				t.Fatalf("retry after cold restart: %v", err)

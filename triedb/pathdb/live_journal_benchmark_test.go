@@ -22,7 +22,6 @@ func BenchmarkLiveJournalRebase(b *testing.B) {
 			base := emptyLayer()
 			defer base.db.Close()
 			defer base.db.diskdb.Close()
-			base.db.journaled = true
 			var head layer = base
 			var first *diffLayer
 			for i := 1; i <= maxDiffLayers+1; i++ {

@@ -168,6 +168,14 @@ func (db *Database) Checkpoint(root common.Hash) error {
 	return db.Commit(root, false)
 }
 
+// ResumeCheckpoint is called during startup to keep a restored path journal
+// durable across subsequent flushes.
+func (db *Database) ResumeCheckpoint() {
+	if pdb, ok := db.backend.(*pathdb.Database); ok {
+		pdb.ResumeCheckpoint()
+	}
+}
+
 // Size returns the storage size of diff layer nodes above the persistent disk
 // layer, the dirty nodes buffered within the disk layer, and the size of cached
 // preimages.

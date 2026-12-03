@@ -91,8 +91,16 @@ func (db *Database) loadJournal(diskRoot common.Hash) (layer, error) {
 	return head, nil
 }
 
-// loadLayers loads a pre-existing state layer backed by a key-value store.
-func (db *Database) loadLayers() layer {
+type journalStatus uint8
+
+const (
+	noJournal journalStatus = iota
+	restoredJournal
+	activeCheckpoint
+)
+
+// loadLayers restores the tree from its journal or the persistent base.
+func (db *Database) loadLayers() *layerTree {
 	// Retrieve the root node of persistent state.
 	root, err := db.hasher(rawdb.ReadAccountTrieNode(db.diskdb, nil))
 	if err != nil {
@@ -101,8 +109,9 @@ func (db *Database) loadLayers() layer {
 	// Load the layers by resolving the journal
 	head, err := db.loadJournal(root)
 	if err == nil {
-		db.journaled = true // SYSCOIN: keep this recovery journal valid after reopen.
-		return head
+		tree := newLayerTree(head)
+		tree.journal = restoredJournal
+		return tree
 	}
 	// journal is not matched(or missing) with the persistent state, discard
 	// it. Display log for discarding journal, but try to avoid showing
@@ -111,7 +120,18 @@ func (db *Database) loadLayers() layer {
 		log.Info("Failed to load journal, discard it", "err", err)
 	}
 	// Return single layer with persistent state.
-	return newDiskLayer(root, rawdb.ReadPersistentStateID(db.diskdb), db, nil, newBuffer(db.config.WriteBufferSize, nil, nil, 0))
+	base := newDiskLayer(root, rawdb.ReadPersistentStateID(db.diskdb), db, nil, newBuffer(db.config.WriteBufferSize, nil, nil, 0))
+	return newLayerTree(base)
+}
+
+// ResumeCheckpoint opts a restored journal into rebasing before the first
+// mutation. Shutdown journals and live checkpoints share the same on-disk format.
+func (db *Database) ResumeCheckpoint() {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	if db.tree.journal == restoredJournal {
+		db.tree.journal = activeCheckpoint
+	}
 }
 
 // loadDiskLayer reads the binary blob from the layer journal, reconstructing
@@ -251,18 +271,11 @@ type liveJournal struct {
 
 func newLiveJournal(head *diffLayer) *liveJournal {
 	journal := new(liveJournal)
-	var current layer = head
-	for {
-		diff, ok := current.(*diffLayer)
-		if !ok {
-			if !current.(*diskLayer).db.journaled {
-				return nil
-			}
-			return journal
-		}
+	for diff := head; diff != nil; {
 		journal.layers = append(journal.layers, diff)
-		current = diff.parentLayer()
+		diff, _ = diff.parentLayer().(*diffLayer)
 	}
+	return journal
 }
 
 // write stages a journal matching the physical state in the same batch. A
@@ -387,7 +400,9 @@ func (db *Database) journal(root common.Hash, readOnly bool) error {
 	if err := rawdb.WriteTrieJournalChecked(db.diskdb, journal.Bytes()); err != nil {
 		return err
 	}
-	db.journaled = true // SYSCOIN: future base flushes must preserve this checkpoint.
+	if !readOnly {
+		db.tree.journal = activeCheckpoint
+	}
 
 	// Set the db in read only mode to reject all following mutations
 	db.readOnly = readOnly // SYSCOIN: only shutdown journaling disables writes.

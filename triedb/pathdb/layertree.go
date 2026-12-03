@@ -31,8 +31,9 @@ import (
 // thread-safe to use. However, callers need to ensure the thread-safety
 // of the referenced layer by themselves.
 type layerTree struct {
-	lock   sync.RWMutex
-	layers map[common.Hash]layer
+	lock    sync.RWMutex
+	layers  map[common.Hash]layer
+	journal journalStatus // Guarded by the database mutation lock.
 }
 
 // newLayerTree constructs the layerTree with the given head layer.
@@ -118,7 +119,10 @@ func (tree *layerTree) cap(root common.Hash, layers int) error {
 	if !ok {
 		return fmt.Errorf("triedb layer [%#x] is disk layer", root)
 	}
-	journal := newLiveJournal(diff) // SYSCOIN: capture diffs before changing parent links.
+	var journal *liveJournal
+	if tree.journal == activeCheckpoint {
+		journal = newLiveJournal(diff) // Capture diffs before changing parent links.
+	}
 	tree.lock.Lock()
 	defer tree.lock.Unlock()
 

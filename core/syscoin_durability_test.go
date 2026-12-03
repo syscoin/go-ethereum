@@ -575,3 +575,65 @@ func testSyscoinPairDurabilityAfterOrdinaryPathFlush(t *testing.T, snapshots boo
 	}
 	checkPair(reopened, blocks[129])
 }
+
+func TestPathJournalResumeOnCleanRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		syscoinBlock *big.Int
+	}{
+		{"ethereum", nil},
+		{"syscoin-before-activation", big.NewInt(1000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := *params.AllEthashProtocolChanges
+			config.SyscoinBlock = tc.syscoinBlock
+			genesis := &Genesis{Config: &config}
+			engine := ethash.NewFaker()
+			generated, blocks, _ := GenerateChainWithGenesis(genesis, engine, 2, func(i int, b *BlockGen) {
+				b.SetCoinbase(common.BigToAddress(big.NewInt(int64(i + 1))))
+			})
+			defer generated.Close()
+			cache := DefaultCacheConfigWithScheme(rawdb.PathScheme)
+			cache.SnapshotLimit = 0
+			db := &syscoinDurabilityDB{Database: rawdb.NewMemoryDatabase()}
+			defer db.Close()
+			chain, err := NewBlockChain(db, cache, genesis, nil, engine, vm.Config{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := chain.InsertChain(blocks); err != nil {
+				chain.Stop()
+				t.Fatal(err)
+			}
+			chain.Stop()
+			shutdownJournal := bytes.Clone(rawdb.ReadTrieJournal(db))
+			if len(shutdownJournal) == 0 {
+				t.Fatal("clean shutdown did not write a path journal")
+			}
+			// Resolve the chain configuration from the stored genesis. Flush before
+			// another block import has a chance to create a fresh Syscoin checkpoint.
+			restarted, err := NewBlockChain(db, cache, nil, nil, engine, vm.Config{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restarted.Stop()
+			head := blocks[len(blocks)-1].Root()
+			if !restarted.HasState(head) {
+				t.Fatal("restart lost the journaled state")
+			}
+			if err := restarted.triedb.Commit(head, false); err != nil {
+				t.Fatal(err)
+			}
+			if got := crypto.Keccak256Hash(rawdb.ReadAccountTrieNode(db, nil)); got != head {
+				t.Fatalf("physical flush reached %x, want %x", got, head)
+			}
+			journal := rawdb.ReadTrieJournal(db)
+			if len(journal) == 0 {
+				t.Fatal("physical flush removed the journal")
+			}
+			if rebased := !bytes.Equal(shutdownJournal, journal); rebased != (tc.syscoinBlock != nil) {
+				t.Fatalf("clean restart rebased the journal: %t", rebased)
+			}
+		})
+	}
+}
