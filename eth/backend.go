@@ -895,9 +895,11 @@ func (s *Ethereum) Stop() error {
 	}
 	// SYSCOIN: RPC transport shutdown does not join pending construction.
 	s.miner.StopPending()
-	// Flush buffered blocks first
-	if err := s.flushBufferedBlocks(); err != nil {
-		log.Error("Failed to flush buffered blocks on shutdown", "err", err)
+	// SYSCOIN: return a failed final flush to the lifecycle caller after cleanup.
+	flushErr := s.flushBufferedBlocks()
+	if flushErr != nil {
+		flushErr = fmt.Errorf("flush buffered NEVM blocks on shutdown: %w", flushErr)
+		log.Error("Failed to flush buffered blocks on shutdown", "err", flushErr)
 	}
 	// Stop all the peer-related stuff first.
 	s.discmix.Close()
@@ -917,7 +919,7 @@ func (s *Ethereum) Stop() error {
 	s.shutdownTracker.Stop()
 
 	s.chainDb.Close()
-	return nil
+	return flushErr
 }
 
 // SYSCOIN

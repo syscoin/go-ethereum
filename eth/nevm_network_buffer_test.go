@@ -4,7 +4,10 @@
 package eth
 
 import (
+	"errors"
 	"math/big"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +93,32 @@ func TestNEVMNetworkBufferFixtureImportsWithExplicitFlush(t *testing.T) {
 		t.Fatalf("fixture explicit flush: %q", got)
 	}
 	checkNEVMNetworkBufferCommitted(t, eth, pairs[0])
+}
+
+func TestNEVMShutdownReturnsFinalFlushError(t *testing.T) {
+	eth, stack, _, pairs := newNEVMNetworkBufferEthereum(t, nil)
+	reply := nevmConnectTestReply(t, eth)
+	if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[0])); got != "connected" {
+		t.Fatalf("buffered pair admission: %q", got)
+	}
+	if eth.blockchain.CurrentBlock().Number.Uint64() != 0 || len(eth.blockConnectBuffer) != 1 {
+		t.Fatal("expected an acknowledged pair awaiting the final flush")
+	}
+	if err := eth.chainDb.Delete([]byte("datahash-index-state")); err != nil {
+		t.Fatal(err)
+	}
+	err := stack.Close()
+	var stopped *node.StopError
+	if !errors.As(err, &stopped) {
+		t.Fatalf("close did not report a service failure: %v", err)
+	}
+	serviceErr := stopped.Services[reflect.TypeOf(eth)]
+	if serviceErr == nil || !strings.Contains(serviceErr.Error(), "data-hash index is not initialized") {
+		t.Fatalf("Ethereum service failed to report the final flush: %v", serviceErr)
+	}
+	if eth.blockchain.CurrentBlock().Number.Uint64() != 0 || !errors.Is(stack.Close(), node.ErrNodeStopped) {
+		t.Fatal("failed final flush advanced the chain or left the node running")
+	}
 }
 
 func startNEVMBufferedNetwork(t *testing.T, eth *Ethereum) {
