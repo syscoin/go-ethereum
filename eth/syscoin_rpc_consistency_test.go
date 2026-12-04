@@ -27,6 +27,7 @@ import (
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum/go-ethereum/trie"
 	"github.com/syscoin/syscoinwire/syscoin/wire"
 )
 
@@ -327,6 +328,81 @@ func TestTraceTransactionIndexBeforeStateLookup(t *testing.T) {
 				t.Fatalf("block with %d transactions, index %d: state=%v release=%t err=%v", len(block.Transactions()), index, s, release != nil, err)
 			}
 		}
+	}
+}
+
+func TestStorageRangeAtRejectsConcurrentPublication(t *testing.T) {
+	f := newSyscoinRPCFixture(t, rawdb.HashScheme, "connect")
+	f.eth.APIBackend = f.backend
+	api := NewDebugAPI(f.eth)
+	var capture disconnectReceiptKeyCapture
+	rawdb.WriteHeaderNumber(&capture, f.block.Hash(), f.block.NumberU64())
+	f.db.readMu.Lock()
+	f.db.readKey, f.db.beforeRead = capture.key, func() {
+		if err := f.mutate("connect"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.db.readMu.Unlock()
+	block := rpc.BlockNumberOrHashWithHash(f.block.Hash(), false)
+	result, err := api.StorageRangeAt(context.Background(), block, 0, f.address, nil, 1)
+	if !errors.Is(err, core.ErrSyscoinMetadataChanged) || result.Storage != nil || result.NextKey != nil {
+		t.Fatalf("storage query overlapping publication: result=%v err=%v", result, err)
+	}
+	if _, err := api.StorageRangeAt(context.Background(), block, 0, f.address, nil, 1); err != nil {
+		t.Fatalf("retry after publication: %v", err)
+	}
+}
+
+func TestModifiedAccountsReturnsTrieReadError(t *testing.T) {
+	alloc := make(types.GenesisAlloc)
+	for i := 1; i <= 8; i++ {
+		alloc[common.BytesToAddress([]byte{byte(i)})] = types.Account{Balance: big.NewInt(1)}
+	}
+	genesis := &core.Genesis{Config: params.AllEthashProtocolChanges, Alloc: alloc}
+	db := &disconnectTestDB{Database: newNEVMTestMemoryDatabase()}
+	defer db.Close()
+	cache := core.DefaultCacheConfigWithScheme(rawdb.HashScheme)
+	cache.TrieCleanLimit, cache.Preimages = 0, true
+	chain, err := core.NewBlockChain(db, cache, genesis, nil, ethash.NewFaker(), vm.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+	api := NewDebugAPI(&Ethereum{blockchain: chain})
+	start := types.NewBlockWithHeader(&types.Header{Root: types.EmptyRootHash, Number: big.NewInt(0)})
+	end := types.NewBlockWithHeader(&types.Header{Root: chain.Genesis().Root(), Number: big.NewInt(1)})
+	changed, err := api.getModifiedAccounts(start, end)
+	if err != nil || len(changed) != len(alloc) {
+		t.Fatalf("healthy enumeration returned %d accounts: %v", len(changed), err)
+	}
+	// Fail a late leaf read after earlier accounts have already been collected.
+	st, err := trie.NewStateTrie(trie.StateTrieID(end.Root()), chain.TrieDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := st.NodeIterator(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := crypto.Keccak256Hash(changed[len(changed)-1].Bytes())
+	var child common.Hash
+	for nodes.Next(true) {
+		if nodes.Leaf() && bytes.Equal(nodes.LeafKey(), last.Bytes()) {
+			child = nodes.Parent()
+			break
+		}
+	}
+	if child == (common.Hash{}) || child == end.Root() {
+		t.Fatalf("expected a stored child for the last account, got %v", child)
+	}
+	db.readMu.Lock()
+	db.readKey, db.readErr = child.Bytes(), errors.New("trie read unavailable")
+	db.readMu.Unlock()
+	changed, err = api.getModifiedAccounts(start, end)
+	var missing *trie.MissingNodeError
+	if changed != nil || !errors.As(err, &missing) || missing.NodeHash != child {
+		t.Fatalf("unavailable child returned accounts=%v error=%v", changed, err)
 	}
 }
 

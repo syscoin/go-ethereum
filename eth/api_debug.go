@@ -209,9 +209,14 @@ type storageEntry struct {
 }
 
 // StorageRangeAt returns the storage at the given block height and transaction index.
-func (api *DebugAPI) StorageRangeAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex int, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error) {
-	var block *types.Block
-
+func (api *DebugAPI) StorageRangeAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex int, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (result StorageRangeResult, err error) {
+	// SYSCOIN: prior transactions may read Core metadata while reconstructing storage.
+	checkMetadata := api.eth.APIBackend.BeginSyscoinMetadataRead()
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = StorageRangeResult{}, changed
+		}
+	}()
 	block, err := api.eth.APIBackend.BlockByNumberOrHash(ctx, blockNrOrHash)
 	if err != nil {
 		return StorageRangeResult{}, err
@@ -353,6 +358,10 @@ func (api *DebugAPI) getModifiedAccounts(startBlock, endBlock *types.Block) ([]c
 			return nil, fmt.Errorf("no preimage found for hash %x", iter.Key)
 		}
 		dirty = append(dirty, common.BytesToAddress(key))
+	}
+	// SYSCOIN: backport go-ethereum#35688. A trie read failure also ends iteration.
+	if iter.Err != nil {
+		return nil, iter.Err
 	}
 	return dirty, nil
 }

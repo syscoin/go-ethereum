@@ -32,6 +32,8 @@ type disconnectTestDB struct {
 	readValue  []byte
 	readErr    error
 	readHits   int
+	// Optionally run a publication before forwarding the matching read.
+	beforeRead func()
 }
 
 // SYSCOIN: embedding Database must not hide the fixture's optional barrier.
@@ -41,11 +43,19 @@ func (db *disconnectTestDB) SyncKeyValue() error {
 
 func (db *disconnectTestDB) Get(key []byte) ([]byte, error) {
 	db.readMu.Lock()
-	defer db.readMu.Unlock()
 	if db.readKey != nil && bytes.Equal(key, db.readKey) {
 		db.readHits++
-		return bytes.Clone(db.readValue), db.readErr
+		if hook := db.beforeRead; hook != nil {
+			db.beforeRead, db.readKey = nil, nil
+			db.readMu.Unlock()
+			hook()
+			return db.Database.Get(key)
+		}
+		value, err := bytes.Clone(db.readValue), db.readErr
+		db.readMu.Unlock()
+		return value, err
 	}
+	db.readMu.Unlock()
 	return db.Database.Get(key)
 }
 
