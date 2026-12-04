@@ -368,7 +368,7 @@ func geth(ctx *cli.Context) error {
 
 	startNode(ctx, stack, false)
 	stack.Wait()
-	return backend.NEVMPeerStartupError() // SYSCOIN: the deferred listener can fail after StartNode succeeds.
+	return backend.NEVMTerminalError() // SYSCOIN: propagate deferred peer startup and final flush failures.
 }
 
 // startNode boots up the system node and all registered protocols, after which

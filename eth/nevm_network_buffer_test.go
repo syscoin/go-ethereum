@@ -117,8 +117,20 @@ func TestNEVMShutdownReturnsFinalFlushError(t *testing.T) {
 	if serviceErr == nil || !strings.Contains(serviceErr.Error(), "data-hash index is not initialized") {
 		t.Fatalf("Ethereum service failed to report the final flush: %v", serviceErr)
 	}
+	if cliErr := eth.NEVMTerminalError(); cliErr != serviceErr {
+		t.Fatalf("CLI shutdown error %v, want lifecycle error %v", cliErr, serviceErr)
+	}
 	if eth.blockchain.CurrentBlock().Number.Uint64() != 0 || !errors.Is(stack.Close(), node.ErrNodeStopped) {
 		t.Fatal("failed final flush advanced the chain or left the node running")
+	}
+}
+
+// SYSCOIN: preserve the initiating failure if shutdown also reports an error.
+func TestNEVMTerminalErrorPreservesPeerStartupFailure(t *testing.T) {
+	startupErr := errors.New("peer startup failed")
+	eth := &Ethereum{nevmPeerStartupErr: startupErr, nevmShutdownErr: errors.New("final flush failed")}
+	if got := eth.NEVMTerminalError(); got != startupErr {
+		t.Fatalf("terminal error %v, want %v", got, startupErr)
 	}
 }
 

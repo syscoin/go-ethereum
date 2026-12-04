@@ -17,25 +17,45 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"math/big"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/beacon"
+	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/go-zeromq/zmq4"
+	"github.com/syscoin/syscoinwire/syscoin/wire"
 )
 
-// SYSCOIN: observe the actual daemon exit code after its deferred peer startup.
+// SYSCOIN: observe the actual daemon exit code after deferred startup or shutdown.
 func TestNEVMPeerStartupExitStatus(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		exit int
-	}{{"occupied_port", 1}, {"orderly_disconnect", 0}} {
+		name     string
+		exit     int
+		cliError string
+		buffer   bool
+	}{
+		{"occupied_port", 1, "start NEVM P2P server:", false},
+		{"orderly_disconnect", 0, "", false},
+		{"failed_final_flush", 1, "flush buffered NEVM blocks on shutdown: block in the future", true},
+		{"interrupted_final_flush", 1, "flush buffered NEVM blocks on shutdown: block in the future", true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "interrupted_final_flush" && runtime.GOOS == "windows" {
+				t.Skip("os.Process.Signal does not support os.Interrupt on Windows")
+			}
 			port := "0"
-			if tc.exit != 0 {
+			if tc.name == "occupied_port" {
 				// Match the daemon's wildcard bind on both IP families.
 				occupied, err := net.Listen("tcp", ":0")
 				if err != nil {
@@ -69,15 +89,28 @@ func TestNEVMPeerStartupExitStatus(t *testing.T) {
 			}
 			command := "startnetwork-v1:0:" + strings.Repeat("0", 64)
 			wire := append([]byte{byte(len(command))}, command...)
-			if err := core.SendMulti(zmq4.NewMsgFrom([]byte("nevmcomms"), wire)); err != nil {
+			request := zmq4.NewMsgFrom([]byte("nevmcomms"), wire)
+			expectedReply := command
+			if tc.buffer {
+				// While IBD is buffering, the sender's clock can be ahead of
+				// Geth's. The final import then reports ErrFutureBlock.
+				request = zmq4.NewMsgFrom([]byte("nevmconnectpair"), futureNEVMBlockPair(t))
+				expectedReply = "connected"
+			}
+			if err := core.SendMulti(request); err != nil {
 				t.Fatal(err)
 			}
-			if tc.exit == 0 {
+			if tc.name != "occupied_port" {
 				reply, err := core.Recv()
-				if err != nil || len(reply.Frames) != 2 || string(reply.Frames[1]) != command {
-					t.Fatalf("expected startup acknowledgement, got %q, %v", reply.Frames, err)
+				if err != nil || len(reply.Frames) != 2 || string(reply.Frames[1]) != expectedReply {
+					t.Fatalf("expected %q, got %q, %v", expectedReply, reply.Frames, err)
 				}
-				if err := core.SendMulti(zmq4.NewMsgFrom([]byte("nevmcomms"), []byte("\ndisconnect"))); err != nil {
+				if tc.name == "interrupted_final_flush" {
+					geth.Interrupt()
+					if geth.Err != nil {
+						t.Fatal(geth.Err)
+					}
+				} else if err := core.SendMulti(zmq4.NewMsgFrom([]byte("nevmcomms"), []byte("\ndisconnect"))); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -86,9 +119,37 @@ func TestNEVMPeerStartupExitStatus(t *testing.T) {
 			if got := geth.ExitStatus(); got != tc.exit {
 				t.Fatalf("exit status %d, want %d: %s", got, tc.exit, geth.StderrText())
 			}
-			if tc.exit != 0 && !strings.Contains(geth.StderrText(), "\nstart NEVM P2P server:") {
-				t.Fatalf("missing deferred startup error: %s", geth.StderrText())
+			if tc.cliError != "" && !strings.Contains(geth.StderrText(), "\n"+tc.cliError) {
+				t.Fatalf("missing CLI error %q: %s", tc.cliError, geth.StderrText())
 			}
 		})
 	}
+}
+
+// SYSCOIN: generate an ordinary first block with a sender clock ahead of the test daemon.
+func futureNEVMBlockPair(t *testing.T) []byte {
+	t.Helper()
+	genesis := core.DefaultTanenbaumGenesisBlock()
+	engine := beacon.New(ethash.NewFaker())
+	defer engine.Close()
+	db, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, func(_ int, gen *core.BlockGen) {
+		gen.OffsetTime(time.Now().Add(time.Hour).Unix() - int64(gen.Timestamp()))
+		gen.SetDifficulty(big.NewInt(1))
+	})
+	defer db.Close()
+	block := blocks[0]
+	data, err := rlp.EncodeToBytes(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair := wire.NEVMBlockWire{
+		NEVMBlockHash: block.Hash().Bytes(), TxRoot: block.TxHash().Bytes(), ReceiptRoot: block.ReceiptHash().Bytes(),
+		NEVMBlockData: data, SYSBlockHash: common.HexToHash("0x01").Bytes(), BTCPrevHash: common.Hash{}.Bytes(),
+	}
+	encoded := bytes.NewBuffer(binary.LittleEndian.AppendUint64(nil, block.NumberU64()))
+	encoded.Write(common.Hash{}.Bytes())
+	if err := pair.Serialize(encoded); err != nil {
+		t.Fatal(err)
+	}
+	return encoded.Bytes()
 }

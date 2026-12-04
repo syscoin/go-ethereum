@@ -117,6 +117,7 @@ type Ethereum struct {
 
 	networkStartRequested bool  // SYSCOIN: under bufferLock, import immediately after the final IBD drain.
 	nevmPeerStartupErr    error // SYSCOIN: under lock, retained through deferred startup shutdown.
+	nevmShutdownErr       error // SYSCOIN: under lock, retained after Stop for the CLI.
 }
 
 var batchSize = 100
@@ -713,6 +714,16 @@ func (s *Ethereum) NEVMPeerStartupError() error {
 	return s.nevmPeerStartupErr
 }
 
+// NEVMTerminalError returns the SYSCOIN failure to report after the node stops.
+func (s *Ethereum) NEVMTerminalError() error {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	if s.nevmPeerStartupErr != nil {
+		return s.nevmPeerStartupErr
+	}
+	return s.nevmShutdownErr
+}
+
 // Waits until no new blocks arrive for 5 consecutive seconds
 func (s *Ethereum) waitForSyncCompletion() bool {
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -939,6 +950,10 @@ func (s *Ethereum) Stop() error {
 	flushErr := s.flushBufferedBlocks()
 	if flushErr != nil {
 		flushErr = fmt.Errorf("flush buffered NEVM blocks on shutdown: %w", flushErr)
+		// SYSCOIN: publish before Node.Close releases CLI waiters.
+		s.lock.Lock()
+		s.nevmShutdownErr = flushErr
+		s.lock.Unlock()
 		log.Error("Failed to flush buffered blocks on shutdown", "err", flushErr)
 	}
 	// Stop all the peer-related stuff first.
