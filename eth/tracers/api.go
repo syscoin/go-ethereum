@@ -998,6 +998,8 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 				EnablePreimageRecording: true,
 			}
 		}
+		// SYSCOIN: block replay reuses this EVM. Install the current transaction's file logger.
+		evm.Config = vmConf
 		// Execute the transaction and flush any traces to disk
 		statedb.SetTxContext(tx.Hash(), i)
 		// SYSCOIN: transactions preceding the requested one have no trace hooks.

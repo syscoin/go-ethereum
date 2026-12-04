@@ -17,9 +17,11 @@
 package tracers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"os"
 	"reflect"
@@ -186,6 +188,70 @@ func TestSyscoinTraceFileMetadataCleanup(t *testing.T) {
 		if err != nil || len(entries) != 0 {
 			t.Fatalf("invalidated trace files remain: %v, err %v", entries, err)
 		}
+	}
+}
+
+// SYSCOIN: exercise the file logger on the EVM used for block replay.
+func TestSyscoinTraceFileOpcodes(t *testing.T) {
+	accounts := newAccounts(3)
+	genesis := &core.Genesis{
+		Config: params.TestChainConfig,
+		Alloc: types.GenesisAlloc{
+			accounts[0].addr: {Balance: big.NewInt(params.Ether)},
+			accounts[1].addr: {Code: common.FromHex("0x600060000100")}, // PUSH1 PUSH1 ADD STOP
+			accounts[2].addr: {Code: common.FromHex("0x600060000200")}, // PUSH1 PUSH1 MUL STOP
+		},
+	}
+	backend := newTestBackend(t, 1, genesis, func(_ int, block *core.BlockGen) {
+		for i, account := range accounts[1:] {
+			tx, err := types.SignTx(types.NewTransaction(uint64(i), account.addr, new(big.Int), 50000, block.BaseFee(), nil), types.HomesteadSigner{}, accounts[0].key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			block.AddTx(tx)
+		}
+	})
+	t.Cleanup(backend.teardown)
+	api := NewAPI(backend)
+	block := backend.chain.GetBlockByNumber(1)
+	wantOps := [][]string{{"PUSH1", "PUSH1", "ADD", "STOP"}, {"PUSH1", "PUSH1", "MUL", "STOP"}}
+	for _, tc := range []struct {
+		name   string
+		config *StdTraceConfig
+		want   [][]string
+	}{
+		{"whole_block", nil, wantOps},
+		{"second_transaction", &StdTraceConfig{TxHash: block.Transactions()[1].Hash()}, wantOps[1:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files, err := api.StandardTraceBlockToFile(context.Background(), block.Hash(), tc.config)
+			t.Cleanup(func() { removeSyscoinTraceFiles(files) })
+			if err != nil || len(files) != len(tc.want) {
+				t.Fatalf("want %d trace files, got %v, error %v", len(tc.want), files, err)
+			}
+			for i, file := range files {
+				data, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				decoder := json.NewDecoder(bytes.NewReader(data))
+				var ops []string
+				for {
+					var record struct{ OpName string }
+					if err := decoder.Decode(&record); err == io.EOF {
+						break
+					} else if err != nil {
+						t.Fatal(err)
+					}
+					if record.OpName != "" {
+						ops = append(ops, record.OpName)
+					}
+				}
+				if !reflect.DeepEqual(ops, tc.want[i]) {
+					t.Fatalf("trace %d contains opcodes %v, want %v", i, ops, tc.want[i])
+				}
+			}
+		})
 	}
 }
 
