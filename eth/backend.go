@@ -115,7 +115,8 @@ type Ethereum struct {
 	blockConnectBuffer []*types.NEVMBlockConnect
 	bufferLock         sync.Mutex
 
-	networkStartRequested bool // SYSCOIN: under bufferLock, import immediately after the final IBD drain.
+	networkStartRequested bool  // SYSCOIN: under bufferLock, import immediately after the final IBD drain.
+	nevmPeerStartupErr    error // SYSCOIN: under lock, retained through deferred startup shutdown.
 }
 
 var batchSize = 100
@@ -662,13 +663,11 @@ func (s *Ethereum) networkingLoop(sub *event.TypeMuxSubscription) {
 					}
 					log.Info("5 seconds passed without new blocks. Starting network...")
 					if err := s.p2pServer.Start(); err != nil {
-						log.Error("Error starting p2pServer", "err", err)
-						s.Shutdown()
+						s.failNEVMPeerStartup(fmt.Errorf("start NEVM P2P server: %w", err))
 						return
 					}
 					if err := s.setupDiscovery(); err != nil {
-						log.Error("Error starting protocol discovery", "err", err)
-						s.Shutdown()
+						s.failNEVMPeerStartup(fmt.Errorf("start NEVM protocol discovery: %w", err))
 						return
 					}
 					// SYSCOIN: commit peer activation against shutdown. ZMQ already
@@ -690,6 +689,28 @@ func (s *Ethereum) networkingLoop(sub *event.TypeMuxSubscription) {
 			}
 		}
 	}
+}
+
+// SYSCOIN: report a deferred peer startup error to the CLI after normal cleanup.
+func (s *Ethereum) failNEVMPeerStartup(err error) {
+	s.lock.Lock()
+	select {
+	case <-s.closeHandler:
+		s.lock.Unlock()
+		return
+	default:
+		s.nevmPeerStartupErr = err
+	}
+	s.lock.Unlock()
+	log.Error("NEVM peer startup failed", "err", err)
+	s.Shutdown()
+}
+
+// NEVMPeerStartupError returns the terminal failure of deferred Syscoin peer startup.
+func (s *Ethereum) NEVMPeerStartupError() error {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	return s.nevmPeerStartupErr
 }
 
 // Waits until no new blocks arrive for 5 consecutive seconds
@@ -943,7 +964,7 @@ func (s *Ethereum) Stop() error {
 
 // SYSCOIN
 func (s *Ethereum) Shutdown() {
-	log.Info("Ethereum shutdown explicitly requested via ZMQ...")
+	log.Info("Shutting down Sysgeth")
 
 	go func() {
 		if err := s.stack.Close(); err != nil {

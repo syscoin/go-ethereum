@@ -320,6 +320,9 @@ func TestNEVMDiscoveryActivationFailure(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("failed network activation did not shut down the node")
 			}
+			if err := eth.NEVMPeerStartupError(); err == nil {
+				t.Fatal("deferred peer startup failure was lost during shutdown")
+			}
 			select {
 			case <-dialer.attempts:
 				t.Fatal("failed authorization dialed a peer")

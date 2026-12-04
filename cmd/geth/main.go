@@ -360,12 +360,12 @@ func geth(ctx *cli.Context) error {
 	}
 
 	prepare(ctx)
-	stack := makeFullNode(ctx)
+	stack, backend := makeFullNode(ctx)
 	defer stack.Close()
 
 	startNode(ctx, stack, false)
 	stack.Wait()
-	return nil
+	return backend.NEVMPeerStartupError() // SYSCOIN: the deferred listener can fail after StartNode succeeds.
 }
 
 // startNode boots up the system node and all registered protocols, after which
