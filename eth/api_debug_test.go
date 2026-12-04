@@ -442,4 +442,53 @@ func TestAccountRangeCanonicalHash(t *testing.T) {
 	}
 }
 
+func TestModifiedAccountsIncludesDeletedAccounts(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	removed, added, unchanged := common.Address{1}, common.Address{2}, common.Address{3}
+	// Under the pre-Cancun rules the contract disappears and its balance creates the beneficiary.
+	code := program.New().Push(added.Bytes()).Op(vm.SELFDESTRUCT).Bytes()
+	genesis := &core.Genesis{Config: params.AllEthashProtocolChanges, GasLimit: 5_000_000, Alloc: types.GenesisAlloc{
+		sender:    {Balance: big.NewInt(params.Ether)},
+		removed:   {Code: code, Balance: big.NewInt(1)},
+		unchanged: {Balance: big.NewInt(1)},
+	}}
+	engine := ethash.NewFaker()
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, func(_ int, b *core.BlockGen) {
+		b.AddTx(types.MustSignNewTx(key, b.Signer(), &types.LegacyTx{
+			To: &removed, Gas: 100_000, GasPrice: big.NewInt(params.InitialBaseFee),
+		}))
+	})
+	defer genDB.Close()
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	cache := core.DefaultCacheConfigWithScheme(rawdb.HashScheme)
+	cache.Preimages = true
+	chain, err := core.NewBlockChain(db, cache, genesis, nil, engine, vm.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+	if _, err := chain.InsertChain(blocks); err != nil {
+		t.Fatal(err)
+	}
+	api := NewDebugAPI(&Ethereum{blockchain: chain})
+	block := blocks[0]
+	want := []common.Address{sender, block.Coinbase(), added, removed}
+	slices.SortFunc(want, func(a, b common.Address) int {
+		return crypto.Keccak256Hash(a.Bytes()).Cmp(crypto.Keccak256Hash(b.Bytes()))
+	})
+	byNumber, err := api.GetModifiedAccountsByNumber(block.NumberU64(), nil)
+	if err != nil || !slices.Equal(byNumber, want) {
+		t.Fatalf("number lookup returned %v, want %v, err %v", byNumber, want, err)
+	}
+	byHash, err := api.GetModifiedAccountsByHash(block.Hash(), nil)
+	if err != nil || !slices.Equal(byHash, want) {
+		t.Fatalf("hash lookup returned %v, want %v, err %v", byHash, want, err)
+	}
+}
+
 // SYSCOIN END: Debug account RPC regressions.

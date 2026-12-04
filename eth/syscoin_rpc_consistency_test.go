@@ -404,6 +404,13 @@ func TestModifiedAccountsReturnsTrieReadError(t *testing.T) {
 	if changed != nil || !errors.As(err, &missing) || missing.NodeHash != child {
 		t.Fatalf("unavailable child returned accounts=%v error=%v", changed, err)
 	}
+	// The same unreadable leaf must also fail a query covering only removals.
+	old := types.NewBlockWithHeader(&types.Header{Root: end.Root(), Number: big.NewInt(0)})
+	empty := types.NewBlockWithHeader(&types.Header{Root: types.EmptyRootHash, Number: big.NewInt(1)})
+	changed, err = api.getModifiedAccounts(old, empty)
+	if changed != nil || !errors.As(err, &missing) || missing.NodeHash != child {
+		t.Fatalf("unavailable removed account returned accounts=%v error=%v", changed, err)
+	}
 }
 
 func TestSyscoinRPCHistoricalSYSHash(t *testing.T) {

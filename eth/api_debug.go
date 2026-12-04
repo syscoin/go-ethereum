@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -341,28 +343,44 @@ func (api *DebugAPI) getModifiedAccounts(startBlock, endBlock *types.Block) ([]c
 	if err != nil {
 		return nil, err
 	}
-	oldIt, err := oldTrie.NodeIterator([]byte{})
-	if err != nil {
-		return nil, err
-	}
-	newIt, err := newTrie.NodeIterator([]byte{})
-	if err != nil {
-		return nil, err
-	}
-	diff, _ := trie.NewDifferenceIterator(oldIt, newIt)
-	iter := trie.NewIterator(diff)
-
-	var dirty []common.Address
-	for iter.Next() {
-		key := newTrie.GetKey(iter.Key)
-		if key == nil {
-			return nil, fmt.Errorf("no preimage found for hash %x", iter.Key)
+	// SYSCOIN: compare in both directions so removed accounts have a leaf and
+	// preimage in the old trie. Updated accounts occur in both differences.
+	changed := make(map[common.Hash]common.Address)
+	collect := func(from, to *trie.StateTrie) error {
+		fromIt, err := from.NodeIterator(nil)
+		if err != nil {
+			return err
 		}
-		dirty = append(dirty, common.BytesToAddress(key))
+		toIt, err := to.NodeIterator(nil)
+		if err != nil {
+			return err
+		}
+		diff, _ := trie.NewDifferenceIterator(fromIt, toIt)
+		iter := trie.NewIterator(diff)
+		for iter.Next() {
+			hash := common.BytesToHash(iter.Key)
+			if _, seen := changed[hash]; seen {
+				continue
+			}
+			key := to.GetKey(iter.Key)
+			if key == nil {
+				return fmt.Errorf("no preimage found for hash %x", iter.Key)
+			}
+			changed[hash] = common.BytesToAddress(key)
+		}
+		// SYSCOIN: backport go-ethereum#35688. A trie read failure also ends iteration.
+		return iter.Err
 	}
-	// SYSCOIN: backport go-ethereum#35688. A trie read failure also ends iteration.
-	if iter.Err != nil {
-		return nil, iter.Err
+	if err := collect(oldTrie, newTrie); err != nil {
+		return nil, err
+	}
+	if err := collect(newTrie, oldTrie); err != nil {
+		return nil, err
+	}
+	// Preserve the RPC's trie-key order across both sets of leaves.
+	var dirty []common.Address
+	for _, hash := range slices.SortedFunc(maps.Keys(changed), common.Hash.Cmp) {
+		dirty = append(dirty, changed[hash])
 	}
 	return dirty, nil
 }
