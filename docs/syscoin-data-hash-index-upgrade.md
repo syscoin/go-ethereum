@@ -93,3 +93,7 @@ pending and simulated EVM state retain their existing current-tip metadata
 semantics. Long historical traces can therefore require retry after a normal
 head change; this patch does not reconstruct metadata for their historical
 block or change consensus execution rules.
+
+When hash-mode tracing regenerates historical EVM state, it follows the
+requested block's ancestry and checks each replayed state root against its
+header. A mismatch returns a historical-state error to the caller.

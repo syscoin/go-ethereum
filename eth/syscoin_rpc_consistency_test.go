@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/core/vm/program"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
@@ -220,6 +221,110 @@ func TestSyscoinRPCCanonicalChangeInvalidatesCall(t *testing.T) {
 						f.checkCall(t, metadata)
 					})
 				}
+			}
+		}
+	}
+}
+
+func TestHistoricalReplayVerifiesStateRoot(t *testing.T) {
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := common.HexToAddress("0x7777")
+	mn := common.HexToAddress("0x3456")
+	// Store the result of the NEVM address lookup in slot zero.
+	code := program.New().Mstore(mn.Bytes(), 0).StaticCall(nil, 0x62, 0, len(mn), 32, 32).
+		Op(vm.POP).Push(32).Op(vm.MLOAD).Push(0).Op(vm.SSTORE, vm.STOP).Bytes()
+	genesis := &core.Genesis{Config: &config, BaseFee: big.NewInt(params.InitialBaseFee), GasLimit: 5_000_000,
+		Alloc: types.GenesisAlloc{crypto.PubkeyToAddress(key.PublicKey): {Balance: big.NewInt(params.Ether)}, reader: {Code: code}},
+	}
+	db := newNEVMTestMemoryDatabase()
+	engine := ethash.NewFaker()
+	chain, err := core.NewBlockChain(db, core.DefaultCacheConfigWithScheme(rawdb.HashScheme), genesis, nil, engine, vm.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { chain.Stop(); db.Close() })
+	backend := &EthAPIBackend{eth: &Ethereum{blockchain: chain, chainDb: db, engine: engine}}
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 2, func(i int, b *core.BlockGen) {
+		if i == 0 {
+			b.AddTxWithChain(chain, types.MustSignNewTx(key, b.Signer(), &types.LegacyTx{To: &reader, Gas: 200_000, GasPrice: big.NewInt(params.InitialBaseFee)}))
+		}
+	})
+	t.Cleanup(func() { genDB.Close() })
+	for _, block := range blocks {
+		block.NevmBlockConnect = makeNEVMConnect(block, block.Hash().Bytes())
+	}
+	blocks[1].NevmBlockConnect.Diff.AddedMNNEVM = []wire.NEVMAddressEntry{{Address: mn.Bytes(), CollateralHeight: 12}}
+	if _, err := chain.InsertChain(blocks[:1]); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	base, releaseBase, err := backend.StateAtBlock(ctx, chain.Genesis(), 0, nil, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseBase()
+	replayed, release, err := backend.StateAtBlock(ctx, blocks[0], 1, base.Copy(), false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := replayed.GetState(reader, common.Hash{}); got != (common.Hash{}) {
+		t.Fatalf("unexpected pre-registration value %x", got)
+	}
+	release()
+	if _, err := chain.InsertChain(blocks[1:]); err != nil {
+		t.Fatal(err)
+	}
+	_, before, _ := base.Database().TrieDB().Size()
+	replayed, release, err = backend.StateAtBlock(ctx, blocks[0], 1, base.Copy(), false, false)
+	if err == nil || !strings.Contains(err.Error(), "replayed root") || replayed != nil || release != nil {
+		t.Fatalf("replay with later metadata: state=%v release=%t err=%v", replayed, release != nil, err)
+	}
+	if _, after, _ := base.Database().TrieDB().Size(); after != before {
+		t.Fatalf("failed replay retained trie nodes: size before %v, after %v", before, after)
+	}
+	t.Run("stored_side_branch", func(t *testing.T) {
+		// Only the bodies are stored for this fork, so both blocks must be
+		// replayed from genesis. Lookup by height would select the other fork.
+		sideDB, side, _ := core.GenerateChainWithGenesis(genesis, engine, 2, func(_ int, b *core.BlockGen) {
+			b.SetCoinbase(common.HexToAddress("0xabcd"))
+		})
+		defer sideDB.Close()
+		for _, b := range side {
+			rawdb.WriteBlock(db, b)
+		}
+		replayed, release, err := backend.StateAtBlock(ctx, side[1], 2, nil, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if got := replayed.IntermediateRoot(true); got != side[1].Root() {
+			t.Fatalf("replayed side branch root %v, want %v", got, side[1].Root())
+		}
+	})
+}
+
+func TestTraceTransactionIndexBeforeStateLookup(t *testing.T) {
+	f := newSyscoinRPCFixture(t, rawdb.HashScheme, "disconnect")
+	ctx := context.Background()
+	_, _, s, release, err := f.backend.StateAtTransaction(ctx, f.block, 0, 1)
+	if err != nil || s == nil {
+		t.Fatalf("empty block index zero: state=%v err=%v", s, err)
+	}
+	release()
+	header := f.block.Header()
+	header.ParentHash = common.HexToHash("0xdead") // Any attempted parent lookup would fail differently.
+	empty := types.NewBlockWithHeader(header)
+	oneTx := empty.WithBody(types.Body{Transactions: types.Transactions{types.NewTx(&types.LegacyTx{})}})
+	for _, block := range []*types.Block{empty, oneTx} {
+		for _, index := range []int{-1, 1} {
+			_, _, s, release, err := f.backend.StateAtTransaction(ctx, block, index, 1)
+			if err == nil || !strings.Contains(err.Error(), "out of range") || s != nil || release != nil {
+				t.Fatalf("block with %d transactions, index %d: state=%v release=%t err=%v", len(block.Transactions()), index, s, release != nil, err)
 			}
 		}
 	}
