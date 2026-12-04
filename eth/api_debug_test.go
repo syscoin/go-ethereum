@@ -410,3 +410,36 @@ func TestStorageRangeAtReadFailures(t *testing.T) {
 }
 
 // SYSCOIN END: Storage range regressions.
+
+// SYSCOIN BEGIN: Debug account RPC regressions.
+func TestAccountRangeCanonicalHash(t *testing.T) {
+	eth, genesis, engine := newNEVMPairTestEthereum(t, true)
+	eth.APIBackend = &EthAPIBackend{eth: eth}
+	api := NewDebugAPI(eth)
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, nil)
+	defer genDB.Close()
+	block := blocks[0]
+	sysHash := common.HexToHash("0x42")
+	if err := eth.AddBlock(makeNEVMConnect(block, sysHash.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	query := func(requireCanonical bool) (state.Dump, error) {
+		return api.AccountRange(rpc.BlockNumberOrHashWithHash(block.Hash(), requireCanonical), nil, 1, true, true, true)
+	}
+	before, err := query(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eth.DeleteBlock(makeNEVMDisconnect(sysHash.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := query(true); err == nil || err.Error() != "hash is not currently canonical" {
+		t.Fatalf("canonical lookup after disconnect returned %v", err)
+	}
+	after, err := query(false)
+	if err != nil || after.Root != before.Root {
+		t.Fatalf("side-chain lookup returned root %s, want %s, err %v", after.Root, before.Root, err)
+	}
+}
+
+// SYSCOIN END: Debug account RPC regressions.

@@ -169,10 +169,11 @@ func (api *DebugAPI) AccountRange(blockNrOrHash rpc.BlockNumberOrHash, start hex
 				return state.Dump{}, err
 			}
 		}
-	} else if hash, ok := blockNrOrHash.Hash(); ok {
-		block := api.eth.blockchain.GetBlockByHash(hash)
-		if block == nil {
-			return state.Dump{}, fmt.Errorf("block %s not found", hash.Hex())
+	} else if _, ok := blockNrOrHash.Hash(); ok {
+		// SYSCOIN: honor requireCanonical before reading a retained block's state.
+		block, err := api.eth.APIBackend.BlockByNumberOrHash(context.Background(), blockNrOrHash)
+		if err != nil {
+			return state.Dump{}, err
 		}
 		stateDb, err = api.eth.BlockChain().StateAt(block.Root())
 		if err != nil {
