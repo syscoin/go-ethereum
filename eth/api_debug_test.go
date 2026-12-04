@@ -18,7 +18,10 @@ package eth
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"slices"
 	"strings"
@@ -26,11 +29,18 @@ import (
 
 	"github.com/davecgh/go-spew/spew"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/ethash"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
 )
@@ -214,7 +224,7 @@ func TestStorageRangeAt(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		result, err := storageRangeAt(sdb, root, addr, test.start, test.limit)
+		result, err := storageRangeAt(sdb, addr, test.start, test.limit)
 		if err != nil {
 			t.Error(err)
 		}
@@ -222,5 +232,154 @@ func TestStorageRangeAt(t *testing.T) {
 			t.Fatalf("wrong result for range %#x.., limit %d:\ngot %s\nwant %s",
 				test.start, test.limit, dumper.Sdump(result), dumper.Sdump(&test.want))
 		}
+	}
+}
+
+// SYSCOIN: enumerate the replayed prefix through the actual debug RPC.
+func TestStorageRangeAtTransactionPrefix(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := common.Address{1}
+	existingAddr := common.Address{2}
+	slot := common.Hash{}
+	parentValue := common.BigToHash(big.NewInt(7))
+	slotHash := crypto.Keccak256Hash(slot[:])
+	code := program.New().Push(0).Op(vm.CALLDATALOAD).Push(0).Op(vm.SSTORE, vm.STOP).Bytes()
+	genesis := &core.Genesis{Config: params.AllEthashProtocolChanges, GasLimit: 5_000_000, Alloc: types.GenesisAlloc{
+		crypto.PubkeyToAddress(key.PublicKey): {Balance: big.NewInt(params.Ether)},
+		addr:                                  {Code: code},
+		existingAddr:                          {Code: code, Storage: map[common.Hash]common.Hash{slot: parentValue}},
+	}}
+	engine := ethash.NewFaker()
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, func(_ int, b *core.BlockGen) {
+		for index, op := range []struct {
+			to    common.Address
+			value int64
+		}{{addr, 1}, {addr, 2}, {addr, 0}, {addr, 3}, {existingAddr, 9}} {
+			b.AddTx(types.MustSignNewTx(key, b.Signer(), &types.LegacyTx{
+				Nonce: uint64(index), To: &op.to, Gas: 100_000, GasPrice: big.NewInt(params.InitialBaseFee),
+				Data: common.BigToHash(big.NewInt(op.value)).Bytes(),
+			}))
+		}
+	})
+	defer genDB.Close()
+	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
+		t.Run(scheme, func(t *testing.T) {
+			db := rawdb.NewMemoryDatabase()
+			defer db.Close()
+			chain, err := core.NewBlockChain(db, core.DefaultCacheConfigWithScheme(scheme), genesis, nil, engine, vm.Config{}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chain.Stop()
+			if _, err := chain.InsertChain(blocks); err != nil {
+				t.Fatal(err)
+			}
+			eth := &Ethereum{blockchain: chain, chainDb: db, engine: engine}
+			eth.APIBackend = &EthAPIBackend{eth: eth}
+			api := NewDebugAPI(eth)
+			ref := rpc.BlockNumberOrHashWithHash(blocks[0].Hash(), true)
+			// Its storage differs at block end, so pathdb must open the parent root.
+			prior, err := api.StorageRangeAt(context.Background(), ref, 0, existingAddr, nil, 4)
+			if err != nil || len(prior.Storage) != 1 || prior.Storage[slotHash].Value != parentValue {
+				t.Fatalf("parent storage: result %+v, err %v", prior, err)
+			}
+			for index, value := range []int64{0, 1, 2, 0, 3} {
+				result, err := api.StorageRangeAt(context.Background(), ref, index, addr, nil, 4)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if value == 0 {
+					if len(result.Storage) != 0 || result.NextKey != nil {
+						t.Fatalf("index %d: expected empty storage, got %+v", index, result)
+					}
+				} else if len(result.Storage) != 1 || result.Storage[slotHash].Value != common.BigToHash(big.NewInt(value)) || result.NextKey != nil {
+					t.Fatalf("index %d: expected slot value %d, got %+v", index, value, result)
+				}
+			}
+			for _, tc := range []struct{ root, value common.Hash }{{chain.Genesis().Root(), common.Hash{}}, {blocks[0].Root(), common.BigToHash(big.NewInt(3))}} {
+				s, err := chain.StateAt(tc.root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := s.GetState(addr, slot); got != tc.value || s.Error() != nil {
+					t.Fatalf("persisted state changed: value %x, err %v", got, s.Error())
+				}
+			}
+		})
+	}
+}
+
+func TestStorageRangeAtReadFailures(t *testing.T) {
+	disk := &disconnectTestDB{Database: rawdb.NewMemoryDatabase()}
+	defer disk.Close()
+	triedb := triedb.NewDatabase(disk, triedb.HashDefaults)
+	defer triedb.Close()
+	db := state.NewDatabase(triedb, nil)
+	s, err := state.New(types.EmptyRootHash, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := common.Address{1}
+	s.SetNonce(common.Address{2}, 1, tracing.NonceChangeUnspecified)
+	for i := byte(1); i <= 4; i++ {
+		s.SetState(addr, common.Hash{i}, common.Hash{i})
+	}
+	root, err := s.Commit(0, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := triedb.Commit(root, false); err != nil {
+		t.Fatal(err)
+	}
+	s, err = state.New(root, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storage, err := s.StorageTrieForIteration(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accountKey := crypto.Keccak256Hash(addr.Bytes())
+	for _, tc := range []struct {
+		name string
+		tr   state.Trie
+		key  []byte
+	}{
+		{"account", s.GetTrie(), accountKey.Bytes()},
+		{"storage-lookahead", storage, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			it, err := tc.tr.NodeIterator(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var child common.Hash
+			for it.Next(true) {
+				if it.Leaf() && (tc.key == nil || bytes.Equal(it.LeafKey(), tc.key)) {
+					child = it.Parent() // For storage, fail the fourth leaf while paginating.
+				}
+			}
+			if err := it.Error(); err != nil || child == (common.Hash{}) || child == tc.tr.Hash() {
+				t.Fatalf("expected a stored child node, got %x, err %v", child, err)
+			}
+			view, err := state.New(root, db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			disk.readMu.Lock()
+			disk.readKey, disk.readErr = child.Bytes(), errors.New("state read unavailable")
+			disk.readMu.Unlock()
+			result, err := storageRangeAt(view, addr, nil, 3)
+			disk.readMu.Lock()
+			disk.readKey = nil
+			disk.readMu.Unlock()
+			var missing *trie.MissingNodeError
+			if result.Storage != nil || result.NextKey != nil || !errors.As(err, &missing) || missing.NodeHash != child {
+				t.Fatalf("failed read returned result %+v, err %v", result, err)
+			}
+		})
 	}
 }

@@ -27,7 +27,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -226,18 +225,17 @@ func (api *DebugAPI) StorageRangeAt(ctx context.Context, blockNrOrHash rpc.Block
 	}
 	defer release()
 
-	return storageRangeAt(statedb, block.Root(), contractAddress, keyStart, maxResult)
+	return storageRangeAt(statedb, contractAddress, keyStart, maxResult)
 }
 
-func storageRangeAt(statedb *state.StateDB, root common.Hash, address common.Address, start []byte, maxResult int) (StorageRangeResult, error) {
-	storageRoot := statedb.GetStorageRoot(address)
-	if storageRoot == types.EmptyRootHash || storageRoot == (common.Hash{}) {
-		return StorageRangeResult{}, nil // empty storage
-	}
-	id := trie.StorageTrieID(root, crypto.Keccak256Hash(address.Bytes()), storageRoot)
-	tr, err := trie.NewStateTrie(id, statedb.Database().TrieDB())
+func storageRangeAt(statedb *state.StateDB, address common.Address, start []byte, maxResult int) (StorageRangeResult, error) {
+	// SYSCOIN: enumerate the replayed state before the requested transaction.
+	tr, err := statedb.StorageTrieForIteration(address)
 	if err != nil {
 		return StorageRangeResult{}, err
+	}
+	if tr == nil || tr.Hash() == types.EmptyRootHash {
+		return StorageRangeResult{}, nil
 	}
 	trieIt, err := tr.NodeIterator(start)
 	if err != nil {
@@ -245,7 +243,12 @@ func storageRangeAt(statedb *state.StateDB, root common.Hash, address common.Add
 	}
 	it := trie.NewIterator(trieIt)
 	result := StorageRangeResult{Storage: storageMap{}}
-	for i := 0; i < maxResult && it.Next(); i++ {
+	for it.Next() {
+		if len(result.Storage) >= maxResult {
+			next := common.BytesToHash(it.Key)
+			result.NextKey = &next
+			break
+		}
 		_, content, _, err := rlp.Split(it.Value)
 		if err != nil {
 			return StorageRangeResult{}, err
@@ -257,10 +260,8 @@ func storageRangeAt(statedb *state.StateDB, root common.Hash, address common.Add
 		}
 		result.Storage[common.BytesToHash(it.Key)] = e
 	}
-	// Add the 'next key' so clients can continue downloading.
-	if it.Next() {
-		next := common.BytesToHash(it.Key)
-		result.NextKey = &next
+	if it.Err != nil {
+		return StorageRangeResult{}, it.Err
 	}
 	return result, nil
 }
