@@ -299,7 +299,10 @@ func TestStorageRangeAtTransactionPrefix(t *testing.T) {
 					t.Fatalf("index %d: expected slot value %d, got %+v", index, value, result)
 				}
 			}
-			for _, tc := range []struct{ root, value common.Hash }{{chain.Genesis().Root(), common.Hash{}}, {blocks[0].Root(), common.BigToHash(big.NewInt(3))}} {
+			for _, tc := range []struct{ root, value common.Hash }{
+				{chain.Genesis().Root(), common.Hash{}},
+				{blocks[0].Root(), common.BigToHash(big.NewInt(3))},
+			} {
 				s, err := chain.StateAt(tc.root)
 				if err != nil {
 					t.Fatal(err)
@@ -310,6 +313,28 @@ func TestStorageRangeAtTransactionPrefix(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStorageRangeAtPreservesJournal(t *testing.T) {
+	s, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, slot := common.Address{1}, common.Hash{1}
+	s.SetState(addr, slot, common.Hash{1})
+	s.Finalise(false)
+	snapshot := s.Snapshot()
+	s.SetState(addr, slot, common.Hash{2})
+	check := func(want common.Hash) {
+		t.Helper()
+		result, err := storageRangeAt(s, addr, nil, 1)
+		if err != nil || result.Storage[crypto.Keccak256Hash(slot[:])].Value != want {
+			t.Fatalf("want value %x, got %+v, err %v", want, result, err)
+		}
+	}
+	check(common.Hash{2})
+	s.RevertToSnapshot(snapshot)
+	check(common.Hash{1})
 }
 
 func TestStorageRangeAtReadFailures(t *testing.T) {
