@@ -29,8 +29,11 @@ import (
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/console/prompt"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/internal/debug"
 	"github.com/ethereum/go-ethereum/internal/flags"
 	"github.com/ethereum/go-ethereum/log"
@@ -418,28 +421,54 @@ func startNode(ctx *cli.Context, stack *node.Node, isConsole bool) {
 			}
 		}
 	}()
+}
 
-	// Spawn a standalone goroutine for status synchronization monitoring,
-	// close the node when synchronization is complete if user required.
-	if ctx.Bool(utils.ExitWhenSyncedFlag.Name) {
-		go func() {
-			sub := stack.EventMux().Subscribe(downloader.DoneEvent{})
-			defer sub.Unsubscribe()
-			for {
-				event := <-sub.Chan()
-				if event == nil {
-					continue
-				}
-				done, ok := event.Data.(downloader.DoneEvent)
-				if !ok {
-					continue
-				}
-				if timestamp := time.Unix(int64(done.Latest.Time), 0); time.Since(timestamp) < 10*time.Minute {
-					log.Info("Synchronisation completed", "latestnum", done.Latest.Number, "latesthash", done.Latest.Hash(),
-						"age", common.PrettyAge(timestamp))
-					stack.Close()
-				}
+// SYSCOIN: The NEVM downloader publishes completion once. Its executed head
+// can reach the usual ten-minute freshness threshold on a later Core import.
+func exitWhenSynced(stack *node.Node, chain *core.BlockChain) {
+	done := stack.EventMux().Subscribe(downloader.DoneEvent{})
+	var heads chan core.ChainHeadEvent
+	var headSub event.Subscription
+	if chain.Config().SyscoinBlock != nil {
+		heads = make(chan core.ChainHeadEvent, 1)
+		headSub = chain.SubscribeChainHeadEvent(heads)
+	}
+	go func() {
+		head := waitForFreshSyncedHead(done.Chan(), heads, chain)
+		done.Unsubscribe()
+		if headSub != nil {
+			headSub.Unsubscribe()
+		}
+		if head != nil {
+			log.Info("Synchronisation completed", "latestnum", head.Number, "latesthash", head.Hash(),
+				"age", common.PrettyAge(time.Unix(int64(head.Time), 0)))
+			stack.Close()
+		}
+	}()
+}
+
+func waitForFreshSyncedHead(done <-chan *event.TypeMuxEvent, heads <-chan core.ChainHeadEvent, chain *core.BlockChain) *types.Header {
+	completed := false
+	for {
+		var head *types.Header
+		select {
+		case ev, ok := <-done:
+			if !ok {
+				return nil
 			}
-		}()
+			completed = true
+			head = ev.Data.(downloader.DoneEvent).Latest
+		case <-heads:
+			if !completed {
+				continue
+			}
+		}
+		if heads != nil {
+			// A queued event can predate a reorg or the completion event.
+			head = chain.CurrentBlock()
+		}
+		if head != nil && time.Since(time.Unix(int64(head.Time), 0)) < 10*time.Minute {
+			return head
+		}
 	}
 }

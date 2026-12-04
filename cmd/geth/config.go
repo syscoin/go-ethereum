@@ -202,6 +202,11 @@ func makeFullNode(ctx *cli.Context) (*node.Node, *eth.Ethereum) { // SYSCOIN: ex
 
 	backend, eth := utils.RegisterEthService(stack, &cfg.Eth)
 
+	// SYSCOIN: Subscribe before starting services can expose the NEVM listener.
+	if ctx.Bool(utils.ExitWhenSyncedFlag.Name) {
+		exitWhenSynced(stack, eth.BlockChain())
+	}
+
 	// Create gauge with geth system and build information
 	if eth != nil { // The 'eth' backend may be nil in light mode
 		var protos []string
