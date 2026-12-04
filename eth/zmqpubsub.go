@@ -20,6 +20,8 @@ package eth
 import (
 	"context"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings" // SYSCOIN: exact recovery durability command.
 	"sync"
@@ -46,6 +48,37 @@ func encodeSyscoinDisplayHash(serializedHash []byte) string {
 func (zmq *ZMQRep) currentNEVMBlockInfo() (uint64, string, bool) {
 	count, sysHash, ok := zmq.eth.blockchain.CurrentSyscoinPair()
 	return count, encodeSyscoinDisplayHash(sysHash), ok
+}
+
+// SYSCOIN: Core owns a managed endpoint only if its fresh challenge exists
+// inside this running node's instance directory. Never accept a caller's path.
+func (zmq *ZMQRep) managedNEVMCommand(command string) (reply string, stop bool) {
+	const denied = "managed-owner-unverified"
+	if len(command) < 2 || int(command[0]) != len(command)-1 {
+		return denied, false
+	}
+	text := command[1:]
+	verb, nonce, ok := strings.Cut(text, ":")
+	if !ok || (verb != "managed-status-v1" && verb != "managed-stop-v1") || len(nonce) != 64 {
+		return denied, false
+	}
+	for _, ch := range nonce {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return denied, false
+		}
+	}
+	if zmq.eth == nil || zmq.eth.stack == nil {
+		return denied, false
+	}
+	dir := zmq.eth.stack.InstanceDir()
+	if dir == "" {
+		return denied, false
+	}
+	marker, err := os.Lstat(filepath.Join(dir, ".syscoin-nevm-owner-"+nonce))
+	if err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
+		return denied, false
+	}
+	return text, verb == "managed-stop-v1"
 }
 
 // handleNEVMComms receives Core's serialized string, including its length byte.
@@ -185,15 +218,26 @@ func (zmq *ZMQRep) InitZMQListener() error {
 				}
 				strTopic := string(msg.Frames[0])
 				if strTopic == "nevmcomms" {
-					if string(msg.Frames[1]) == "\ndisconnect" {
+					command := string(msg.Frames[1])
+					if command == "\ndisconnect" {
 						log.Info("ZMQ: exiting...")
 						go zmq.eth.Shutdown()
 						return
 					}
-					result := zmq.handleNEVMComms(string(msg.Frames[1]))
+					var result string
+					var stop bool
+					if len(command) > 1 && strings.HasPrefix(command[1:], "managed-") {
+						result, stop = zmq.managedNEVMCommand(command)
+					} else {
+						result = zmq.handleNEVMComms(command)
+					}
 					msgSend := zmq4.NewMsgFrom([]byte("nevmcomms"), []byte(result))
 					if err := zmq.rep.SendMulti(msgSend); err != nil {
 						log.Error("ZMQ send error", "topic", strTopic, "err", err)
+					}
+					if stop {
+						zmq.eth.Shutdown()
+						return
 					}
 				} else if strTopic == "nevmconnect" || strTopic == "nevmconnectpair" {
 					var result string
