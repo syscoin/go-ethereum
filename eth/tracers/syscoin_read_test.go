@@ -24,6 +24,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
@@ -184,6 +186,95 @@ func TestSyscoinTraceFileMetadataCleanup(t *testing.T) {
 		if err != nil || len(entries) != 0 {
 			t.Fatalf("invalidated trace files remain: %v, err %v", entries, err)
 		}
+	}
+}
+
+// SYSCOIN: inject a local trie failure while preserving the canonical test chain.
+var errTraceTrie = errors.New("trace account trie unavailable")
+
+type traceFaultTrie struct{ state.Trie }
+
+func (traceFaultTrie) UpdateAccount(common.Address, *types.StateAccount, int) error {
+	return errTraceTrie
+}
+
+type traceFaultDatabase struct{ state.Database }
+
+func (db traceFaultDatabase) OpenTrie(root common.Hash) (state.Trie, error) {
+	tr, err := db.Database.OpenTrie(root)
+	if err != nil {
+		return nil, err
+	}
+	return traceFaultTrie{tr}, nil
+}
+
+type traceFaultBackend struct {
+	*syscoinReadBackend
+	parentHeight uint64
+	beforeReplay bool
+}
+
+func (b *traceFaultBackend) StateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly, preferDisk bool) (*state.StateDB, StateReleaseFunc, error) {
+	s, release, err := b.syscoinReadBackend.StateAtBlock(ctx, block, reexec, base, readOnly, preferDisk)
+	if err != nil || block.NumberU64() != b.parentHeight {
+		return s, release, err
+	}
+	s, err = state.New(block.Root(), traceFaultDatabase{s.Database()})
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	if b.beforeReplay {
+		// Model a fault already recorded while preparing the replay's parent state.
+		s.SetNonce(common.Address{1}, 1, tracing.NonceChangeUnspecified)
+		s.IntermediateRoot(true)
+	}
+	return s, release, nil
+}
+
+func TestSyscoinTraceChainProducerFault(t *testing.T) {
+	backend := &traceFaultBackend{syscoinReadBackend: newSyscoinReadBackend(t, 3), parentHeight: 1, beforeReplay: true}
+	var refs, releases atomic.Uint64
+	backend.refHook = func() { refs.Add(1) }
+	backend.relHook = func() { releases.Add(1) }
+	results := NewAPI(backend).traceChain(backend.chain.GetBlockByNumber(0), backend.chain.GetBlockByNumber(3), nil, nil)
+	var received []*blockTraceResult
+	for result := range results {
+		received = append(received, result)
+	}
+	if len(received) != 2 || received[0].Block != 1 || received[0].Error != "" || len(received[0].Traces) != 1 {
+		t.Fatalf("missing successful prefix and terminal fault: %#v", received)
+	}
+	failed := received[1]
+	if failed.Block != 2 || failed.Hash != backend.chain.GetBlockByNumber(2).Hash() ||
+		!strings.Contains(failed.Error, errTraceTrie.Error()) || len(failed.Traces) != 0 {
+		t.Fatalf("incorrect terminal failure: %#v", failed)
+	}
+	if refs.Load() != 2 || releases.Load() != refs.Load() {
+		t.Fatalf("state ownership imbalance: acquired %d, released %d", refs.Load(), releases.Load())
+	}
+}
+
+func TestSyscoinTraceFileReadFault(t *testing.T) {
+	backend := &traceFaultBackend{syscoinReadBackend: newSyscoinReadBackend(t, 1), beforeReplay: true}
+	directory := t.TempDir()
+	t.Setenv("TMPDIR", directory)
+	files, err := NewAPI(backend).StandardTraceBlockToFile(context.Background(), backend.chain.GetBlockByNumber(1).Hash(), nil)
+	if files != nil || err == nil || !strings.Contains(err.Error(), errTraceTrie.Error()) {
+		t.Fatalf("want trace read fault with no files, got %v, %v", files, err)
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("incomplete trace still on disk: %v, %v", entries, err)
+	}
+}
+
+func TestSyscoinIntermediateRootsFinalTrieFault(t *testing.T) {
+	// Transaction execution succeeds. Only writing its final account root fails.
+	backend := &traceFaultBackend{syscoinReadBackend: newSyscoinReadBackend(t, 1)}
+	roots, err := NewAPI(backend).IntermediateRoots(context.Background(), backend.chain.GetBlockByNumber(1).Hash(), nil)
+	if roots != nil || err == nil || !strings.Contains(err.Error(), errTraceTrie.Error()) {
+		t.Fatalf("want final trie fault with no roots, got %v, %v", roots, err)
 	}
 }
 

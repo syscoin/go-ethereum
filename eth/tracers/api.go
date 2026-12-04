@@ -332,7 +332,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 		pend    = new(sync.WaitGroup)
 		ctx     = context.Background()
 		taskCh  = make(chan *blockTraceTask, threads)
-		resCh   = make(chan *blockTraceTask, threads)
+		resCh   = make(chan *blockTraceResult, threads) // SYSCOIN: carries worker traces and terminal producer errors.
 		tracker = newStateTracker(maximumPendingTraceStates, start.NumberU64())
 	)
 	for th := 0; th < threads; th++ {
@@ -378,7 +378,9 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 
 				// Stream the result back to the result catcher or abort on teardown
 				select {
-				case resCh <- task:
+				case resCh <- &blockTraceResult{
+					Block: hexutil.Uint64(task.block.NumberU64()), Hash: task.block.Hash(), Traces: task.results,
+				}:
 				case <-closed:
 					// SYSCOIN: continue draining taskCh to release queued states.
 				}
@@ -393,6 +395,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			number  uint64
 			traced  uint64
 			failed  error
+			next    *types.Block
 			statedb *state.StateDB
 			release StateReleaseFunc
 		)
@@ -408,6 +411,15 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			switch {
 			case failed != nil:
 				log.Warn("Chain tracing failed", "start", start.NumberU64(), "end", end.NumberU64(), "transactions", traced, "elapsed", time.Since(begin), "err", failed)
+				// SYSCOIN: tell subscribers where the range ended, after preceding workers finish.
+				failure := &blockTraceResult{Block: hexutil.Uint64(number + 1), Error: failed.Error()}
+				if next != nil {
+					failure.Hash = next.Hash()
+				}
+				select {
+				case resCh <- failure:
+				case <-closed:
+				}
 			case number < end.NumberU64():
 				log.Warn("Chain tracing aborted", "start", start.NumberU64(), "end", end.NumberU64(), "abort", number, "transactions", traced, "elapsed", time.Since(begin))
 			default:
@@ -429,12 +441,13 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 				log.Info("Tracing chain segment", "start", start.NumberU64(), "end", end.NumberU64(), "current", number, "transactions", traced, "elapsed", time.Since(begin))
 			}
 			// Retrieve the parent block and target block for tracing.
+			next = nil // SYSCOIN: a lookup failure has no known target hash yet.
 			block, err := api.blockByNumber(ctx, rpc.BlockNumber(number))
 			if err != nil {
 				failed = err
 				break
 			}
-			next, err := api.blockByNumber(ctx, rpc.BlockNumber(number+1))
+			next, err = api.blockByNumber(ctx, rpc.BlockNumber(number+1))
 			if err != nil {
 				failed = err
 				break
@@ -475,6 +488,8 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 				core.ProcessParentBlockHash(next.ParentHash(), evm)
 			}
 			if err := traceExecutionReadError(context, statedb); err != nil {
+				// SYSCOIN: the producer still owns this state until a worker receives it.
+				tracker.releaseState(number, release)
 				failed = err
 				break
 			}
@@ -504,18 +519,13 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			next = start.NumberU64() + 1
 			done = make(map[uint64]*blockTraceResult)
 		)
-		for res := range resCh {
-			// Queue up next received result
-			result := &blockTraceResult{
-				Block:  hexutil.Uint64(res.block.NumberU64()),
-				Hash:   res.block.Hash(),
-				Traces: res.results,
-			}
+		for result := range resCh {
+			// SYSCOIN: order the terminal failure after all earlier trace results.
 			done[uint64(result.Block)] = result
 
 			// Stream completed traces to the result channel
 			for result, ok := done[next]; ok; result, ok = done[next] {
-				if len(result.Traces) > 0 || next == end.NumberU64() {
+				if result.Error != "" || len(result.Traces) > 0 || next == end.NumberU64() {
 					// It will be blocked in case the channel consumer doesn't take the
 					// tracing result in time(e.g. the websocket connect is not stable)
 					// which will eventually block the entire chain tracer. It's the
@@ -706,6 +716,10 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		// calling IntermediateRoot will internally call Finalize on the state
 		// so any modifications are written to the trie
 		roots = append(roots, statedb.IntermediateRoot(deleteEmptyObjects))
+		// SYSCOIN: materializing the root can itself discover a trie fault.
+		if err := statedb.Error(); err != nil {
+			return nil, err
+		}
 	}
 	return roots, nil
 }
@@ -986,14 +1000,20 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		}
 		// Execute the transaction and flush any traces to disk
 		statedb.SetTxContext(tx.Hash(), i)
-		if vmConf.Tracer.OnTxStart != nil {
+		// SYSCOIN: transactions preceding the requested one have no trace hooks.
+		if vmConf.Tracer != nil && vmConf.Tracer.OnTxStart != nil {
 			vmConf.Tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
 		}
 		vmRet, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
 		if fault := traceExecutionReadError(vmctx, statedb); fault != nil {
-			return dumps, fault
+			// SYSCOIN: close the active dump before removing this request's incomplete trace.
+			if dump != nil {
+				dump.Close()
+			}
+			removeSyscoinTraceFiles(dumps)
+			return nil, fault
 		}
-		if vmConf.Tracer.OnTxEnd != nil {
+		if vmConf.Tracer != nil && vmConf.Tracer.OnTxEnd != nil {
 			vmConf.Tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.UsedGas}, err)
 		}
 		if writer != nil {
