@@ -12,6 +12,7 @@ import (
 
 const nevmDurablePairPrefix = "durable-pair-v1:"
 const nevmFinalityPrefix = "finality-v1:"
+const nevmStartNetworkPrefix = "startnetwork-v1:"
 
 // SYSCOIN: accept only the canonical, short Bitcoin-serialized command. Reply
 // with command text only after the caller checks the requested pair operation.

@@ -330,7 +330,7 @@ func TestNEVMDiscoveryActivationFailure(t *testing.T) {
 func TestNEVMDiscoveryCancelledBeforeFirstAuthorization(t *testing.T) {
 	eth, stack, done, dialer := newNEVMDiscoveryLifecycleEthereum(t)
 	eth.closeHandlerOnce.Do(func() { close(eth.closeHandler) })
-	if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != "ack" {
+	if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != "flush-failed: network startup cancelled" {
 		t.Fatalf("cancelled startnetwork reply: %q", reply)
 	}
 	assertNEVMDiscoveryNotAuthorized(t, eth, done)
@@ -396,9 +396,12 @@ func TestNEVMDiscoveryShutdownWhileAuthorizationWaits(t *testing.T) {
 	duplicate := make(chan string, 1)
 	go func() { duplicate <- eth.zmqRep.handleNEVMComms("\fstartnetwork") }()
 	select {
-	case <-duplicate:
-		t.Fatal("duplicate authorization completed while the worker was settling")
-	case <-time.After(150 * time.Millisecond):
+	case reply := <-duplicate:
+		if reply != "ack" {
+			t.Fatalf("duplicate authorization reply: %q", reply)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("duplicate authorization waited for P2P activation")
 	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- stack.Close() }()
@@ -411,14 +414,6 @@ func TestNEVMDiscoveryShutdownWhileAuthorizationWaits(t *testing.T) {
 		t.Fatal("node shutdown did not cancel pending networking authorization")
 	}
 	waitNEVMDiscoveryWorker(t, eth)
-	select {
-	case reply := <-duplicate:
-		if reply != "ack" {
-			t.Fatalf("cancelled duplicate reply: %q", reply)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("shutdown stranded a duplicate authorization command")
-	}
 	if eth.handler.running.Load() || eth.handler.synced.Load() {
 		t.Fatal("cancelled authorization activated networking")
 	}

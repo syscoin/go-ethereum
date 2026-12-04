@@ -412,8 +412,8 @@ func (d *Downloader) DoneEvent() {
 	latest := d.blockchain.CurrentHeader()
 	d.mux.Post(DoneEvent{latest})
 }
-func (d *Downloader) StartNetworkEvent() {
-	d.mux.Post(StartNetworkEvent{})
+func (d *Downloader) StartNetworkEvent() error {
+	return d.mux.Post(StartNetworkEvent{})
 }
 
 // syncToHead starts a block synchronization based on the hash chain from

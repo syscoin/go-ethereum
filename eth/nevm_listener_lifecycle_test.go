@@ -224,22 +224,11 @@ func TestNEVMListenerShutdownJoinsBlockedSend(t *testing.T) {
 }
 
 func TestNEVMListenerShutdownReleasesStartNetworkPost(t *testing.T) {
-	eth, stack, done, _ := newNEVMDiscoveryLifecycleEthereum(t, func(eth *Ethereum) {
+	eth, stack, _, _ := newNEVMDiscoveryLifecycleEthereum(t, func(eth *Ethereum) {
 		eth.p2pServer.NoDiscovery = true
-		eth.timeLastBlock = time.Now().Add(-6 * time.Second).Unix()
 	})
 	client := nevmListenerClient(t, eth.zmqRep)
-	sendNEVMListenerRequest(t, client, "nevmcomms", "\fstartnetwork")
-	if reply, err := client.Recv(); err != nil || len(reply.Frames) != 2 || string(reply.Frames[1]) != "ack" {
-		t.Fatalf("first authorization: %q, %v", reply.Frames, err)
-	}
-	select {
-	case <-done.Chan():
-	case <-time.After(5 * time.Second):
-		t.Fatal("first authorization did not finish")
-	}
-	waitNEVMDiscoveryWorker(t, eth)
-	// Ordered subscriptions prove that the duplicate command entered Post and
+	// Ordered subscriptions prove that the first command entered Post and
 	// cannot return until the later, unconsumed subscription is released.
 	probe := eth.eventMux.Subscribe(downloader.StartNetworkEvent{})
 	blocked := eth.eventMux.Subscribe(downloader.StartNetworkEvent{})
@@ -249,7 +238,7 @@ func TestNEVMListenerShutdownReleasesStartNetworkPost(t *testing.T) {
 	select {
 	case <-probe.Chan():
 	case <-time.After(5 * time.Second):
-		t.Fatal("duplicate authorization did not reach event mux")
+		t.Fatal("authorization did not reach event mux")
 	}
 	closeNEVMDiscoveryStack(t, stack)
 	if eth.zmqRep.ctx.Err() == nil {

@@ -78,7 +78,11 @@ func newNEVMNetworkTestEthereum(t *testing.T, stopBeforeRequest bool) (*Ethereum
 		eth.zmqRep.rep.Close()
 		stack.Close()
 	})
-	if reply != "ack" {
+	want := "ack"
+	if stopBeforeRequest {
+		want = "flush-failed: network startup cancelled"
+	}
+	if reply != want {
 		t.Fatalf("startnetwork reply: %q", reply)
 	}
 	return eth, done
@@ -110,14 +114,16 @@ func TestNEVMStartNetworkInitialization(t *testing.T) {
 				t.Fatal("peer gate opened while block activity was pending")
 			}
 
-			var duplicate chan string
 			if scenario == "duplicate_while_waiting" || scenario == "stop_while_waiting" {
-				duplicate = make(chan string, 1)
+				duplicate := make(chan string, 1)
 				go func() { duplicate <- eth.zmqRep.handleNEVMComms("\fstartnetwork") }()
 				select {
-				case <-duplicate:
-					t.Fatal("duplicate was consumed while the one-shot worker was settling")
-				case <-time.After(150 * time.Millisecond):
+				case got := <-duplicate:
+					if got != "ack" {
+						t.Fatalf("duplicate reply: %q", got)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("duplicate authorization waited for P2P activation")
 				}
 			}
 			stopping := scenario == "stop_while_waiting" || scenario == "stop_before_request"
@@ -141,16 +147,6 @@ func TestNEVMStartNetworkInitialization(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("network worker did not finish")
 			}
-			if duplicate != nil {
-				select {
-				case reply := <-duplicate:
-					if reply != "ack" {
-						t.Fatalf("duplicate reply: %q", reply)
-					}
-				case <-time.After(3 * time.Second):
-					t.Fatal("worker exit did not release the duplicate command")
-				}
-			}
 			if eth.handler.synced.Load() != !stopping || eth.handler.running.Load() != !stopping {
 				t.Fatal("unexpected networking state after worker exit")
 			}
@@ -161,7 +157,11 @@ func TestNEVMStartNetworkInitialization(t *testing.T) {
 				t.Fatal("unexpected peer gate state after worker exit")
 			}
 			// A duplicate after completion or cancellation must not create a worker.
-			if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != "ack" {
+			want := "ack"
+			if stopping {
+				want = "flush-failed: network startup cancelled"
+			}
+			if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != want {
 				t.Fatalf("completed startnetwork reply: %q", reply)
 			}
 			select {

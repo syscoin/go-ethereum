@@ -51,6 +51,18 @@ func (zmq *ZMQRep) currentNEVMBlockInfo() (uint64, string, bool) {
 // The generic ack is not proof of a flush. Core must require flushed and then
 // query blockinfo to verify the exact committed pair before completing replay.
 func (zmq *ZMQRep) handleNEVMComms(command string) string {
+	// SYSCOIN: an exact echo binds the final IBD buffer drain to Core's tip.
+	if len(command) > 1 && strings.HasPrefix(command[1:], nevmStartNetworkPrefix) {
+		text, number, hash, err := parseNEVMPairCommand(command, nevmStartNetworkPrefix)
+		if err == nil {
+			err = zmq.eth.startNEVMNetwork(number, hash)
+		}
+		if err != nil {
+			log.Error("NEVM network startup deferred", "err", err)
+			return nevmFlushResult(err)
+		}
+		return text
+	}
 	// SYSCOIN: generic legacy ack is never proof of this storage barrier.
 	if len(command) > 1 && strings.HasPrefix(command[1:], nevmDurablePairPrefix) {
 		text, number, hash, err := parseNEVMPairCommand(command, nevmDurablePairPrefix)
@@ -89,7 +101,9 @@ func (zmq *ZMQRep) handleNEVMComms(command string) string {
 		}
 		return nevmFlushResult(err)
 	case "\fstartnetwork":
-		zmq.eth.Downloader().StartNetworkEvent()
+		if err := zmq.eth.startNEVMNetwork(0, nil); err != nil {
+			return nevmFlushResult(err)
+		}
 	}
 	return "ack"
 }

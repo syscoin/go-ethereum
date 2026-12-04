@@ -114,6 +114,8 @@ type Ethereum struct {
 	closeHandlerOnce   sync.Once
 	blockConnectBuffer []*types.NEVMBlockConnect
 	bufferLock         sync.Mutex
+
+	networkStartRequested bool // SYSCOIN: under bufferLock, import immediately after the final IBD drain.
 }
 
 var batchSize = 100
@@ -498,7 +500,7 @@ func (s *Ethereum) addBlockLocked(nevmBlockConnectIn *types.NEVMBlockConnect, de
 	s.handler.peers.lock.RLock()
 	buffering := s.handler.peers.closed
 	s.handler.peers.lock.RUnlock()
-	if buffering && bufferLen < batchSize {
+	if buffering && !s.networkStartRequested && bufferLen < batchSize {
 		return nil
 	}
 
@@ -510,6 +512,43 @@ func (s *Ethereum) flushBufferedBlocks() error {
 	defer s.bufferLock.Unlock()
 
 	return s.flushBufferedBlocksLocked()
+}
+
+// SYSCOIN: drain and switch to immediate import before Core receives the reply.
+// The pair-qualified request also detects a dropped tail on a lost-reply retry.
+// Legacy requests omit expectedSYS and receive only a generic acknowledgement.
+func (s *Ethereum) startNEVMNetwork(number uint64, expectedSYS []byte) error {
+	s.bufferLock.Lock()
+	defer s.bufferLock.Unlock()
+	select {
+	case <-s.closeHandler:
+		return errors.New("network startup cancelled")
+	default:
+	}
+	if err := s.flushBufferedBlocksLocked(); err != nil {
+		return err
+	}
+	if expectedSYS != nil {
+		currentNumber, sysHash, ok := s.blockchain.CurrentSyscoinPair()
+		// CurrentSyscoinPair returns a nil SYS hash at genesis.
+		currentHash := common.BytesToHash(sysHash)
+		if !ok || currentNumber != number || currentHash != common.BytesToHash(expectedSYS) ||
+			(number > 0 && currentHash == (common.Hash{})) {
+			return errors.New("network startup pair does not match the executed head")
+		}
+	}
+	if !s.networkStartRequested {
+		if err := s.Downloader().StartNetworkEvent(); err != nil {
+			return err
+		}
+		select {
+		case <-s.closeHandler:
+			return errors.New("network startup cancelled")
+		default:
+		}
+		s.networkStartRequested = true
+	}
+	return nil
 }
 
 // SYSCOIN: caller holds bufferLock, including when draining before live admission.
@@ -635,35 +674,18 @@ func (s *Ethereum) networkingLoop(sub *event.TypeMuxSubscription) {
 						s.Shutdown()
 						return
 					}
-					// SYSCOIN: drain acknowledged pairs before leaving buffer mode.
-					// Keep admission locked through activation, but never hold eth.lock
-					// across InsertChain and its event subscribers.
-					s.bufferLock.Lock()
-					select {
-					case <-s.closeHandler:
-						s.bufferLock.Unlock()
-						return
-					default:
-					}
-					if err := s.flushBufferedBlocksLocked(); err != nil {
-						s.bufferLock.Unlock()
-						log.Error("Error draining NEVM buffer before networking", "err", err)
-						s.Shutdown()
-						return
-					}
-					// SYSCOIN: commit activation against shutdown after the drain.
+					// SYSCOIN: commit peer activation against shutdown. ZMQ already
+					// drained the IBD buffer and switched admission to immediate import.
 					s.lock.Lock()
 					select {
 					case <-s.closeHandler:
 						s.lock.Unlock()
-						s.bufferLock.Unlock()
 						return
 					default:
 					}
 					s.handler.peers.SetOpen()
 					s.handler.Start(s.p2pServer.MaxPeers)
 					s.lock.Unlock()
-					s.bufferLock.Unlock()
 					s.Downloader().DoneEvent()
 					s.handler.synced.Store(true)
 				}
