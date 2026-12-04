@@ -18,10 +18,10 @@ package eth
 
 import (
 	"bytes"
-	"context"
-	"errors"
+	"context" // SYSCOIN
+	"errors"  // SYSCOIN
 	"fmt"
-	"math/big"
+	"math/big" // SYSCOIN
 	"reflect"
 	"slices"
 	"strings"
@@ -29,18 +29,18 @@ import (
 
 	"github.com/davecgh/go-spew/spew"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/consensus/ethash"
-	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/consensus/ethash" // SYSCOIN
+	"github.com/ethereum/go-ethereum/core"             // SYSCOIN
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/vm"
-	"github.com/ethereum/go-ethereum/core/vm/program"
+	"github.com/ethereum/go-ethereum/core/vm"         // SYSCOIN
+	"github.com/ethereum/go-ethereum/core/vm/program" // SYSCOIN
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/params"
-	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/ethereum/go-ethereum/trie"
+	"github.com/ethereum/go-ethereum/params" // SYSCOIN
+	"github.com/ethereum/go-ethereum/rpc"    // SYSCOIN
+	"github.com/ethereum/go-ethereum/trie"   // SYSCOIN
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
 )
@@ -224,7 +224,7 @@ func TestStorageRangeAt(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		result, err := storageRangeAt(sdb, addr, test.start, test.limit)
+		result, err := storageRangeAt(sdb, addr, test.start, test.limit) // SYSCOIN: derive the storage trie from the replayed state.
 		if err != nil {
 			t.Error(err)
 		}
@@ -235,7 +235,7 @@ func TestStorageRangeAt(t *testing.T) {
 	}
 }
 
-// SYSCOIN: enumerate the replayed prefix through the actual debug RPC.
+// SYSCOIN BEGIN: Storage range regressions for transaction replay, journal rollback, and read failures.
 func TestStorageRangeAtTransactionPrefix(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -408,3 +408,5 @@ func TestStorageRangeAtReadFailures(t *testing.T) {
 		})
 	}
 }
+
+// SYSCOIN END: Storage range regressions.
