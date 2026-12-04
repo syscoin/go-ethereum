@@ -934,7 +934,7 @@ func (s *Ethereum) Shutdown() {
 		}
 
 		s.stack.Wait()
-		log.Info("Node stack shutdown completed successfully.")
+		log.Info("Node stack shutdown completed.")
 	}()
 }
 
