@@ -2746,11 +2746,25 @@ func (bc *BlockChain) reportBlock(block *types.Block, res *ProcessResult, err er
 		log.Warn("Block execution storage unavailable", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
 		return
 	}
+	// SYSCOIN: A premature block or a missing parent can be retried unchanged.
+	if errors.Is(err, consensus.ErrFutureBlock) || errors.Is(err, consensus.ErrUnknownAncestor) {
+		log.Debug("Block import deferred", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
+		return
+	}
+	// For paired imports, persist only an invalidity established by validation.
+	// A replaceable body can have the same header hash as the correct body.
+	var invalid *consensus.InvalidBlockError
+	if block.NevmBlockConnect != nil && !errors.As(err, &invalid) {
+		log.Warn("NEVM block import failed", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
+		return
+	}
 	var receipts types.Receipts
 	if res != nil {
 		receipts = res.Receipts
 	}
-	rawdb.WriteBadBlock(bc.db, block)
+	if writeErr := rawdb.WriteBadBlock(bc.db, block); writeErr != nil {
+		log.Warn("Failed to record bad block", "hash", block.Hash(), "err", writeErr)
+	}
 	log.Error(summarizeBadBlock(block, receipts, bc.Config(), err))
 }
 

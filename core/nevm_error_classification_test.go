@@ -35,10 +35,12 @@ func assertInvalidBlockClass(t *testing.T, err error, invalid bool) {
 	}
 }
 
-func classificationChain(t *testing.T, db ethdb.Database) (*BlockChain, *Genesis, *ethash.Ethash) {
+func classificationChain(t *testing.T, db ethdb.Database, syscoin bool) (*BlockChain, *Genesis, *ethash.Ethash) {
 	t.Helper()
 	config := *params.AllEthashProtocolChanges
-	config.SyscoinBlock = big.NewInt(0)
+	if syscoin {
+		config.SyscoinBlock = big.NewInt(0)
+	}
 	genesis := &Genesis{Config: &config, BaseFee: big.NewInt(params.InitialBaseFee)}
 	engine := ethash.NewFaker()
 	chain, err := NewBlockChain(db, DefaultCacheConfigWithScheme(rawdb.HashScheme), genesis, nil, engine, vm.Config{}, nil)
@@ -57,11 +59,12 @@ func pairClassificationBlock(block *types.Block) {
 }
 
 func TestNEVMImportErrorClassification(t *testing.T) {
-	for _, name := range []string{"valid", "header", "state", "mutable-body", "future", "unknown-parent"} {
-		t.Run(name, func(t *testing.T) {
+	for _, scenario := range []string{"valid", "header", "state", "mutable-body", "future", "unknown-parent", "future-unpaired", "unknown-parent-unpaired"} {
+		t.Run(scenario, func(t *testing.T) {
+			name, unpaired := strings.CutSuffix(scenario, "-unpaired")
 			db := &syscoinDurabilityDB{Database: rawdb.NewMemoryDatabase()}
 			t.Cleanup(func() { db.Close() })
-			chain, genesis, engine := classificationChain(t, db)
+			chain, genesis, engine := classificationChain(t, db, !unpaired)
 			genDB, blocks, _ := GenerateChainWithGenesis(genesis, engine, 1, nil)
 			defer genDB.Close()
 			header := blocks[0].Header()
@@ -78,7 +81,9 @@ func TestNEVMImportErrorClassification(t *testing.T) {
 				header.ParentHash[0] ^= 1
 			}
 			block := types.NewBlockWithHeader(header).WithBody(*blocks[0].Body())
-			pairClassificationBlock(block)
+			if !unpaired {
+				pairClassificationBlock(block)
+			}
 			_, err := chain.InsertChain(types.Blocks{block})
 			if name == "valid" {
 				if err != nil || chain.CurrentBlock().Hash() != block.Hash() {
@@ -89,14 +94,60 @@ func TestNEVMImportErrorClassification(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected rejected import")
 			}
-			assertInvalidBlockClass(t, err, name == "header" || name == "state")
-			if (name == "header" || name == "state") && rawdb.ReadBadBlock(db, block.Hash()) == nil {
-				t.Fatal("deterministically invalid block missing from bad-block diagnostics")
+			wantBad := name == "header" || name == "state"
+			assertInvalidBlockClass(t, err, wantBad)
+			if got := rawdb.ReadBadBlock(db, block.Hash()) != nil; got != wantBad {
+				t.Fatalf("bad-block diagnostic for %s: got %t, want %t", name, got, wantBad)
 			}
 			if chain.CurrentBlock().Hash() != genesis.ToBlock().Hash() {
 				t.Fatal("rejected import changed the canonical head")
 			}
+			if unpaired {
+				wantErr := consensus.ErrFutureBlock
+				if name == "unknown-parent" {
+					wantErr = consensus.ErrUnknownAncestor
+				}
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("unpaired block: got %v, want %v", err, wantErr)
+				}
+			}
 		})
+	}
+}
+
+// SYSCOIN: Fail only the optional bad-block write in an otherwise working database.
+type badBlockWriteFailureDB struct {
+	*syscoinDurabilityDB
+	writeAttempts int
+}
+
+func (db *badBlockWriteFailureDB) Put(key, value []byte) error {
+	if bytes.Equal(key, []byte("InvalidBlock")) {
+		db.writeAttempts++
+		return errors.New("bad-block diagnostics unavailable")
+	}
+	return db.syscoinDurabilityDB.Put(key, value)
+}
+
+func TestNEVMImportSurvivesBadBlockDiagnosticWriteFailure(t *testing.T) {
+	db := &badBlockWriteFailureDB{syscoinDurabilityDB: &syscoinDurabilityDB{Database: rawdb.NewMemoryDatabase()}}
+	t.Cleanup(func() { db.Close() })
+	chain, genesis, engine := classificationChain(t, db, true)
+	genDB, blocks, _ := GenerateChainWithGenesis(genesis, engine, 1, nil)
+	defer genDB.Close()
+
+	header := blocks[0].Header()
+	header.Root[0] ^= 1
+	invalid := blocks[0].WithSeal(header)
+	pairClassificationBlock(invalid)
+	_, err := chain.InsertChain(types.Blocks{invalid})
+	assertInvalidBlockClass(t, err, true)
+	if db.writeAttempts != 1 || chain.CurrentBlock().Hash() != genesis.ToBlock().Hash() {
+		t.Fatalf("diagnostic write attempts %d, chain head %v", db.writeAttempts, chain.CurrentBlock().Hash())
+	}
+	pairClassificationBlock(blocks[0])
+	if _, err := chain.InsertChain(blocks); err != nil || chain.CurrentBlock().Hash() != blocks[0].Hash() {
+		t.Fatalf("subsequent valid import: head %v, err %v", chain.CurrentBlock().Hash(), err)
 	}
 }
 
@@ -234,7 +285,7 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 func TestNEVMExecutionChainReadClassification(t *testing.T) {
 	db := &classificationFaultDB{Database: &syscoinDurabilityDB{Database: rawdb.NewMemoryDatabase()}}
 	t.Cleanup(func() { db.Close() })
-	chain, _, _ := classificationChain(t, db)
+	chain, _, _ := classificationChain(t, db, true)
 	address, hash := common.HexToAddress("0x1234"), common.HexToHash("0x2345")
 	rawdb.WriteSYSHash(db, string(hash.Bytes()), 1)
 	rawdb.StoreNEVMAddress(db, address, []byte{0, 0, 0, 1})
@@ -359,7 +410,7 @@ func TestNEVMStateLocalErrorsOverrideInvalidity(t *testing.T) {
 func TestNEVMTransactionErrorRequiresCommittedBody(t *testing.T) {
 	db := &syscoinDurabilityDB{Database: rawdb.NewMemoryDatabase()}
 	t.Cleanup(func() { db.Close() })
-	chain, genesis, engine := classificationChain(t, db)
+	chain, genesis, engine := classificationChain(t, db, true)
 	genDB, blocks, _ := GenerateChainWithGenesis(genesis, engine, 1, nil)
 	defer genDB.Close()
 	key, err := crypto.GenerateKey()

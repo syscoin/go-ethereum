@@ -1413,21 +1413,22 @@ func ReadAllBadBlocks(db ethdb.Reader) []*types.Block {
 
 // WriteBadBlock serializes the bad block into the database. If the cumulated
 // bad blocks exceeds the limitation, the oldest will be dropped.
-func WriteBadBlock(db ethdb.KeyValueStore, block *types.Block) {
+// SYSCOIN: This diagnostic is best effort. Keep existing entries intact if they
+// cannot be read and let the importer return the original validation error.
+func WriteBadBlock(db ethdb.KeyValueStore, block *types.Block) error {
 	blob, err := db.Get(badBlockKey)
-	if err != nil {
-		log.Warn("Failed to load old bad blocks", "error", err)
-	}
 	var badBlocks []*badBlock
-	if len(blob) > 0 {
+	if err == nil {
 		if err := rlp.DecodeBytes(blob, &badBlocks); err != nil {
-			log.Crit("Failed to decode old bad blocks", "error", err)
+			return fmt.Errorf("decode old bad blocks: %w", err)
 		}
+	} else if !errors.Is(err, ethdb.ErrKeyNotFound) {
+		return fmt.Errorf("load old bad blocks: %w", err)
 	}
 	for _, b := range badBlocks {
 		if b.Header.Number.Uint64() == block.NumberU64() && b.Header.Hash() == block.Hash() {
 			log.Info("Skip duplicated bad block", "number", block.NumberU64(), "hash", block.Hash())
-			return
+			return nil
 		}
 	}
 	badBlocks = append(badBlocks, &badBlock{
@@ -1443,11 +1444,9 @@ func WriteBadBlock(db ethdb.KeyValueStore, block *types.Block) {
 	}
 	data, err := rlp.EncodeToBytes(badBlocks)
 	if err != nil {
-		log.Crit("Failed to encode bad blocks", "err", err)
+		return fmt.Errorf("encode bad blocks: %w", err)
 	}
-	if err := db.Put(badBlockKey, data); err != nil {
-		log.Crit("Failed to write bad blocks", "err", err)
-	}
+	return db.Put(badBlockKey, data)
 }
 
 // DeleteBadBlocks deletes all the bad blocks from the database
