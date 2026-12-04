@@ -2740,6 +2740,12 @@ func (bc *BlockChain) skipBlock(err error, it *insertIterator) bool {
 
 // reportBlock logs a bad block error.
 func (bc *BlockChain) reportBlock(block *types.Block, res *ProcessResult, err error) {
+	// SYSCOIN: a local execution read can be retried with the same block.
+	var storageErr *executionStorageError
+	if errors.As(err, &storageErr) {
+		log.Warn("Block execution storage unavailable", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
+		return
+	}
 	var receipts types.Receipts
 	if res != nil {
 		receipts = res.Receipts

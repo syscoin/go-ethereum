@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math/big"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -89,6 +90,9 @@ func TestNEVMImportErrorClassification(t *testing.T) {
 				t.Fatal("expected rejected import")
 			}
 			assertInvalidBlockClass(t, err, name == "header" || name == "state")
+			if (name == "header" || name == "state") && rawdb.ReadBadBlock(db, block.Hash()) == nil {
+				t.Fatal("deterministically invalid block missing from bad-block diagnostics")
+			}
 			if chain.CurrentBlock().Hash() != genesis.ToBlock().Hash() {
 				t.Fatal("rejected import changed the canonical head")
 			}
@@ -98,6 +102,7 @@ func TestNEVMImportErrorClassification(t *testing.T) {
 
 type classificationFaultDB struct {
 	ethdb.Database
+	mu         sync.Mutex
 	fault      error
 	faultKey   []byte
 	captureKey bool
@@ -107,6 +112,8 @@ type classificationFaultDB struct {
 func (db *classificationFaultDB) SyncKeyValue() error { return ethdb.SyncKeyValue(db.Database) }
 
 func (db *classificationFaultDB) Get(key []byte) ([]byte, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	if db.fault != nil && (db.faultKey == nil || bytes.Equal(key, db.faultKey)) {
 		return nil, db.fault
 	}
@@ -114,10 +121,24 @@ func (db *classificationFaultDB) Get(key []byte) ([]byte, error) {
 }
 
 func (db *classificationFaultDB) Put(key, value []byte) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
 	if db.captureKey {
 		db.faultKey = bytes.Clone(key)
 	}
 	return db.Database.Put(key, value)
+}
+
+func (db *classificationFaultDB) setFault(err error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.fault = err
+}
+
+func (db *classificationFaultDB) setCapture(enabled bool) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.captureKey = enabled
 }
 
 func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
@@ -156,9 +177,9 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 	if _, err := chain.InsertChain(blocks[:1]); err != nil {
 		t.Fatal(err)
 	}
-	db.captureKey = true
+	db.setCapture(true)
 	rawdb.WriteSYSHash(db, blocks[0].NevmBlockConnect.Sysblockhash, 1)
-	db.captureKey = false
+	db.setCapture(false)
 	chain.hc.SYSHashCache.Purge()
 	for _, mode := range []string{"valid", "read-failure", "read-before-transaction-failure"} {
 		t.Run(mode, func(t *testing.T) {
@@ -175,10 +196,10 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 			}
 			localErr := errors.New("SYS execution lookup unavailable")
 			if mode != "valid" {
-				db.fault = localErr
+				db.setFault(localErr)
 			}
 			result, err := chain.processor.Process(block, statedb, vm.Config{})
-			db.fault = nil
+			db.setFault(nil)
 			if mode == "valid" {
 				if err != nil {
 					t.Fatal(err)
@@ -193,6 +214,20 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 			}
 			assertInvalidBlockClass(t, err, false)
 		})
+	}
+	pairClassificationBlock(blocks[1])
+	localErr := errors.New("SYS execution lookup unavailable")
+	db.setFault(localErr)
+	_, err = chain.InsertChain(blocks[1:])
+	db.setFault(nil)
+	if !errors.Is(err, localErr) || chain.CurrentBlock().Hash() != blocks[0].Hash() {
+		t.Fatalf("import with unavailable execution metadata: head %v, err %v", chain.CurrentBlock().Hash(), err)
+	}
+	if got := rawdb.ReadAllBadBlocks(db); len(got) != 0 {
+		t.Fatalf("local error recorded %d bad blocks", len(got))
+	}
+	if _, err := chain.InsertChain(blocks[1:]); err != nil || chain.CurrentBlock().Hash() != blocks[1].Hash() {
+		t.Fatalf("same-block retry: head %v, err %v", chain.CurrentBlock().Hash(), err)
 	}
 }
 
@@ -222,10 +257,10 @@ func TestNEVMExecutionChainReadClassification(t *testing.T) {
 				t.Fatalf("ordinary metadata read: %v", context.err)
 			}
 			readErr := errors.New("local metadata read unavailable")
-			db.fault = readErr
+			db.setFault(readErr)
 			context = &executionChainContext{HeaderChain: chain.hc}
 			read(context)
-			db.fault = nil
+			db.setFault(nil)
 			if !errors.Is(context.err, readErr) {
 				t.Fatalf("read error not preserved: %v", context.err)
 			}

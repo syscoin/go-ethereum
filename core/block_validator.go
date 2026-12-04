@@ -168,7 +168,7 @@ func invalidBlockExecutionError(block *types.Block, err error) error {
 // such as amount of used gas, the receipt roots and the state root itself.
 func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateDB, res *ProcessResult, stateless bool) error {
 	if err := statedb.Error(); err != nil {
-		return err
+		return &executionStorageError{err} // SYSCOIN
 	}
 	if res == nil {
 		return errors.New("nil ProcessResult value")
@@ -210,7 +210,7 @@ func (v *BlockValidator) ValidateState(block *types.Block, statedb *state.StateD
 	// an error if they don't match.
 	root := statedb.IntermediateRoot(v.config.IsEIP158(header.Number))
 	if err := statedb.Error(); err != nil {
-		return err
+		return &executionStorageError{err} // SYSCOIN
 	}
 	if header.Root != root {
 		return invalidBlockExecutionError(block, fmt.Errorf("invalid merkle root (remote: %x local: %x)", header.Root, root))

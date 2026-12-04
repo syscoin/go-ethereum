@@ -60,7 +60,7 @@ func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, cfg
 		// Local read failures take precedence even when they caused an apparent
 		// nonce, balance, gas or state-root consensus mismatch.
 		if err := statedb.Error(); err != nil {
-			result, resultErr = nil, err
+			result, resultErr = nil, &executionStorageError{err} // SYSCOIN
 		} else if chain.err != nil {
 			result, resultErr = nil, chain.err
 		}

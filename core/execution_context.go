@@ -12,6 +12,12 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 )
 
+// SYSCOIN: executionStorageError identifies a local failure that prevents us
+// from deciding whether the block is valid.
+type executionStorageError struct{ error }
+
+func (e *executionStorageError) Unwrap() error { return e.error }
+
 // executionChainContext records the first failed execution read outside the
 // StateDB. It belongs to one Process call, including system calls and rewards;
 // it must never be shared with prefetchers or other block executions.
@@ -34,7 +40,7 @@ func (c *BlockBuildChainContext) Error() error { return c.err }
 
 func (c *executionChainContext) fail(err error) {
 	if c.err == nil && err != nil {
-		c.err = fmt.Errorf("execution chain read: %w", err)
+		c.err = &executionStorageError{fmt.Errorf("execution chain read: %w", err)}
 	}
 }
 
