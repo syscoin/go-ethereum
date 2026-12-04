@@ -303,6 +303,60 @@ func TestNEVMConnectStorageFailureWireRetry(t *testing.T) {
 	}
 }
 
+// SYSCOIN: every ordinary connect advances the DA index, even for a block
+// without version hashes. A local read failure must leave the last pair usable.
+func TestNEVMConnectDataHashIndexReadFailureWireRetry(t *testing.T) {
+	db := &disconnectTestDB{Database: newNEVMTestMemoryDatabase()}
+	eth, genesis, engine := newNEVMPairTestEthereumWithDB(t, true, db)
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 2, nil)
+	defer genDB.Close()
+	reply := nevmConnectTestReply(t, eth)
+	prev := makeNEVMConnect(blocks[0], common.HexToHash("0x101").Bytes())
+	dataHash := common.HexToHash("0xda")
+	prev.VersionHashes = []*common.Hash{&dataHash}
+	if got := reply("nevmconnect", nevmConnectTestPayload(t, prev)); got != "connected" {
+		t.Fatalf("previous pair: %q", got)
+	}
+	indexKey := []byte("datahash-index-state")
+	prevIndex, err := db.Get(indexKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := makeNEVMConnect(blocks[1], common.HexToHash("0x102").Bytes())
+	payload := nevmConnectTestPayload(t, next)
+	readErr := errors.New("DA index temporarily unreadable")
+	db.readMu.Lock()
+	db.readKey, db.readErr = indexKey, readErr
+	db.readMu.Unlock()
+	got := reply("nevmconnect", payload)
+	db.readMu.Lock()
+	hits := db.readHits
+	db.readKey, db.readErr = nil, nil
+	db.readMu.Unlock()
+	if hits != 1 || !strings.HasPrefix(got, "error:") || !strings.Contains(got, readErr.Error()) {
+		t.Fatalf("index read failure: hits=%d reply=%q", hits, got)
+	}
+	if eth.blockchain.CurrentBlock().Hash() != prev.Block.Hash() || rawdb.ReadHeadBlockHash(db) != prev.Block.Hash() ||
+		!bytes.Equal(rawdb.ReadSYSHash(db, 1), []byte(prev.Sysblockhash)) || len(eth.blockchain.ReadSYSHash(2)) != 0 || len(rawdb.ReadSYSHash(db, 2)) != 0 {
+		t.Fatal("index read failure changed the canonical pair")
+	}
+	if index, err := db.Get(indexKey); err != nil || !bytes.Equal(index, prevIndex) || len(rawdb.ReadDataHash(db, dataHash)) == 0 {
+		t.Fatalf("previous DA index or membership changed: index=%x err=%v", index, err)
+	}
+	if got := reply("nevmconnect", payload); got != "connected" {
+		t.Fatalf("same empty-DA candidate retry: %q", got)
+	}
+	if eth.blockchain.CurrentBlock().Hash() != next.Block.Hash() || rawdb.ReadHeadBlockHash(db) != next.Block.Hash() ||
+		!bytes.Equal(rawdb.ReadSYSHash(db, 2), []byte(next.Sysblockhash)) {
+		t.Fatal("retry failed to publish the exact pair")
+	}
+	index, err := db.Get(indexKey)
+	if err != nil || len(index) < 9 || binary.BigEndian.Uint64(index[1:9]) != next.Block.NumberU64() ||
+		len(rawdb.ReadDataHashesRLP(db, 2)) == 0 || len(rawdb.ReadDataHash(db, dataHash)) == 0 {
+		t.Fatalf("retry did not advance the DA index and preserve membership: index=%x err=%v", index, err)
+	}
+}
+
 func nevmTestPositionedPayload(number uint64, parent common.Hash, body []byte) []byte {
 	payload := binary.LittleEndian.AppendUint64(nil, number)
 	payload = append(payload, parent[:]...)

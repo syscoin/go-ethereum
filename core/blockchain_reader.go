@@ -538,8 +538,10 @@ func (bc *BlockChain) WriteSYSHash(db ethdb.KeyValueWriter, sysBlockhash string,
 func (bc *BlockChain) WriteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64, btcHash common.Hash) error {
 	return bc.hc.WriteBTCCheckpoint(db, n, btcHash)
 }
-func (bc *BlockChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash) {
-	bc.hc.WriteDataHashes(db, n, dataHashes)
+
+// SYSCOIN: return DA index errors to the canonical batch writer.
+func (bc *BlockChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash) error {
+	return bc.hc.WriteDataHashes(db, n, dataHashes)
 }
 func (bc *BlockChain) DeleteDataHashes(db ethdb.KeyValueWriter, n uint64) {
 	bc.hc.DeleteDataHashes(db, n)

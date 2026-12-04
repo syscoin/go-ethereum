@@ -157,7 +157,9 @@ func TestDataHashIndexDuplicateExpiryRollbackAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	WriteDataHashes(db, db, DataBlockLimit+1, []*common.Hash{tip})
+	if err := WriteDataHashes(db, db, DataBlockLimit+1, []*common.Hash{tip}); err != nil {
+		t.Fatal(err)
+	}
 	if got := testDataHashCount(t, db, *shared); got != 1 {
 		t.Fatalf("newer duplicate was lost when block 1 expired: count=%d", got)
 	}
@@ -166,8 +168,10 @@ func TestDataHashIndexDuplicateExpiryRollbackAndRestart(t *testing.T) {
 	}
 
 	// SYSCOIN: retries are no-ops, not permission to replace canonical data.
-	WriteDataHashes(db, db, DataBlockLimit+1, []*common.Hash{tip})
-	if err := writeDataHashes(db, db, DataBlockLimit+1, []*common.Hash{replacement}); err == nil {
+	if err := WriteDataHashes(db, db, DataBlockLimit+1, []*common.Hash{tip}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteDataHashes(db, db, DataBlockLimit+1, []*common.Hash{replacement}); err == nil {
 		t.Fatal("same-height replacement was accepted without a disconnect")
 	}
 	if got := testDataHashCount(t, db, *tip); got != 1 || len(ReadDataHash(db, *replacement)) != 0 {
@@ -182,8 +186,12 @@ func TestDataHashIndexDuplicateExpiryRollbackAndRestart(t *testing.T) {
 		t.Fatalf("rollback did not restore expired publication: count=%d", got)
 	}
 
-	WriteDataHashes(db, db, DataBlockLimit+1, nil)
-	WriteDataHashes(db, db, DataBlockLimit+2, nil)
+	if err := WriteDataHashes(db, db, DataBlockLimit+1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteDataHashes(db, db, DataBlockLimit+2, nil); err != nil {
+		t.Fatal(err)
+	}
 	if got := ReadDataHash(db, *shared); len(got) != 0 {
 		t.Fatalf("hash survived expiry of its final publication: %x", got)
 	}
@@ -206,7 +214,9 @@ func TestDataHashIndexBoundedHistoryFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeEmptyJournals(t, db, DataBlockLimit+1, DataBlockLimit+1)
-	WriteDataHashes(db, db, 2*DataBlockLimit+1, nil)
+	if err := WriteDataHashes(db, db, 2*DataBlockLimit+1, nil); err != nil {
+		t.Fatal(err)
+	}
 	if got := ReadRawDataHashes(db, 1); len(got) != 0 {
 		t.Fatalf("journal beyond bounded history was retained: %v", got)
 	}
@@ -227,8 +237,12 @@ func TestDataHashIndexDetectsMissingCompleteJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	hash := testDataHash(0x73)
-	WriteDataHashes(db, db, 1, nil)
-	WriteDataHashes(db, db, 2, []*common.Hash{hash})
+	if err := WriteDataHashes(db, db, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteDataHashes(db, db, 2, []*common.Hash{hash}); err != nil {
+		t.Fatal(err)
+	}
 	for _, number := range []uint64{1, 2} {
 		journal, err := db.Get(dataHashesKey(number))
 		if err != nil {
@@ -293,7 +307,9 @@ func TestDataHashIndexUpgradeRequiresCompleteHistory(t *testing.T) {
 	if err := EnsureDataHashIndex(db, 2); err != nil {
 		t.Fatalf("verified historical journal did not migrate: %v", err)
 	}
-	WriteDataHashes(db, db, 3, nil)
+	if err := WriteDataHashes(db, db, 3, nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Delete(dataHashesKey(3)); err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +417,7 @@ func TestMigratedDataHashIndexUnavailableRollbackIsNonMutating(t *testing.T) {
 
 	// Advancing once moves the rollback target onto the retained migration-head
 	// journal. The earlier rejected batch must not poison later progress.
-	if err := writeDataHashes(db, db, head+1, nil); err != nil {
+	if err := WriteDataHashes(db, db, head+1, nil); err != nil {
 		t.Fatalf("append after rejected rollback: %v", err)
 	}
 	rollback := db.NewBatch()

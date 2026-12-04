@@ -1095,7 +1095,9 @@ func EnsureDataHashIndex(db ethdb.Database, head uint64) error {
 	return batch.Write()
 }
 
-func writeDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataHashes []*common.Hash) error {
+// SYSCOIN: WriteDataHashes stages the canonical DA append. The caller must
+// discard its batch on error so the index and the paired head advance together.
+func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataHashes []*common.Hash) error {
 	state, initialized, err := readDataHashIndexState(dbr)
 	if err != nil {
 		return err
@@ -1159,12 +1161,6 @@ func writeDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataH
 		return err
 	}
 	return writeDataHashIndexState(dbw, state)
-}
-
-func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataHashes []*common.Hash) {
-	if err := writeDataHashes(dbw, dbr, n, dataHashes); err != nil {
-		log.Crit("Failed to update data-hash index", "number", n, "err", err)
-	}
 }
 
 func deleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) ([]*common.Hash, error) {

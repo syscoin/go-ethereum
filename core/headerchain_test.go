@@ -332,7 +332,9 @@ func TestHeaderChainSyscoinCachesFailedBatchWriteDoesNotPoisonReads(t *testing.T
 	failingBatch := hc.newSyscoinCacheBatch(&failingBTCCheckpointBatch{Batch: db.NewBatch(), err: failErr})
 	hc.WriteSYSHash(failingBatch, sysHash, 11)
 	hc.StoreNEVMAddress(failingBatch, addr, 77)
-	hc.WriteDataHashes(failingBatch, 1, []*common.Hash{&dataHash})
+	if err := hc.WriteDataHashes(failingBatch, 1, []*common.Hash{&dataHash}); err != nil {
+		t.Fatal(err)
+	}
 	if err := failingBatch.Write(); !errors.Is(err, failErr) {
 		t.Fatalf("expected forced batch write failure, got %v", err)
 	}
@@ -350,7 +352,9 @@ func TestHeaderChainSyscoinCachesFailedBatchWriteDoesNotPoisonReads(t *testing.T
 	retryBatch := hc.newSyscoinCacheBatch(db.NewBatch())
 	hc.WriteSYSHash(retryBatch, sysHash, 11)
 	hc.StoreNEVMAddress(retryBatch, addr, 77)
-	hc.WriteDataHashes(retryBatch, 1, []*common.Hash{&dataHash})
+	if err := hc.WriteDataHashes(retryBatch, 1, []*common.Hash{&dataHash}); err != nil {
+		t.Fatal(err)
+	}
 	if err := retryBatch.Write(); err != nil {
 		t.Fatalf("retry batch write failed: %v", err)
 	}

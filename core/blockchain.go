@@ -1680,7 +1680,9 @@ func (bc *BlockChain) writeNEVMData(blockBatch ethdb.KeyValueWriter, block *type
 			}
 		}
 		proposedBlockNumber := nevmBlockConnect.Block.NumberU64()
-		bc.WriteDataHashes(blockBatch, proposedBlockNumber, nevmBlockConnect.VersionHashes)
+		if err := bc.WriteDataHashes(blockBatch, proposedBlockNumber, nevmBlockConnect.VersionHashes); err != nil {
+			return err
+		}
 		bc.WriteSYSHash(blockBatch, nevmBlockConnect.Sysblockhash, proposedBlockNumber)
 		// BTC checkpoint metadata is only present on checkpoint carrier blocks.
 		if nevmBlockConnect.BTCPrevHash != (common.Hash{}) {
@@ -1690,7 +1692,7 @@ func (bc *BlockChain) writeNEVMData(blockBatch ethdb.KeyValueWriter, block *type
 		}
 	} else if bc.Config().SyscoinBlock != nil {
 		// Keep the index head aligned before a nonzero Syscoin activation height.
-		bc.WriteDataHashes(blockBatch, block.NumberU64(), nil)
+		return bc.WriteDataHashes(blockBatch, block.NumberU64(), nil)
 	}
 	return nil
 }

@@ -776,8 +776,13 @@ func (hc *HeaderChain) WriteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64, btc
 	hc.BTCCheckpointIndexCache.Add(btcHash, idx)
 	return nil
 }
-func (hc *HeaderChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash) {
-	rawdb.WriteDataHashes(db, hc.chainDb, n, dataHashes)
+
+// SYSCOIN: return DA index errors to the canonical batch writer.
+func (hc *HeaderChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash) error {
+	if err := rawdb.WriteDataHashes(db, hc.chainDb, n, dataHashes); err != nil {
+		return fmt.Errorf("write data-hash index at block %d: %w", n, err)
+	}
+	return nil
 }
 func (hc *HeaderChain) DeleteDataHashes(db ethdb.KeyValueWriter, n uint64) {
 	rawdb.DeleteDataHashes(db, hc.chainDb, n)

@@ -32,7 +32,9 @@ func TestSyscoinFailedDisconnectBatchPreservesCachesAndRetries(t *testing.T) {
 	if err := hc.WriteBTCCheckpoint(hc.chainDb, 1, btcHash); err != nil {
 		t.Fatal(err)
 	}
-	hc.WriteDataHashes(hc.chainDb, 1, []*common.Hash{&btcHash})
+	if err := hc.WriteDataHashes(hc.chainDb, 1, []*common.Hash{&btcHash}); err != nil {
+		t.Fatal(err)
+	}
 	check := func(present bool) {
 		t.Helper()
 		if (len(hc.GetNEVMAddress(addr)) > 0) != present ||
