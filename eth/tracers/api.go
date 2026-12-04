@@ -474,12 +474,14 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 				failed = err
 				break
 			}
-			// Match StateProcessor.Process hard-fork mutations before replaying txs.
-			misc.ApplyBlockHardForks(api.backend.ChainConfig(), next.Number(), statedb)
+			// SYSCOIN: the next StateAtBlock call reuses the parent and runs this
+			// block's pre-execution mutations itself. Prepare only the worker's copy.
+			traceState := statedb.Copy()
+			misc.ApplyBlockHardForks(api.backend.ChainConfig(), next.Number(), traceState)
 			// Insert block's parent beacon block root in the state
 			// as per EIP-4788.
 			context := core.NewEVMBlockContext(next.Header(), api.chainContext(ctx), nil)
-			evm := vm.NewEVM(context, statedb, api.backend.ChainConfig(), vm.Config{})
+			evm := vm.NewEVM(context, traceState, api.backend.ChainConfig(), vm.Config{})
 			if beaconRoot := next.BeaconRoot(); beaconRoot != nil {
 				core.ProcessBeaconBlockRoot(*beaconRoot, evm)
 			}
@@ -487,7 +489,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			if api.backend.ChainConfig().IsPrague(next.Number(), next.Time()) {
 				core.ProcessParentBlockHash(next.ParentHash(), evm)
 			}
-			if err := traceExecutionReadError(context, statedb); err != nil {
+			if err := traceExecutionReadError(context, traceState); err != nil {
 				// SYSCOIN: the producer still owns this state until a worker receives it.
 				tracker.releaseState(number, release)
 				failed = err
@@ -502,7 +504,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			// Send the block over to the concurrent tracers (if not in the fast-forward phase)
 			txs := next.Transactions()
 			select {
-			case taskCh <- &blockTraceTask{statedb: statedb.Copy(), block: next, release: release, results: make([]*txTraceResult, len(txs))}:
+			case taskCh <- &blockTraceTask{statedb: traceState, block: next, release: release, results: make([]*txTraceResult, len(txs))}:
 			case <-closed:
 				tracker.releaseState(number, release)
 				return
@@ -693,6 +695,10 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 	if chainConfig.IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
 	}
+	// SYSCOIN: hard-fork and system calls can fail even on empty blocks.
+	if err := traceExecutionReadError(vmctx, statedb); err != nil {
+		return nil, err
+	}
 	for i, tx := range block.Transactions() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -783,6 +789,10 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 	}
 	if api.backend.ChainConfig().IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
+	}
+	// SYSCOIN: check pre-execution reads before dispatching either tracer.
+	if err := traceExecutionReadError(blockCtx, statedb); err != nil {
+		return nil, err
 	}
 
 	// JS tracers have high overhead. In this case run a parallel
@@ -968,6 +978,10 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 	if chainConfig.IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
 	}
+	// SYSCOIN: finish checking pre-execution reads before creating any dump.
+	if err := traceExecutionReadError(vmctx, statedb); err != nil {
+		return nil, err
+	}
 	for i, tx := range block.Transactions() {
 		// Prepare the transaction for un-traced execution
 		var (
@@ -1018,11 +1032,10 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		if vmConf.Tracer != nil && vmConf.Tracer.OnTxEnd != nil {
 			vmConf.Tracer.OnTxEnd(&types.Receipt{GasUsed: vmRet.UsedGas}, err)
 		}
-		if writer != nil {
-			writer.Flush()
-		}
 		if dump != nil {
-			dump.Close()
+			if err := finishStandardTraceFile(writer, dump, dumps); err != nil {
+				return nil, err
+			}
 			log.Info("Wrote standard trace", "file", dump.Name())
 		}
 		if err != nil {
@@ -1038,6 +1051,15 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		}
 	}
 	return dumps, nil
+}
+
+// SYSCOIN: report buffered write and close errors, and discard the incomplete trace.
+func finishStandardTraceFile(writer *bufio.Writer, dump *os.File, dumps []string) error {
+	if err := errors.Join(writer.Flush(), dump.Close()); err != nil {
+		removeSyscoinTraceFiles(dumps)
+		return fmt.Errorf("writing standard trace %s: %w", dump.Name(), err)
+	}
+	return nil
 }
 
 // containsTx reports whether the transaction with a certain hash

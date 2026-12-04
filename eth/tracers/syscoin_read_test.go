@@ -17,6 +17,7 @@
 package tracers
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -39,6 +40,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/core/vm/program"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -264,12 +267,32 @@ func (traceFaultTrie) UpdateAccount(common.Address, *types.StateAccount, int) er
 	return errTraceTrie
 }
 
-type traceFaultDatabase struct{ state.Database }
+type traceFaultDatabase struct {
+	state.Database
+	failUpdates bool
+}
+
+type traceVaultFaultReader struct{ state.Reader }
+
+func (r traceVaultFaultReader) Account(addr common.Address) (*types.StateAccount, error) {
+	if addr == params.VaultManager {
+		return nil, errTraceTrie
+	}
+	return r.Reader.Account(addr)
+}
+
+func (db traceFaultDatabase) Reader(root common.Hash) (state.Reader, error) {
+	r, err := db.Database.Reader(root)
+	if err != nil {
+		return nil, err
+	}
+	return traceVaultFaultReader{r}, nil
+}
 
 func (db traceFaultDatabase) OpenTrie(root common.Hash) (state.Trie, error) {
 	tr, err := db.Database.OpenTrie(root)
-	if err != nil {
-		return nil, err
+	if err != nil || !db.failUpdates {
+		return tr, err
 	}
 	return traceFaultTrie{tr}, nil
 }
@@ -285,15 +308,14 @@ func (b *traceFaultBackend) StateAtBlock(ctx context.Context, block *types.Block
 	if err != nil || block.NumberU64() != b.parentHeight {
 		return s, release, err
 	}
-	s, err = state.New(block.Root(), traceFaultDatabase{s.Database()})
+	s, err = state.New(block.Root(), traceFaultDatabase{Database: s.Database(), failUpdates: !b.beforeReplay})
 	if err != nil {
 		release()
 		return nil, nil, err
 	}
 	if b.beforeReplay {
-		// Model a fault already recorded while preparing the replay's parent state.
-		s.SetNonce(common.Address{1}, 1, tracing.NonceChangeUnspecified)
-		s.IntermediateRoot(true)
+		// Record an account read fault in a parent state with a copyable trie.
+		s.GetBalance(params.VaultManager)
 	}
 	return s, release, nil
 }
@@ -341,6 +363,135 @@ func TestSyscoinIntermediateRootsFinalTrieFault(t *testing.T) {
 	roots, err := NewAPI(backend).IntermediateRoots(context.Background(), backend.chain.GetBlockByNumber(1).Hash(), nil)
 	if roots != nil || err == nil || !strings.Contains(err.Error(), errTraceTrie.Error()) {
 		t.Fatalf("want final trie fault with no roots, got %v, %v", roots, err)
+	}
+}
+
+func TestSyscoinEmptyBlockTraceVaultReadFault(t *testing.T) {
+	config := *params.TestChainConfig
+	config.NexusBlock = big.NewInt(0)
+	config.VaultMigrationBlock = big.NewInt(1)
+	config.VaultManagerV2 = common.Address{2}
+	chain := newTestBackend(t, 1, &core.Genesis{Config: &config}, nil)
+	t.Cleanup(chain.teardown)
+	block := chain.chain.GetBlockByNumber(1)
+	healthy := NewAPI(chain)
+	faulty := NewAPI(&traceFaultBackend{syscoinReadBackend: &syscoinReadBackend{testBackend: chain}})
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		call func(*API) (int, error)
+	}{
+		{"block", func(api *API) (int, error) {
+			result, err := api.TraceBlockByHash(ctx, block.Hash(), nil)
+			return len(result), err
+		}},
+		{"intermediate_roots", func(api *API) (int, error) {
+			result, err := api.IntermediateRoots(ctx, block.Hash(), nil)
+			return len(result), err
+		}},
+		{"files", func(api *API) (int, error) {
+			result, err := api.StandardTraceBlockToFile(ctx, block.Hash(), nil)
+			return len(result), err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if n, err := tc.call(healthy); n != 0 || err != nil {
+				t.Fatalf("healthy empty trace returned %d items, error %v", n, err)
+			}
+			if n, err := tc.call(faulty); n != 0 || err == nil || !strings.Contains(err.Error(), errTraceTrie.Error()) {
+				t.Fatalf("expected vault read error, got %d items, error %v", n, err)
+			}
+		})
+	}
+}
+
+func TestSyscoinTraceFileOutputFault(t *testing.T) {
+	for _, stage := range []string{"write", "close"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			previous := dir + "/previous.json"
+			if err := os.WriteFile(previous, []byte("{}"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			name := dir + "/trace.json"
+			if err := os.WriteFile(name, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			dump, err := os.Open(name) // The read-only file will reject a buffered write.
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { dump.Close() })
+			writer := bufio.NewWriter(dump)
+			if stage == "write" {
+				if _, err := writer.WriteString("{}"); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := dump.Close(); err != nil {
+				t.Fatal(err)
+			}
+			err = finishStandardTraceFile(writer, dump, []string{previous, name})
+			var pathErr *os.PathError
+			if !errors.As(err, &pathErr) || pathErr.Op != stage {
+				t.Fatalf("missing %s error: %v", stage, err)
+			}
+			if entries, err := os.ReadDir(dir); len(entries) != 0 || err != nil {
+				t.Fatalf("incomplete trace files remain: %v, error %v", entries, err)
+			}
+		})
+	}
+}
+
+type traceBaseBackend struct {
+	*testBackend
+	sourceBalance, destinationBalance *big.Int
+}
+
+func (b *traceBaseBackend) StateAtBlock(ctx context.Context, block *types.Block, reexec uint64, base *state.StateDB, readOnly, preferDisk bool) (*state.StateDB, StateReleaseFunc, error) {
+	if base != nil {
+		b.sourceBalance = base.GetBalance(params.VaultManager).ToBig()
+		b.destinationBalance = base.GetBalance(b.ChainConfig().VaultManagerV2).ToBig()
+	}
+	return b.testBackend.StateAtBlock(ctx, block, reexec, base, readOnly, preferDisk)
+}
+
+func TestSyscoinTraceChainPreservesParentState(t *testing.T) {
+	config := *params.TestChainConfig
+	config.NexusBlock, config.VaultMigrationBlock = big.NewInt(0), big.NewInt(1)
+	config.VaultManagerV2 = common.Address{2}
+	funds := big.NewInt(100)
+	sender := newAccounts(1)[0]
+	contract := common.Address{3}
+	code := program.New().Push(config.VaultManagerV2).Op(vm.BALANCE).Push(0).Op(vm.MSTORE).Return(0, 32).Bytes()
+	genesis := &core.Genesis{
+		Config: &config,
+		Alloc: types.GenesisAlloc{
+			params.VaultManager: {Balance: funds},
+			sender.addr:         {Balance: big.NewInt(params.Ether)},
+			contract:            {Code: code},
+		},
+	}
+	b := &traceBaseBackend{testBackend: newTestBackend(t, 2, genesis, func(i int, block *core.BlockGen) {
+		if i == 0 {
+			block.AddTx(types.MustSignNewTx(sender.key, block.Signer(), &types.LegacyTx{To: &contract, Gas: 50000, GasPrice: block.BaseFee()}))
+		}
+	})}
+	t.Cleanup(b.teardown)
+	var results []*blockTraceResult
+	for result := range NewAPI(b).traceChain(b.chain.Genesis(), b.chain.GetBlockByNumber(2), nil, nil) {
+		results = append(results, result)
+	}
+	if len(results) != 2 || results[0].Block != 1 || results[1].Block != 2 || results[1].Error != "" || len(results[0].Traces) != 1 {
+		t.Fatalf("incomplete range trace: %#v", results)
+	}
+	var worker struct{ ReturnValue common.Hash }
+	trace := results[0].Traces[0]
+	raw, ok := trace.Result.(json.RawMessage)
+	if !ok || json.Unmarshal(raw, &worker) != nil || worker.ReturnValue != common.BigToHash(funds) {
+		t.Fatalf("worker did not see migrated funds: result %s, error %s", raw, trace.Error)
+	}
+	if b.sourceBalance == nil || b.sourceBalance.Cmp(funds) != 0 || b.destinationBalance.Sign() != 0 {
+		t.Fatalf("reused parent already applied migration: source %v, destination %v", b.sourceBalance, b.destinationBalance)
 	}
 }
 
