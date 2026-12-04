@@ -333,6 +333,43 @@ func (s *StateDB) GetStorageRoot(addr common.Address) common.Hash {
 	return common.Hash{}
 }
 
+// StorageTrieForIteration opens an account's storage as seen by this StateDB,
+// including uncommitted writes, without exposing the account's mutable trie.
+// SYSCOIN: debug_storageRangeAt reads the transaction prefix on its parent state.
+func (s *StateDB) StorageTrieForIteration(addr common.Address) (Trie, error) {
+	obj := s.getStateObject(addr)
+	if obj == nil || s.Error() != nil {
+		return nil, s.Error()
+	}
+	if s.db.TrieDB().IsVerkle() {
+		return nil, errors.New("storage range iteration is not supported for Verkle state")
+	}
+	if len(obj.dirtyStorage) == 0 && len(obj.uncommittedStorage) == 0 {
+		if obj.trie != nil {
+			return mustCopyTrie(obj.trie), nil
+		}
+		return s.db.OpenStorageTrie(s.originalRoot, addr, obj.Root(), s.trie)
+	}
+	// Finalise and apply just this account's overlay on a private trie. Keep
+	// its journal, commit markers, and shared database untouched.
+	view, err := New(s.originalRoot, s.db)
+	if err != nil {
+		return nil, err
+	}
+	if prior, destructed := s.stateObjectsDestruct[addr]; destructed {
+		view.stateObjectsDestruct[addr] = prior
+	}
+	account := obj.deepCopy(view)
+	account.finalise()
+	if err := view.Error(); err != nil {
+		return nil, err
+	}
+	if _, err := account.updateTrie(); err != nil {
+		return nil, err
+	}
+	return account.getTrie()
+}
+
 // TxIndex returns the current transaction index set by SetTxContext.
 func (s *StateDB) TxIndex() int {
 	return s.txIndex

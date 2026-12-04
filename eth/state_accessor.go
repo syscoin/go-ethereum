@@ -46,6 +46,7 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 		tdb      *triedb.Database
 		report   = true
 		origin   = block.NumberU64()
+		replay   []common.Hash // SYSCOIN: follow the requested ancestry even across a reorg.
 	)
 	// The state is only for reading purposes, check the state presence in
 	// live database.
@@ -79,6 +80,10 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 		// The optional base statedb is given, mark the start point as parent block
 		statedb, database, tdb, report = base, base.Database(), base.Database().TrieDB(), false
 		current = eth.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1)
+		if current == nil {
+			return nil, nil, fmt.Errorf("missing parent block %v", block.ParentHash())
+		}
+		replay = append(replay, block.Hash())
 	} else {
 		// Otherwise, try to reexec blocks until we find a state or reach our limit
 		current = block
@@ -111,6 +116,7 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 			if parent == nil {
 				return nil, nil, fmt.Errorf("missing block %v %d", current.ParentHash(), current.NumberU64()-1)
 			}
+			replay = append(replay, current.Hash())
 			current = parent
 
 			statedb, err = state.New(current.Root(), database)
@@ -134,7 +140,14 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 		logged time.Time
 		parent common.Hash
 	)
-	for current.NumberU64() < origin {
+	// SYSCOIN: release the replay's last reference on any failure, including
+	// a root mismatch when the caller supplied a reusable trie database.
+	defer func() {
+		if err != nil && parent != (common.Hash{}) {
+			tdb.Dereference(parent)
+		}
+	}()
+	for i := len(replay) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
@@ -145,8 +158,8 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 		}
 		// Retrieve the next block to regenerate and process it
 		next := current.NumberU64() + 1
-		if current = eth.blockchain.GetBlockByNumber(next); current == nil {
-			return nil, nil, fmt.Errorf("block #%d not found", next)
+		if current = eth.blockchain.GetBlock(replay[i], next); current == nil {
+			return nil, nil, fmt.Errorf("block %v at height %d not found", replay[i], next)
 		}
 		_, err := eth.blockchain.Processor().Process(current, statedb, vm.Config{})
 		if err != nil {
@@ -158,10 +171,6 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 			return nil, nil, fmt.Errorf("stateAtBlock commit failed, number %d root %v: %w",
 				current.NumberU64(), current.Root().Hex(), err)
 		}
-		statedb, err = state.New(root, database)
-		if err != nil {
-			return nil, nil, fmt.Errorf("state reset after block %d failed: %v", current.NumberU64(), err)
-		}
 		// Hold the state reference and also drop the parent state
 		// to prevent accumulating too many nodes in memory.
 		tdb.Reference(root, common.Hash{})
@@ -169,6 +178,15 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, reexec u
 			tdb.Dereference(parent)
 		}
 		parent = root
+		// SYSCOIN: tip metadata can differ from the historical precompile
+		// inputs. Only the root committed in the block can seed a trace.
+		if root != current.Root() {
+			return nil, nil, fmt.Errorf("historical state unavailable at block %d: replayed root %v, want %v", next, root, current.Root())
+		}
+		statedb, err = state.New(root, database)
+		if err != nil {
+			return nil, nil, fmt.Errorf("state reset after block %d failed: %v", current.NumberU64(), err)
+		}
 	}
 	if report {
 		_, nodes, imgs := tdb.Size() // all memory is contained within the nodes return in hashdb
@@ -224,6 +242,12 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	if block.NumberU64() == 0 {
 		return nil, vm.BlockContext{}, nil, nil, errors.New("no transaction in genesis")
 	}
+	// SYSCOIN: validate before acquiring a trie reference. Index zero also
+	// denotes the starting state of an empty block.
+	txs := block.Transactions()
+	if txIndex < 0 || (txIndex != 0 && txIndex >= len(txs)) {
+		return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+	}
 	// Create the parent state database
 	parent := eth.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1)
 	if parent == nil {
@@ -238,7 +262,13 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	// Match StateProcessor.Process hard-fork mutations before replaying txs.
 	misc.ApplyBlockHardForks(eth.blockchain.Config(), block.Number(), statedb)
 	// Insert parent beacon block root in the state as per EIP-4788.
-	context := core.NewEVMBlockContext(block.Header(), eth.blockchain, nil)
+	var chainContext core.ChainContext = eth.blockchain
+	var reads *core.BlockBuildChainContext
+	if eth.blockchain.Config().IsSyscoin(block.Number()) {
+		reads = core.NewBlockBuildChainContext(eth.blockchain)
+		chainContext = reads
+	}
+	context := core.NewEVMBlockContext(block.Header(), chainContext, nil)
 	evm := vm.NewEVM(context, statedb, eth.blockchain.Config(), vm.Config{})
 	if beaconRoot := block.BeaconRoot(); beaconRoot != nil {
 		core.ProcessBeaconBlockRoot(*beaconRoot, evm)
@@ -247,26 +277,40 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	if eth.blockchain.Config().IsPrague(block.Number(), block.Time()) {
 		core.ProcessParentBlockHash(block.ParentHash(), evm)
 	}
-	if txIndex == 0 && len(block.Transactions()) == 0 {
+	if reads != nil && reads.Error() != nil {
+		release()
+		return nil, vm.BlockContext{}, nil, nil, reads.Error()
+	}
+	if stateErr := statedb.Error(); stateErr != nil {
+		release()
+		return nil, vm.BlockContext{}, nil, nil, stateErr
+	}
+	if len(txs) == 0 {
 		return nil, vm.BlockContext{}, statedb, release, nil
 	}
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(eth.blockchain.Config(), block.Number(), block.Time())
-	for idx, tx := range block.Transactions() {
-		if idx == txIndex {
-			return tx, context, statedb, release, nil
-		}
+	for idx, tx := range txs[:txIndex] {
 		// Assemble the transaction call message and return if the requested offset
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 
 		// Not yet the searched for transaction, execute on top of the current state
 		statedb.SetTxContext(tx.Hash(), idx)
 		if _, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas())); err != nil {
+			release()
 			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %v", tx.Hash(), err)
+		}
+		if reads != nil && reads.Error() != nil {
+			release()
+			return nil, vm.BlockContext{}, nil, nil, reads.Error()
+		}
+		if stateErr := statedb.Error(); stateErr != nil {
+			release()
+			return nil, vm.BlockContext{}, nil, nil, stateErr
 		}
 		// Ensure any modifications are committed to the state
 		// Only delete empty objects if EIP158/161 (a.k.a Spurious Dragon) is in effect
 		statedb.Finalise(evm.ChainConfig().IsEIP158(block.Number()))
 	}
-	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+	return txs[txIndex], context, statedb, release, nil
 }

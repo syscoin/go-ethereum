@@ -227,7 +227,7 @@ func New(diskdb ethdb.Database, config *Config, isVerkle bool) *Database {
 	}
 	// Construct the layer tree by resolving the in-disk singleton state
 	// and in-memory layer journal.
-	db.tree = newLayerTree(db.loadLayers())
+	db.tree = db.loadLayers()
 
 	// Repair the state history, which might not be aligned with the state
 	// in the key-value store due to an unclean shutdown.
@@ -394,6 +394,7 @@ func (db *Database) Enable(root common.Hash) error {
 	if err := batch.Write(); err != nil {
 		return err
 	}
+	db.tree.journal = noJournal // SYSCOIN: initial sync replaces the checkpoint namespace.
 	// Clean up all state histories in freezer. Theoretically
 	// all root->id mappings should be removed as well. Since
 	// mappings can be huge and might take a while to clear
@@ -454,6 +455,7 @@ func (db *Database) Recover(root common.Hash) error {
 		db.tree.reset(dl)
 	}
 	rawdb.DeleteTrieJournal(db.diskdb)
+	db.tree.journal = noJournal // SYSCOIN: explicit history recovery retired the journal.
 	_, err := truncateFromHead(db.diskdb, db.freezer, dl.stateID())
 	if err != nil {
 		return err

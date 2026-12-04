@@ -26,6 +26,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
 )
@@ -90,8 +91,16 @@ func (db *Database) loadJournal(diskRoot common.Hash) (layer, error) {
 	return head, nil
 }
 
-// loadLayers loads a pre-existing state layer backed by a key-value store.
-func (db *Database) loadLayers() layer {
+type journalStatus uint8
+
+const (
+	noJournal journalStatus = iota
+	restoredJournal
+	activeCheckpoint
+)
+
+// loadLayers restores the tree from its journal or the persistent base.
+func (db *Database) loadLayers() *layerTree {
 	// Retrieve the root node of persistent state.
 	root, err := db.hasher(rawdb.ReadAccountTrieNode(db.diskdb, nil))
 	if err != nil {
@@ -100,7 +109,9 @@ func (db *Database) loadLayers() layer {
 	// Load the layers by resolving the journal
 	head, err := db.loadJournal(root)
 	if err == nil {
-		return head
+		tree := newLayerTree(head)
+		tree.journal = restoredJournal
+		return tree
 	}
 	// journal is not matched(or missing) with the persistent state, discard
 	// it. Display log for discarding journal, but try to avoid showing
@@ -109,7 +120,18 @@ func (db *Database) loadLayers() layer {
 		log.Info("Failed to load journal, discard it", "err", err)
 	}
 	// Return single layer with persistent state.
-	return newDiskLayer(root, rawdb.ReadPersistentStateID(db.diskdb), db, nil, newBuffer(db.config.WriteBufferSize, nil, nil, 0))
+	base := newDiskLayer(root, rawdb.ReadPersistentStateID(db.diskdb), db, nil, newBuffer(db.config.WriteBufferSize, nil, nil, 0))
+	return newLayerTree(base)
+}
+
+// ResumeCheckpoint opts a restored journal into rebasing before the first
+// mutation. Shutdown journals and live checkpoints share the same on-disk format.
+func (db *Database) ResumeCheckpoint() {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	if db.tree.journal == restoredJournal {
+		db.tree.journal = activeCheckpoint
+	}
 }
 
 // loadDiskLayer reads the binary blob from the layer journal, reconstructing
@@ -213,6 +235,14 @@ func (dl *diffLayer) journal(w io.Writer) error {
 	if err := dl.parent.journal(w); err != nil {
 		return err
 	}
+	return dl.journalContent(w) // SYSCOIN: reuse immutable encoding during a flush.
+}
+
+// SYSCOIN BEGIN: Rebase live recovery journals atomically with physical state.
+// journalContent writes only immutable diff data, without following parent
+// pointers. A physical flush may already hold the locks that protect those
+// pointers while rebasing a journal onto its new disk layer.
+func (dl *diffLayer) journalContent(w io.Writer) error {
 	// Everything below was journaled, persist this layer too
 	if err := rlp.Encode(w, dl.root); err != nil {
 		return err
@@ -228,9 +258,63 @@ func (dl *diffLayer) journal(w io.Writer) error {
 	if err := dl.states.encode(w); err != nil {
 		return err
 	}
-	log.Debug("Journaled pathdb diff layer", "root", dl.root, "parent", dl.parent.rootHash(), "id", dl.stateID(), "block", dl.block)
+	log.Debug("Journaled pathdb diff layer", "root", dl.root, "id", dl.stateID(), "block", dl.block)
 	return nil
 }
+
+// liveJournal retains the selected branch's immutable diffs before cap starts
+// changing their parent links. It is only encoded if cap actually flushes the
+// physical base. No trie nodes or recent rollback layers are flattened by it.
+type liveJournal struct {
+	layers []*diffLayer // newest first
+}
+
+func newLiveJournal(head *diffLayer) *liveJournal {
+	journal := new(liveJournal)
+	for diff := head; diff != nil; {
+		journal.layers = append(journal.layers, diff)
+		diff, _ = diff.parentLayer().(*diffLayer)
+	}
+	return journal
+}
+
+// write stages a journal matching the physical state in the same batch. A
+// crash can therefore expose either the old base and journal, or the new
+// pair, never a new base that invalidates a previously acknowledged checkpoint.
+func (j *liveJournal) write(batch ethdb.KeyValueWriter, root common.Hash, id uint64) error {
+	if j == nil {
+		return nil
+	}
+	var base int
+	for base = 0; base < len(j.layers); base++ {
+		if j.layers[base].id == id && j.layers[base].root == root {
+			break
+		}
+	}
+	if base == len(j.layers) {
+		return errors.New("journal flush base is outside selected branch")
+	}
+	journal := new(bytes.Buffer)
+	if err := rlp.Encode(journal, journalVersion); err != nil {
+		return err
+	}
+	if err := rlp.Encode(journal, root); err != nil {
+		return err
+	}
+	// The buffer is fully persisted by this batch. Only newer diffs remain.
+	disk := &diskLayer{root: root, id: id, buffer: newBuffer(0, nil, nil, 0)}
+	if err := disk.journal(journal); err != nil {
+		return err
+	}
+	for i := base - 1; i >= 0; i-- {
+		if err := j.layers[i].journalContent(journal); err != nil {
+			return err
+		}
+	}
+	return rawdb.WriteTrieJournalChecked(batch, journal.Bytes())
+}
+
+// SYSCOIN END: Rebase live recovery journals atomically with physical state.
 
 // Journal commits an entire diff hierarchy to disk into a single journal entry.
 // This is meant to be used during shutdown to persist the layer without
@@ -239,6 +323,30 @@ func (dl *diffLayer) journal(w io.Writer) error {
 //
 // The supplied root must be a valid trie hash value.
 func (db *Database) Journal(root common.Hash) error {
+	return db.journal(root, true)
+}
+
+// SYSCOIN: Checkpoint preserves the live diff hierarchy without disabling
+// subsequent imports/rollbacks. Later physical flushes rebase the journal in
+// the same batch as the trie nodes, preserving recovery after further imports.
+// The caller must sync the hot database before treating the staged journal and
+// its matching head markers as durable.
+func (db *Database) Checkpoint(root common.Hash) error {
+	return db.journal(root, false)
+}
+
+func (db *Database) journal(root common.Hash, readOnly bool) error {
+	// SYSCOIN: exclude mutations while selecting and serializing the layers.
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	if db.readOnly {
+		return errDatabaseReadOnly
+	}
+	if !readOnly {
+		if err := db.modifyAllowed(); err != nil {
+			return err
+		}
+	}
 	// Retrieve the head layer to journal from.
 	l := db.tree.get(root)
 	if l == nil {
@@ -252,13 +360,12 @@ func (db *Database) Journal(root common.Hash) error {
 	}
 	start := time.Now()
 
-	// Run the journaling
-	db.lock.Lock()
-	defer db.lock.Unlock()
-
-	// Short circuit if the database is in read only mode.
-	if db.readOnly {
-		return errDatabaseReadOnly
+	// SYSCOIN: sync histories before replacing either a live or shutdown journal.
+	// Waiting for Close leaves an interrupted shutdown with an unusable journal.
+	if db.freezer != nil {
+		if err := db.freezer.Sync(); err != nil {
+			return err
+		}
 	}
 	// Firstly write out the metadata of journal
 	journal := new(bytes.Buffer)
@@ -267,7 +374,17 @@ func (db *Database) Journal(root common.Hash) error {
 	}
 	// Secondly write out the state root in disk, ensure all layers
 	// on top are continuous with disk.
-	diskRoot, err := db.hasher(rawdb.ReadAccountTrieNode(db.diskdb, nil))
+	// SYSCOIN: the empty-path account node uses the prefix itself as its key.
+	// Preserve read failures before replacing the journal; only a typed miss
+	// identifies an absent base that the hasher may interpret as an empty trie.
+	diskBlob, err := db.diskdb.Get(rawdb.TrieNodeAccountPrefix)
+	if err != nil {
+		if !errors.Is(err, ethdb.ErrKeyNotFound) {
+			return fmt.Errorf("read journal disk root: %w", err)
+		}
+		diskBlob = nil
+	}
+	diskRoot, err := db.hasher(diskBlob)
 	if err != nil {
 		return err
 	}
@@ -279,10 +396,16 @@ func (db *Database) Journal(root common.Hash) error {
 		return err
 	}
 	// Store the journal into the database and return
-	rawdb.WriteTrieJournal(db.diskdb, journal.Bytes())
+	// SYSCOIN: a recovery fence must return storage errors, never a false ack.
+	if err := rawdb.WriteTrieJournalChecked(db.diskdb, journal.Bytes()); err != nil {
+		return err
+	}
+	if !readOnly {
+		db.tree.journal = activeCheckpoint
+	}
 
 	// Set the db in read only mode to reject all following mutations
-	db.readOnly = true
+	db.readOnly = readOnly // SYSCOIN: only shutdown journaling disables writes.
 	log.Info("Persisted dirty state to disk", "size", common.StorageSize(journal.Len()), "elapsed", common.PrettyDuration(time.Since(start)))
 	return nil
 }

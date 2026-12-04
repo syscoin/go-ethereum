@@ -203,6 +203,38 @@ func (b *testBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint
 func (b *testBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
 	return []byte{}, nil
 }
+
+type failingTraceBackend struct {
+	*testBackend
+	err error
+}
+
+func (b *failingTraceBackend) ReadDataHash(context.Context, common.Hash) ([]byte, error) {
+	return nil, b.err
+}
+
+func TestTraceCallRejectsLocalMetadataReadError(t *testing.T) {
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
+	account := newAccounts(1)[0]
+	contract := common.HexToAddress("0x7777")
+	genesis := &core.Genesis{
+		Config: &config, GasLimit: 5_000_000, BaseFee: big.NewInt(params.InitialBaseFee),
+		Alloc: types.GenesisAlloc{
+			account.addr: {Balance: big.NewInt(params.Ether)},
+			contract: {Code: common.FromHex("6112346000526020600060206000606361fffffa5060206000f3")},
+		},
+	}
+	backend := newTestBackend(t, 0, genesis, nil)
+	defer backend.teardown()
+	wantErr := errors.New("local DA metadata unavailable")
+	api := NewAPI(&failingTraceBackend{testBackend: backend, err: wantErr})
+	gas := hexutil.Uint64(100_000)
+	result, err := api.TraceCall(context.Background(), ethapi.TransactionArgs{From: &account.addr, To: &contract, Gas: &gas}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), nil)
+	if result != nil || !errors.Is(err, wantErr) {
+		t.Fatalf("trace returned result=%v err=%v, want storage error", result, err)
+	}
+}
 func (b *testBackend) GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error) {
 	return []byte{}, nil
 }

@@ -52,7 +52,11 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		baseFee     *big.Int
 		blobBaseFee *big.Int
 		random      *common.Hash
+		readError   func() error
 	)
+	if reader, ok := chain.(interface{ Error() error }); ok {
+		readError = reader.Error
+	}
 
 	// If we don't have an explicit author (i.e. not mining), extract from the header
 	if author == nil {
@@ -74,20 +78,21 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		Transfer:    Transfer,
 		GetHash:     GetHashFn(header, chain),
 		// SYSCOIN
-		ReadSYSHash:        ReadSYSHashFn(chain),
-		BTCCheckpointIndex: BTCCheckpointIndexFn(chain),
-		BTCCheckpointLastIndex:  BTCCheckpointLastIndexFn(chain),
+		ReadSYSHash:              ReadSYSHashFn(chain),
+		BTCCheckpointIndex:       BTCCheckpointIndexFn(chain),
+		BTCCheckpointLastIndex:   BTCCheckpointLastIndexFn(chain),
 		BTCCheckpointHashByIndex: BTCCheckpointHashByIndexFn(chain),
-		ReadDataHash:       ReadDataHashFn(chain),
-		GetNEVMAddress:     GetNEVMAddressFn(chain),
-		Coinbase:           beneficiary,
-		BlockNumber:        new(big.Int).Set(header.Number),
-		Time:               header.Time,
-		Difficulty:         new(big.Int).Set(header.Difficulty),
-		BaseFee:            baseFee,
-		BlobBaseFee:        blobBaseFee,
-		GasLimit:           header.GasLimit,
-		Random:             random,
+		ReadDataHash:             ReadDataHashFn(chain),
+		GetNEVMAddress:           GetNEVMAddressFn(chain),
+		MetadataReadError:        readError,
+		Coinbase:                 beneficiary,
+		BlockNumber:              new(big.Int).Set(header.Number),
+		Time:                     header.Time,
+		Difficulty:               new(big.Int).Set(header.Difficulty),
+		BaseFee:                  baseFee,
+		BlobBaseFee:              blobBaseFee,
+		GasLimit:                 header.GasLimit,
+		Random:                   random,
 	}
 }
 

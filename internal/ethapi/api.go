@@ -659,6 +659,7 @@ type ChainContextBackend interface {
 type ChainContext struct {
 	b   ChainContextBackend
 	ctx context.Context
+	err error
 }
 
 // NewChainContext creates a new ChainContext object.
@@ -670,11 +671,20 @@ func (context *ChainContext) Engine() consensus.Engine {
 	return context.b.Engine()
 }
 
+func (context *ChainContext) fail(err error) {
+	if context.err == nil && err != nil {
+		context.err = fmt.Errorf("RPC execution metadata read: %w", err)
+	}
+}
+
+func (context *ChainContext) Error() error { return context.err }
+
 func (context *ChainContext) GetHeader(hash common.Hash, number uint64) *types.Header {
 	// This method is called to get the hash for a block number when executing the BLOCKHASH
 	// opcode. Hence no need to search for non-canonical blocks.
 	header, err := context.b.HeaderByNumber(context.ctx, rpc.BlockNumber(number))
-	if err != nil || header.Hash() != hash {
+	context.fail(err)
+	if err != nil || header == nil || header.Hash() != hash {
 		return nil
 	}
 	return header
@@ -683,6 +693,7 @@ func (context *ChainContext) GetHeader(hash common.Hash, number uint64) *types.H
 // SYSCOIN
 func (context *ChainContext) ReadSYSHash(n uint64) []byte {
 	sysBlockHash, err := context.b.ReadSYSHash(context.ctx, rpc.BlockNumber(n))
+	context.fail(err)
 	if err != nil {
 		return nil
 	}
@@ -690,6 +701,7 @@ func (context *ChainContext) ReadSYSHash(n uint64) []byte {
 }
 func (context *ChainContext) BTCCheckpointIndex(hash common.Hash) uint64 {
 	idx, err := context.b.BTCCheckpointIndex(context.ctx, hash)
+	context.fail(err)
 	if err != nil {
 		return 0
 	}
@@ -697,6 +709,7 @@ func (context *ChainContext) BTCCheckpointIndex(hash common.Hash) uint64 {
 }
 func (context *ChainContext) ReadBTCCheckpointLastIndex() uint64 {
 	idx, err := context.b.ReadBTCCheckpointLastIndex(context.ctx)
+	context.fail(err)
 	if err != nil {
 		return 0
 	}
@@ -704,6 +717,7 @@ func (context *ChainContext) ReadBTCCheckpointLastIndex() uint64 {
 }
 func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
 	hashBytes, err := context.b.ReadBTCCheckpointHashByIndex(context.ctx, idx)
+	context.fail(err)
 	if err != nil {
 		return nil
 	}
@@ -711,6 +725,7 @@ func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
 }
 func (context *ChainContext) ReadDataHash(hash common.Hash) []byte {
 	dataHash, err := context.b.ReadDataHash(context.ctx, hash)
+	context.fail(err)
 	if err != nil {
 		return nil
 	}
@@ -718,6 +733,7 @@ func (context *ChainContext) ReadDataHash(hash common.Hash) []byte {
 }
 func (context *ChainContext) GetNEVMAddress(address common.Address) []byte {
 	collateralHeight, err := context.b.GetNEVMAddress(context.ctx, address)
+	context.fail(err)
 	if err != nil {
 		return nil
 	}
@@ -729,7 +745,8 @@ func (context *ChainContext) Config() *params.ChainConfig {
 }
 
 func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
-	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
+	chainContext := NewChainContext(ctx, b)
+	blockCtx := core.NewEVMBlockContext(header, chainContext, nil)
 	if blockOverrides != nil {
 		if err := blockOverrides.Apply(&blockCtx); err != nil {
 			return nil, err
@@ -758,7 +775,11 @@ func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.S
 	} else {
 		gp.AddGas(globalGasCap)
 	}
-	return applyMessage(ctx, b, args, state, header, timeout, gp, &blockCtx, &vm.Config{NoBaseFee: true}, precompiles, true)
+	result, err := applyMessage(ctx, b, args, state, header, timeout, gp, &blockCtx, &vm.Config{NoBaseFee: true}, precompiles, true)
+	if readErr := chainContext.Error(); readErr != nil {
+		return nil, readErr
+	}
+	return result, err
 }
 
 func applyMessage(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, timeout time.Duration, gp *core.GasPool, blockContext *vm.BlockContext, vmConfig *vm.Config, precompiles vm.PrecompiledContracts, skipChecks bool) (*core.ExecutionResult, error) {
@@ -809,7 +830,14 @@ func applyMessageWithEVM(ctx context.Context, evm *vm.EVM, msg *core.Message, ti
 	return result, nil
 }
 
-func DoCall(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
+func DoCall(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (result *core.ExecutionResult, err error) {
+	// SYSCOIN: validate the complete header/state selection and execution window.
+	checkMetadata := BeginSyscoinMetadataRead(b)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	defer func(start time.Time) { log.Debug("Executing EVM call finished", "runtime", time.Since(start)) }(time.Now())
 
 	state, header, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
@@ -847,7 +875,14 @@ func (api *BlockChainAPI) Call(ctx context.Context, args TransactionArgs, blockN
 //
 // Note, this function doesn't make any changes in the state/blockchain and is
 // useful to execute and retrieve values.
-func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrOrHash *rpc.BlockNumberOrHash) ([]*simBlockResult, error) {
+func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrOrHash *rpc.BlockNumberOrHash) (result []*simBlockResult, err error) {
+	// SYSCOIN: all simulated blocks must observe one metadata generation.
+	checkMetadata := BeginSyscoinMetadataRead(api.b)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	if len(opts.BlockStateCalls) == 0 {
 		return nil, &invalidParamsError{message: "empty input"}
 	} else if len(opts.BlockStateCalls) > maxSimulateBlocks {
@@ -883,7 +918,14 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 // successfully at block `blockNrOrHash`. It returns error if the transaction would revert, or if
 // there are unexpected failures. The gas limit is capped by both `args.Gas` (if non-nil &
 // non-zero) and `gasCap` (if non-zero).
-func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, gasCap uint64) (hexutil.Uint64, error) {
+func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, gasCap uint64) (result hexutil.Uint64, err error) {
+	// SYSCOIN: gas estimation may execute repeatedly; validate the whole search.
+	checkMetadata := BeginSyscoinMetadataRead(b)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = 0, changed
+		}
+	}()
 	// Retrieve the base state and mutate it with any overrides
 	state, header, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
 	if state == nil || err != nil {
@@ -893,9 +935,10 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 		return 0, err
 	}
 	// Construct the gas estimator option from the user input
+	chainContext := NewChainContext(ctx, b)
 	opts := &gasestimator.Options{
 		Config:         b.ChainConfig(),
-		Chain:          NewChainContext(ctx, b),
+		Chain:          chainContext,
 		Header:         header,
 		BlockOverrides: blockOverrides,
 		State:          state,
@@ -913,6 +956,9 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 
 	// Run the gas estimation and wrap any revertals into a custom return
 	estimate, revert, err := gasestimator.Estimate(ctx, call, opts, gasCap)
+	if readErr := chainContext.Error(); readErr != nil {
+		return 0, readErr
+	}
 	if err != nil {
 		if errors.Is(err, vm.ErrExecutionReverted) {
 			return 0, newRevertError(revert)
@@ -1209,6 +1255,13 @@ func (api *BlockChainAPI) CreateAccessList(ctx context.Context, args Transaction
 // If the accesslist creation fails an error is returned.
 // If the transaction itself fails, an vmErr is returned.
 func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrHash, args TransactionArgs, stateOverrides *override.StateOverride) (acl types.AccessList, gasUsed uint64, vmErr error, err error) {
+	// SYSCOIN: include state selection and every access-list execution iteration.
+	checkMetadata := BeginSyscoinMetadataRead(b)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			acl, gasUsed, vmErr, err = nil, 0, nil, changed
+		}
+	}()
 	// Retrieve the execution context
 	db, header, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
 	if db == nil || err != nil {
@@ -1232,7 +1285,8 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		nonce := hexutil.Uint64(db.GetNonce(args.from()))
 		args.Nonce = &nonce
 	}
-	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
+	chainContext := NewChainContext(ctx, b)
+	blockCtx := core.NewEVMBlockContext(header, chainContext, nil)
 	if err = args.CallDefaults(b.RPCGasCap(), blockCtx.BaseFee, b.ChainConfig().ChainID); err != nil {
 		return nil, 0, nil, err
 	}
@@ -1292,7 +1346,7 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		// Apply the transaction with the access list tracer
 		tracer := logger.NewAccessListTracer(accessList, addressesToExclude)
 		config := vm.Config{Tracer: tracer.Hooks(), NoBaseFee: true}
-		evm := b.GetEVM(ctx, statedb, header, &config, nil)
+		evm := b.GetEVM(ctx, statedb, header, &config, &blockCtx)
 
 		// Lower the basefee to 0 to avoid breaking EVM
 		// invariants (basefee < feecap).
@@ -1303,6 +1357,12 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 			evm.Context.BlobBaseFee = new(big.Int)
 		}
 		res, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(msg.GasLimit))
+		if readErr := chainContext.Error(); readErr != nil {
+			return nil, 0, nil, readErr
+		}
+		if stateErr := statedb.Error(); stateErr != nil {
+			return nil, 0, nil, stateErr
+		}
 		if err != nil {
 			return nil, 0, nil, fmt.Errorf("failed to apply transaction: %v err: %v", args.ToTransaction(types.LegacyTxType).Hash(), err)
 		}
@@ -1894,8 +1954,9 @@ func (api *DebugAPI) ChaindbCompact() error {
 }
 
 // SetHead rewinds the head of the blockchain to a previous block.
-func (api *DebugAPI) SetHead(number hexutil.Uint64) {
-	api.b.SetHead(uint64(number))
+// SYSCOIN: a rejected recovery must be returned as an RPC error.
+func (api *DebugAPI) SetHead(number hexutil.Uint64) error {
+	return api.b.SetHead(uint64(number))
 }
 
 // NetAPI offers network related RPC methods

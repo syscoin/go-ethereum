@@ -20,8 +20,13 @@ package eth
 import (
 	"context"
 	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings" // SYSCOIN: exact recovery durability command.
+	"sync"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/node"
@@ -45,37 +50,145 @@ func (zmq *ZMQRep) currentNEVMBlockInfo() (uint64, string, bool) {
 	return count, encodeSyscoinDisplayHash(sysHash), ok
 }
 
+// SYSCOIN: Core owns a managed endpoint only if its fresh challenge exists
+// inside this running node's instance directory. Never accept a caller's path.
+func (zmq *ZMQRep) managedNEVMCommand(command string) (reply string, stop bool) {
+	const denied = "managed-owner-unverified"
+	if len(command) < 2 || int(command[0]) != len(command)-1 {
+		return denied, false
+	}
+	text := command[1:]
+	verb, nonce, ok := strings.Cut(text, ":")
+	if !ok || (verb != "managed-status-v1" && verb != "managed-stop-v1") || len(nonce) != 64 {
+		return denied, false
+	}
+	for _, ch := range nonce {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return denied, false
+		}
+	}
+	if zmq.eth == nil || zmq.eth.stack == nil {
+		return denied, false
+	}
+	dir := zmq.eth.stack.InstanceDir()
+	if dir == "" {
+		return denied, false
+	}
+	marker, err := os.Lstat(filepath.Join(dir, ".syscoin-nevm-owner-"+nonce))
+	if err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
+		return denied, false
+	}
+	return text, verb == "managed-stop-v1"
+}
+
+// handleNEVMComms receives Core's serialized string, including its length byte.
+// The generic ack is not proof of a flush. Core must require flushed and then
+// query blockinfo to verify the exact committed pair before completing replay.
+func (zmq *ZMQRep) handleNEVMComms(command string) string {
+	// SYSCOIN: an exact echo binds the final IBD buffer drain to Core's tip.
+	if len(command) > 1 && strings.HasPrefix(command[1:], nevmStartNetworkPrefix) {
+		text, number, hash, err := parseNEVMPairCommand(command, nevmStartNetworkPrefix)
+		if err == nil {
+			err = zmq.eth.startNEVMNetwork(number, common.BytesToHash(hash))
+		}
+		if err != nil {
+			log.Error("NEVM network startup deferred", "err", err)
+			return nevmFlushResult(err)
+		}
+		return text
+	}
+	// SYSCOIN: generic legacy ack is never proof of this storage barrier.
+	if len(command) > 1 && strings.HasPrefix(command[1:], nevmDurablePairPrefix) {
+		text, number, hash, err := parseNEVMPairCommand(command, nevmDurablePairPrefix)
+		if err == nil {
+			err = zmq.eth.syncNEVMPair(number, hash)
+		}
+		if err != nil {
+			log.Error("NEVM durability fence failed", "err", err)
+			return "durable-pair-error"
+		}
+		return text
+	}
+	// SYSCOIN: acknowledge only the checked, already-executed Core finality pair.
+	if len(command) > 1 && strings.HasPrefix(command[1:], nevmFinalityPrefix) {
+		text, number, hash, err := parseNEVMPairCommand(command, nevmFinalityPrefix)
+		if err == nil {
+			err = zmq.eth.blockchain.SetSyscoinFinality(number, hash)
+		}
+		if err != nil {
+			log.Debug("NEVM finality update deferred", "err", err)
+			return "finality-error"
+		}
+		return text
+	}
+	switch command {
+	case "\x0fconnect-pair-v1":
+		return "connect-pair-v1"
+	case "\x0aconnect-v1":
+		return "connect-v1"
+	case "\x0apayload-v1":
+		return "payload-v1"
+	case "\x05flush":
+		err := zmq.eth.flushBufferedBlocks()
+		if err != nil {
+			log.Error("NEVM buffer flush failed", "err", err)
+		}
+		return nevmFlushResult(err)
+	case "\fstartnetwork":
+		// SYSCOIN: An unqualified startup must not receive the generic ack.
+		return "startnetwork-v1-required"
+	}
+	return "ack"
+}
+
 type ZMQRep struct {
 	NEVMPubEP string
 	eth       *Ethereum
 	rep       zmq4.Socket
-	inited    bool
 	ctx       context.Context
 	cancel    context.CancelFunc
+	// SYSCOIN: serialize listener startup/closure and join its dispatcher.
+	mu     sync.Mutex
+	done   chan struct{}
+	closed bool
 }
 
 func (zmq *ZMQRep) Close() {
-	if !zmq.inited {
-		return
+	zmq.mu.Lock()
+	if !zmq.closed {
+		zmq.closed = true
+		zmq.cancel()
+		if err := zmq.rep.Close(); err != nil {
+			log.Error("ZMQ socket close error", "err", err)
+		} else {
+			log.Info("ZMQ socket closed successfully")
+		}
 	}
-	zmq.inited = false
-
-	zmq.cancel()
-
-	if err := zmq.rep.Close(); err != nil {
-		log.Error("ZMQ socket close error", "err", err)
-	} else {
-		log.Info("ZMQ socket closed successfully")
+	done := zmq.done
+	zmq.mu.Unlock()
+	// An active command may need backend locks while finishing after cancellation.
+	if done != nil {
+		<-done
 	}
 }
 
 func (zmq *ZMQRep) InitZMQListener() error {
+	zmq.mu.Lock()
+	defer zmq.mu.Unlock()
+	if err := zmq.ctx.Err(); err != nil {
+		return err
+	}
+	if zmq.done != nil {
+		return nil
+	}
 	err := zmq.rep.Listen(zmq.NEVMPubEP)
 	if err != nil {
 		log.Error("could not listen on NEVM REP point", "endpoint", zmq.NEVMPubEP, "err", err)
 		return err
 	}
+	zmq.done = make(chan struct{})
 	go func(zmq *ZMQRep) {
+		defer close(zmq.done)
 		for {
 			select {
 			case <-zmq.ctx.Done():
@@ -91,6 +204,10 @@ func (zmq *ZMQRep) InitZMQListener() error {
 					log.Error("ZMQ receive error", "err", err)
 					continue
 				}
+				// Cancellation may race a queued receive; do not dispatch it afterward.
+				if zmq.ctx.Err() != nil {
+					return
+				}
 				if len(msg.Frames) != 2 {
 					log.Error("Invalid number of message frames", "len", len(msg.Frames))
 					msgSend := zmq4.NewMsgFrom([]byte("error"), []byte("invalid-message-frames"))
@@ -101,33 +218,41 @@ func (zmq *ZMQRep) InitZMQListener() error {
 				}
 				strTopic := string(msg.Frames[0])
 				if strTopic == "nevmcomms" {
-					if string(msg.Frames[1]) == "\ndisconnect" {
+					command := string(msg.Frames[1])
+					if command == "\ndisconnect" {
 						log.Info("ZMQ: exiting...")
 						go zmq.eth.Shutdown()
 						return
 					}
-					if string(msg.Frames[1]) == "\fstartnetwork" {
-						zmq.eth.Downloader().StartNetworkEvent()
+					var result string
+					var stop bool
+					if len(command) > 1 && strings.HasPrefix(command[1:], "managed-") {
+						result, stop = zmq.managedNEVMCommand(command)
+					} else {
+						result = zmq.handleNEVMComms(command)
 					}
-					msgSend := zmq4.NewMsgFrom([]byte("nevmcomms"), []byte("ack"))
+					msgSend := zmq4.NewMsgFrom([]byte("nevmcomms"), []byte(result))
 					if err := zmq.rep.SendMulti(msgSend); err != nil {
 						log.Error("ZMQ send error", "topic", strTopic, "err", err)
 					}
-				} else if strTopic == "nevmconnect" {
-					result := "connected"
-					var nevmBlockConnect types.NEVMBlockConnect
-					err = nevmBlockConnect.Deserialize(msg.Frames[1])
-					if err != nil {
-						log.Error("addBlockSub Deserialize", "err", err)
-						result = err.Error()
-					} else {
-						err = zmq.eth.AddBlock(&nevmBlockConnect)
-						if err != nil {
-							log.Error("addBlockSub AddBlock", "err", err)
-							result = err.Error()
-						}
+					if stop {
+						zmq.eth.Shutdown()
+						return
 					}
-					msgSend := zmq4.NewMsgFrom([]byte("nevmconnect"), []byte(result))
+				} else if strTopic == "nevmconnect" || strTopic == "nevmconnectpair" {
+					var result string
+					if strTopic == "nevmconnectpair" {
+						result = zmq.handleNEVMConnectPair(msg.Frames[1])
+					} else {
+						result = zmq.handleNEVMConnect(msg.Frames[1])
+					}
+					msgSend := zmq4.NewMsgFrom([]byte(strTopic), []byte(result))
+					if err := zmq.rep.SendMulti(msgSend); err != nil {
+						log.Error("ZMQ send error", "topic", strTopic, "err", err)
+					}
+				} else if strTopic == "nevmvalidate" {
+					result := zmq.handleNEVMValidate(msg.Frames[1])
+					msgSend := zmq4.NewMsgFrom([]byte("nevmvalidate"), []byte(result))
 					if err := zmq.rep.SendMulti(msgSend); err != nil {
 						log.Error("ZMQ send error", "topic", strTopic, "err", err)
 					}
@@ -150,29 +275,10 @@ func (zmq *ZMQRep) InitZMQListener() error {
 						log.Error("ZMQ send error", "topic", strTopic, "err", err)
 					}
 				} else if strTopic == "nevmblock" {
-					var nevmBlockConnectBytes []byte
-
-					block := zmq.eth.CreateBlock()
-					if block == nil {
-						log.Error("createBlockSub", "err", "block is nil")
-						nevmBlockConnectBytes = []byte{} // Explicitly empty to signal error clearly
-					} else {
-						var nevmBlockConnect types.NEVMBlockConnect
-						var err error
-						nevmBlockConnectBytes, err = nevmBlockConnect.Serialize(block)
-						if err != nil {
-							log.Error("createBlockSub Serialize failed", "err", err)
-							nevmBlockConnectBytes = []byte{} // explicitly empty if serialization fails
-						}
-					}
-
-					msgSend := zmq4.NewMsgFrom([]byte("nevmblock"), nevmBlockConnectBytes)
+					msgSend := zmq.handleNEVMBlock()
 					if err := zmq.rep.SendMulti(msgSend); err != nil {
 						log.Error("ZMQ send error", "topic", strTopic, "err", err)
 					}
-
-					// explicitly clear bytes after send (optional, helps GC)
-					nevmBlockConnectBytes = nil
 				} else if strTopic == "nevmblockinfo" {
 					current, lastSysHash, ok := zmq.currentNEVMBlockInfo()
 					count := strconv.FormatUint(current, 10)
@@ -197,7 +303,6 @@ func (zmq *ZMQRep) InitZMQListener() error {
 			}
 		}
 	}(zmq)
-	zmq.inited = true
 	return nil
 }
 

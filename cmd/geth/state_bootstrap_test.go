@@ -624,27 +624,20 @@ func TestResolveStateBootstrapSHA256(t *testing.T) {
 		}
 	})
 
-	t.Run("tanenbaum default", func(t *testing.T) {
-		ctx := makeCtx(map[string]string{utils.TanenbaumFlag.Name: "true"})
-		gotSHA, gotNetwork, fromDefault := resolveStateBootstrapSHA256(ctx, "")
-		if gotSHA != stateBootstrapDefaultSHA256Tanenbaum {
-			t.Fatalf("wrong tanenbaum default sha: got %s want %s", gotSHA, stateBootstrapDefaultSHA256Tanenbaum)
+	for _, network := range []struct{ flag, pin string }{
+		{utils.TanenbaumFlag.Name, stateBootstrapDefaultSHA256Tanenbaum},
+		{utils.SyscoinFlag.Name, stateBootstrapDefaultSHA256SyscoinMain},
+	} {
+		ctx := makeCtx(map[string]string{network.flag: "true"})
+		sha, preset, selected := resolveStateBootstrapSHA256(ctx, "")
+		wantPreset := ""
+		if network.pin != "" {
+			wantPreset = network.flag
 		}
-		if gotNetwork != "tanenbaum" || !fromDefault {
-			t.Fatalf("unexpected default metadata: network=%q fromDefault=%v", gotNetwork, fromDefault)
+		if sha != network.pin || preset != wantPreset || selected != (wantPreset != "") {
+			t.Fatalf("unexpected release pin for %s: %s %s %t", network.flag, sha, preset, selected)
 		}
-	})
-
-	t.Run("syscoin default", func(t *testing.T) {
-		ctx := makeCtx(map[string]string{utils.SyscoinFlag.Name: "true"})
-		gotSHA, gotNetwork, fromDefault := resolveStateBootstrapSHA256(ctx, "")
-		if gotSHA != stateBootstrapDefaultSHA256SyscoinMain {
-			t.Fatalf("wrong syscoin default sha: got %s want %s", gotSHA, stateBootstrapDefaultSHA256SyscoinMain)
-		}
-		if gotNetwork != "syscoin" || !fromDefault {
-			t.Fatalf("unexpected default metadata: network=%q fromDefault=%v", gotNetwork, fromDefault)
-		}
-	})
+	}
 
 	t.Run("no preset has no default", func(t *testing.T) {
 		ctx := makeCtx(nil)
@@ -693,7 +686,7 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 			utils.SyscoinFlag.Name:           "true",
 			utils.StateBootstrapURLFlag.Name: "https://override.invalid/bootstrap.zip",
 		})
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, ctx.String(utils.StateBootstrapURLFlag.Name))
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, ctx.String(utils.StateBootstrapURLFlag.Name), "")
 		if gotURL != "https://override.invalid/bootstrap.zip" {
 			t.Fatalf("unexpected override url: got %s", gotURL)
 		}
@@ -702,9 +695,16 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 		}
 	})
 
+	for _, network := range []string{utils.TanenbaumFlag.Name, utils.SyscoinFlag.Name} {
+		ctx := makeCtx(map[string]string{network: "true"})
+		if url, _, selected := resolveStateBootstrapURL(ctx, "", ""); url != "" || selected {
+			t.Fatalf("automatic download was enabled with no qualified %s snapshot", network)
+		}
+	}
+
 	t.Run("tanenbaum default", func(t *testing.T) {
 		ctx := makeCtx(map[string]string{utils.TanenbaumFlag.Name: "true"})
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "")
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "", strings.Repeat("a", 64))
 		if gotURL != stateBootstrapDefaultURLTanenbaum {
 			t.Fatalf("wrong tanenbaum default url: got %s want %s", gotURL, stateBootstrapDefaultURLTanenbaum)
 		}
@@ -715,7 +715,7 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 
 	t.Run("syscoin default", func(t *testing.T) {
 		ctx := makeCtx(map[string]string{utils.SyscoinFlag.Name: "true"})
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "")
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "", strings.Repeat("a", 64))
 		if gotURL != stateBootstrapDefaultURLSyscoinMain {
 			t.Fatalf("wrong syscoin default url: got %s want %s", gotURL, stateBootstrapDefaultURLSyscoinMain)
 		}
@@ -726,7 +726,7 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 
 	t.Run("no preset has no default", func(t *testing.T) {
 		ctx := makeCtx(nil)
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "")
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "", strings.Repeat("a", 64))
 		if gotURL != "" {
 			t.Fatalf("expected empty default url, got %s", gotURL)
 		}
@@ -737,7 +737,7 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 
 	t.Run("non-syscoin preset has no default", func(t *testing.T) {
 		ctx := makeCtx(map[string]string{utils.SepoliaFlag.Name: "true"})
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "")
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "", strings.Repeat("a", 64))
 		if gotURL != "" {
 			t.Fatalf("expected empty default url, got %s", gotURL)
 		}

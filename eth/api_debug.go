@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -27,7 +29,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/internal/ethapi"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -170,10 +171,11 @@ func (api *DebugAPI) AccountRange(blockNrOrHash rpc.BlockNumberOrHash, start hex
 				return state.Dump{}, err
 			}
 		}
-	} else if hash, ok := blockNrOrHash.Hash(); ok {
-		block := api.eth.blockchain.GetBlockByHash(hash)
-		if block == nil {
-			return state.Dump{}, fmt.Errorf("block %s not found", hash.Hex())
+	} else if _, ok := blockNrOrHash.Hash(); ok {
+		// SYSCOIN: honor requireCanonical before reading a retained block's state.
+		block, err := api.eth.APIBackend.BlockByNumberOrHash(context.Background(), blockNrOrHash)
+		if err != nil {
+			return state.Dump{}, err
 		}
 		stateDb, err = api.eth.BlockChain().StateAt(block.Root())
 		if err != nil {
@@ -210,9 +212,14 @@ type storageEntry struct {
 }
 
 // StorageRangeAt returns the storage at the given block height and transaction index.
-func (api *DebugAPI) StorageRangeAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex int, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (StorageRangeResult, error) {
-	var block *types.Block
-
+func (api *DebugAPI) StorageRangeAt(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, txIndex int, contractAddress common.Address, keyStart hexutil.Bytes, maxResult int) (result StorageRangeResult, err error) {
+	// SYSCOIN: prior transactions may read Core metadata while reconstructing storage.
+	checkMetadata := api.eth.APIBackend.BeginSyscoinMetadataRead()
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = StorageRangeResult{}, changed
+		}
+	}()
 	block, err := api.eth.APIBackend.BlockByNumberOrHash(ctx, blockNrOrHash)
 	if err != nil {
 		return StorageRangeResult{}, err
@@ -226,18 +233,17 @@ func (api *DebugAPI) StorageRangeAt(ctx context.Context, blockNrOrHash rpc.Block
 	}
 	defer release()
 
-	return storageRangeAt(statedb, block.Root(), contractAddress, keyStart, maxResult)
+	return storageRangeAt(statedb, contractAddress, keyStart, maxResult)
 }
 
-func storageRangeAt(statedb *state.StateDB, root common.Hash, address common.Address, start []byte, maxResult int) (StorageRangeResult, error) {
-	storageRoot := statedb.GetStorageRoot(address)
-	if storageRoot == types.EmptyRootHash || storageRoot == (common.Hash{}) {
-		return StorageRangeResult{}, nil // empty storage
-	}
-	id := trie.StorageTrieID(root, crypto.Keccak256Hash(address.Bytes()), storageRoot)
-	tr, err := trie.NewStateTrie(id, statedb.Database().TrieDB())
+func storageRangeAt(statedb *state.StateDB, address common.Address, start []byte, maxResult int) (StorageRangeResult, error) {
+	// SYSCOIN: enumerate the replayed state before the requested transaction.
+	tr, err := statedb.StorageTrieForIteration(address)
 	if err != nil {
 		return StorageRangeResult{}, err
+	}
+	if tr == nil || tr.Hash() == types.EmptyRootHash {
+		return StorageRangeResult{}, nil
 	}
 	trieIt, err := tr.NodeIterator(start)
 	if err != nil {
@@ -245,7 +251,12 @@ func storageRangeAt(statedb *state.StateDB, root common.Hash, address common.Add
 	}
 	it := trie.NewIterator(trieIt)
 	result := StorageRangeResult{Storage: storageMap{}}
-	for i := 0; i < maxResult && it.Next(); i++ {
+	for it.Next() {
+		if len(result.Storage) >= maxResult {
+			next := common.BytesToHash(it.Key)
+			result.NextKey = &next
+			break
+		}
 		_, content, _, err := rlp.Split(it.Value)
 		if err != nil {
 			return StorageRangeResult{}, err
@@ -257,10 +268,8 @@ func storageRangeAt(statedb *state.StateDB, root common.Hash, address common.Add
 		}
 		result.Storage[common.BytesToHash(it.Key)] = e
 	}
-	// Add the 'next key' so clients can continue downloading.
-	if it.Next() {
-		next := common.BytesToHash(it.Key)
-		result.NextKey = &next
+	if it.Err != nil {
+		return StorageRangeResult{}, it.Err
 	}
 	return result, nil
 }
@@ -334,24 +343,44 @@ func (api *DebugAPI) getModifiedAccounts(startBlock, endBlock *types.Block) ([]c
 	if err != nil {
 		return nil, err
 	}
-	oldIt, err := oldTrie.NodeIterator([]byte{})
-	if err != nil {
-		return nil, err
-	}
-	newIt, err := newTrie.NodeIterator([]byte{})
-	if err != nil {
-		return nil, err
-	}
-	diff, _ := trie.NewDifferenceIterator(oldIt, newIt)
-	iter := trie.NewIterator(diff)
-
-	var dirty []common.Address
-	for iter.Next() {
-		key := newTrie.GetKey(iter.Key)
-		if key == nil {
-			return nil, fmt.Errorf("no preimage found for hash %x", iter.Key)
+	// SYSCOIN: compare in both directions so removed accounts have a leaf and
+	// preimage in the old trie. Updated accounts occur in both differences.
+	changed := make(map[common.Hash]common.Address)
+	collect := func(from, to *trie.StateTrie) error {
+		fromIt, err := from.NodeIterator(nil)
+		if err != nil {
+			return err
 		}
-		dirty = append(dirty, common.BytesToAddress(key))
+		toIt, err := to.NodeIterator(nil)
+		if err != nil {
+			return err
+		}
+		diff, _ := trie.NewDifferenceIterator(fromIt, toIt)
+		iter := trie.NewIterator(diff)
+		for iter.Next() {
+			hash := common.BytesToHash(iter.Key)
+			if _, seen := changed[hash]; seen {
+				continue
+			}
+			key := to.GetKey(iter.Key)
+			if key == nil {
+				return fmt.Errorf("no preimage found for hash %x", iter.Key)
+			}
+			changed[hash] = common.BytesToAddress(key)
+		}
+		// SYSCOIN: backport go-ethereum#35688. A trie read failure also ends iteration.
+		return iter.Err
+	}
+	if err := collect(oldTrie, newTrie); err != nil {
+		return nil, err
+	}
+	if err := collect(newTrie, oldTrie); err != nil {
+		return nil, err
+	}
+	// Preserve the RPC's trie-key order across both sets of leaves.
+	var dirty []common.Address
+	for _, hash := range slices.SortedFunc(maps.Keys(changed), common.Hash.Cmp) {
+		dirty = append(dirty, changed[hash])
 	}
 	return dirty, nil
 }
