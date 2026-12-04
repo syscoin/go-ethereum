@@ -54,7 +54,8 @@ func newNEVMNetworkTestEthereum(t *testing.T, stopBeforeRequest bool) (*Ethereum
 	}
 	// Send in this goroutine immediately after New, without starting a listener
 	// or posting from a separate goroutine that could hide the registration race.
-	reply := eth.zmqRep.handleNEVMComms("\fstartnetwork")
+	command, want := nevmNetworkStartCommand(0, nil)
+	reply := eth.zmqRep.handleNEVMComms(command)
 
 	// The fixture deliberately stops at constructor/command admission, so clean
 	// up constructed components without invoking the unstarted service lifecycle.
@@ -78,7 +79,6 @@ func newNEVMNetworkTestEthereum(t *testing.T, stopBeforeRequest bool) (*Ethereum
 		eth.zmqRep.rep.Close()
 		stack.Close()
 	})
-	want := "ack"
 	if stopBeforeRequest {
 		want = "flush-failed: network startup cancelled"
 	}
@@ -96,6 +96,7 @@ func TestNEVMStartNetworkInitialization(t *testing.T) {
 	for _, scenario := range []string{"activate", "duplicate_while_waiting", "stop_while_waiting", "stop_before_request"} {
 		t.Run(scenario, func(t *testing.T) {
 			eth, done := newNEVMNetworkTestEthereum(t, scenario == "stop_before_request")
+			command, echo := nevmNetworkStartCommand(0, nil)
 			finished := make(chan struct{})
 			go func() { eth.wg.Wait(); close(finished) }()
 			// Recent block activity must still keep the peer gate and handler closed.
@@ -116,10 +117,10 @@ func TestNEVMStartNetworkInitialization(t *testing.T) {
 
 			if scenario == "duplicate_while_waiting" || scenario == "stop_while_waiting" {
 				duplicate := make(chan string, 1)
-				go func() { duplicate <- eth.zmqRep.handleNEVMComms("\fstartnetwork") }()
+				go func() { duplicate <- eth.zmqRep.handleNEVMComms(command) }()
 				select {
 				case got := <-duplicate:
-					if got != "ack" {
+					if got != echo {
 						t.Fatalf("duplicate reply: %q", got)
 					}
 				case <-time.After(3 * time.Second):
@@ -157,11 +158,11 @@ func TestNEVMStartNetworkInitialization(t *testing.T) {
 				t.Fatal("unexpected peer gate state after worker exit")
 			}
 			// A duplicate after completion or cancellation must not create a worker.
-			want := "ack"
+			want := echo
 			if stopping {
 				want = "flush-failed: network startup cancelled"
 			}
-			if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != want {
+			if reply := eth.zmqRep.handleNEVMComms(command); reply != want {
 				t.Fatalf("completed startnetwork reply: %q", reply)
 			}
 			select {

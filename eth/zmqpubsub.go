@@ -24,6 +24,7 @@ import (
 	"strings" // SYSCOIN: exact recovery durability command.
 	"sync"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/node"
@@ -55,7 +56,7 @@ func (zmq *ZMQRep) handleNEVMComms(command string) string {
 	if len(command) > 1 && strings.HasPrefix(command[1:], nevmStartNetworkPrefix) {
 		text, number, hash, err := parseNEVMPairCommand(command, nevmStartNetworkPrefix)
 		if err == nil {
-			err = zmq.eth.startNEVMNetwork(number, hash)
+			err = zmq.eth.startNEVMNetwork(number, common.BytesToHash(hash))
 		}
 		if err != nil {
 			log.Error("NEVM network startup deferred", "err", err)
@@ -101,9 +102,8 @@ func (zmq *ZMQRep) handleNEVMComms(command string) string {
 		}
 		return nevmFlushResult(err)
 	case "\fstartnetwork":
-		if err := zmq.eth.startNEVMNetwork(0, nil); err != nil {
-			return nevmFlushResult(err)
-		}
+		// SYSCOIN: An unqualified startup must not receive the generic ack.
+		return "startnetwork-v1-required"
 	}
 	return "ack"
 }

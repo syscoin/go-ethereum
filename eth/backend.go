@@ -515,9 +515,8 @@ func (s *Ethereum) flushBufferedBlocks() error {
 }
 
 // SYSCOIN: drain and switch to immediate import before Core receives the reply.
-// The pair-qualified request also detects a dropped tail on a lost-reply retry.
-// Legacy requests omit expectedSYS and receive only a generic acknowledgement.
-func (s *Ethereum) startNEVMNetwork(number uint64, expectedSYS []byte) error {
+// Checking Core's expected pair detects a dropped tail on a lost-reply retry.
+func (s *Ethereum) startNEVMNetwork(number uint64, expectedSYS common.Hash) error {
 	s.bufferLock.Lock()
 	defer s.bufferLock.Unlock()
 	select {
@@ -528,14 +527,12 @@ func (s *Ethereum) startNEVMNetwork(number uint64, expectedSYS []byte) error {
 	if err := s.flushBufferedBlocksLocked(); err != nil {
 		return err
 	}
-	if expectedSYS != nil {
-		currentNumber, sysHash, ok := s.blockchain.CurrentSyscoinPair()
-		// CurrentSyscoinPair returns a nil SYS hash at genesis.
-		currentHash := common.BytesToHash(sysHash)
-		if !ok || currentNumber != number || currentHash != common.BytesToHash(expectedSYS) ||
-			(number > 0 && currentHash == (common.Hash{})) {
-			return errors.New("network startup pair does not match the executed head")
-		}
+	currentNumber, sysHash, ok := s.blockchain.CurrentSyscoinPair()
+	// CurrentSyscoinPair returns a nil SYS hash at genesis.
+	currentHash := common.BytesToHash(sysHash)
+	if !ok || currentNumber != number || currentHash != expectedSYS ||
+		(number > 0 && currentHash == (common.Hash{})) {
+		return errors.New("network startup pair does not match the executed head")
 	}
 	if !s.networkStartRequested {
 		if err := s.Downloader().StartNetworkEvent(); err != nil {

@@ -138,7 +138,8 @@ func waitNEVMDiscoveryWorker(t *testing.T, eth *Ethereum) {
 
 func TestNEVMDiscoverySurvivesAuthorizedStartup(t *testing.T) {
 	eth, _, done, dialer := newNEVMDiscoveryLifecycleEthereum(t)
-	if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != "ack" {
+	command, echo := nevmNetworkStartCommand(0, nil)
+	if reply := eth.zmqRep.handleNEVMComms(command); reply != echo {
 		t.Fatalf("startnetwork reply: %q", reply)
 	}
 	select {
@@ -180,7 +181,7 @@ func TestNEVMDiscoverySurvivesAuthorizedStartup(t *testing.T) {
 	eth.discmix.AddSource(source)
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt == 1 {
-			if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != "ack" {
+			if reply := eth.zmqRep.handleNEVMComms(command); reply != echo {
 				t.Fatalf("duplicate startnetwork reply: %q", reply)
 			}
 			select {
@@ -304,7 +305,8 @@ func TestNEVMDiscoveryActivationFailure(t *testing.T) {
 				prepare = func(eth *Ethereum) { eth.config.EthDiscoveryURLs = []string{"invalid-discovery-url"} }
 			}
 			eth, stack, done, dialer := newNEVMDiscoveryLifecycleEthereum(t, prepare)
-			if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != "ack" {
+			command, echo := nevmNetworkStartCommand(0, nil)
+			if reply := eth.zmqRep.handleNEVMComms(command); reply != echo {
 				t.Fatalf("startnetwork reply: %q", reply)
 			}
 			eth.lock.Lock()
@@ -330,7 +332,8 @@ func TestNEVMDiscoveryActivationFailure(t *testing.T) {
 func TestNEVMDiscoveryCancelledBeforeFirstAuthorization(t *testing.T) {
 	eth, stack, done, dialer := newNEVMDiscoveryLifecycleEthereum(t)
 	eth.closeHandlerOnce.Do(func() { close(eth.closeHandler) })
-	if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != "flush-failed: network startup cancelled" {
+	command, _ := nevmNetworkStartCommand(0, nil)
+	if reply := eth.zmqRep.handleNEVMComms(command); reply != "flush-failed: network startup cancelled" {
 		t.Fatalf("cancelled startnetwork reply: %q", reply)
 	}
 	assertNEVMDiscoveryNotAuthorized(t, eth, done)
@@ -353,7 +356,8 @@ func TestNEVMDiscoveryShutdownDuringP2PStartup(t *testing.T) {
 		eth.p2pServer.Logger = log.NewLogger(gate)
 	})
 	t.Cleanup(release)
-	if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != "ack" {
+	command, echo := nevmNetworkStartCommand(0, nil)
+	if reply := eth.zmqRep.handleNEVMComms(command); reply != echo {
 		t.Fatalf("startnetwork reply: %q", reply)
 	}
 	eth.lock.Lock()
@@ -390,14 +394,15 @@ func TestNEVMDiscoveryShutdownDuringP2PStartup(t *testing.T) {
 
 func TestNEVMDiscoveryShutdownWhileAuthorizationWaits(t *testing.T) {
 	eth, stack, done, dialer := newNEVMDiscoveryLifecycleEthereum(t)
-	if reply := eth.zmqRep.handleNEVMComms("\fstartnetwork"); reply != "ack" {
+	command, echo := nevmNetworkStartCommand(0, nil)
+	if reply := eth.zmqRep.handleNEVMComms(command); reply != echo {
 		t.Fatalf("startnetwork reply: %q", reply)
 	}
 	duplicate := make(chan string, 1)
-	go func() { duplicate <- eth.zmqRep.handleNEVMComms("\fstartnetwork") }()
+	go func() { duplicate <- eth.zmqRep.handleNEVMComms(command) }()
 	select {
 	case reply := <-duplicate:
-		if reply != "ack" {
+		if reply != echo {
 			t.Fatalf("duplicate authorization reply: %q", reply)
 		}
 	case <-time.After(3 * time.Second):

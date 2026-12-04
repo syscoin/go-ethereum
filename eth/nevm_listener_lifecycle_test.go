@@ -234,7 +234,8 @@ func TestNEVMListenerShutdownReleasesStartNetworkPost(t *testing.T) {
 	blocked := eth.eventMux.Subscribe(downloader.StartNetworkEvent{})
 	t.Cleanup(probe.Unsubscribe)
 	t.Cleanup(blocked.Unsubscribe)
-	sendNEVMListenerRequest(t, client, "nevmcomms", "\fstartnetwork")
+	command, _ := nevmNetworkStartCommand(0, nil)
+	sendNEVMListenerRequest(t, client, "nevmcomms", command)
 	select {
 	case <-probe.Chan():
 	case <-time.After(5 * time.Second):

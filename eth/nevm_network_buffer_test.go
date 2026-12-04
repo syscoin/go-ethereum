@@ -344,6 +344,23 @@ func TestNEVMNetworkActivationChecksGenesisPair(t *testing.T) {
 	}
 }
 
+func TestNEVMNetworkActivationRequiresPair(t *testing.T) {
+	eth, _, _, pairs := newNEVMNetworkBufferEthereum(t, nil)
+	reply := nevmConnectTestReply(t, eth)
+	if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[0])); got != "connected" {
+		t.Fatalf("partial pair admission: %q", got)
+	}
+	if got := reply("nevmcomms", []byte("\fstartnetwork")); got != "startnetwork-v1-required" {
+		t.Fatalf("bare startup reply: %q", got)
+	}
+	checkNEVMFirstPairBuffered(t, eth, pairs[0])
+	eth.bufferLock.Lock()
+	defer eth.bufferLock.Unlock()
+	if eth.networkStartRequested {
+		t.Fatal("bare startup requested peer networking")
+	}
+}
+
 func TestNEVMNetworkActivationCancelsWithBufferedTail(t *testing.T) {
 	eth, stack, done, pairs := newNEVMNetworkBufferEthereum(t, nil)
 	reply := nevmConnectTestReply(t, eth)
@@ -353,7 +370,8 @@ func TestNEVMNetworkActivationCancelsWithBufferedTail(t *testing.T) {
 	eth.lock.Lock()
 	eth.timeLastBlock = time.Now().Add(time.Hour).Unix()
 	eth.lock.Unlock()
-	if got := eth.zmqRep.handleNEVMComms("\fstartnetwork"); got != "ack" {
+	start, echo := nevmNetworkStartCommand(1, []byte(pairs[0].Sysblockhash))
+	if got := eth.zmqRep.handleNEVMComms(start); got != echo {
 		t.Fatalf("startnetwork reply: %q", got)
 	}
 	checkNEVMNetworkBufferCommitted(t, eth, pairs[0])
