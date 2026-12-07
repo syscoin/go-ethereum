@@ -27,15 +27,25 @@ var podaProofCommand = &cli.Command{
 	Usage: "Pack or check a zkSYS GKR proof carried as a Blake2s PoDA blob",
 	Subcommands: []*cli.Command{
 		{Name: "pack", Usage: "Read raw wrap calldata from stdin and write a binary PoDA envelope to stdout", Action: packPodaProof},
-		{Name: "verify", Usage: "Verify the envelope on stdin against a release profile and canonical NEVM block", Action: checkPodaProof,
-			Flags: []cli.Flag{
-				&cli.StringFlag{Name: "rpc", Required: true, Usage: "Trusted NEVM endpoint or IPC file"},
-				&cli.StringFlag{Name: "profile", Required: true, Usage: "Independently trusted JSON containing chainId, wrap, wrapCodeHash and recursion"},
-				&cli.StringFlag{Name: "block", Required: true, Usage: "Canonical NEVM block hash with the deployed verifier"},
-				&cli.StringFlag{Name: "batch", Required: true, Usage: "Full 32-byte statement from settlement inputs"},
-				&cli.StringFlag{Name: "version-hash", Required: true, Usage: "Full Core version hash (0x01 and 32-byte Blake2s digest)"},
-			}},
+		verifyPodaCommand(false),
+		verifyPodaCommand(true),
 	},
+}
+
+func verifyPodaCommand(published bool) *cli.Command {
+	cmd := &cli.Command{Name: "verify", Usage: "Verify the envelope on stdin against a release profile and canonical NEVM block", Action: checkPodaProof, Flags: []cli.Flag{
+		&cli.StringFlag{Name: "rpc", Required: true, Usage: "Trusted NEVM endpoint or IPC file"},
+		&cli.StringFlag{Name: "profile", Required: true, Usage: "Independently trusted JSON containing chainId, wrap, wrapCodeHash and recursion"},
+		&cli.StringFlag{Name: "block", Required: true, Usage: "Canonical NEVM block hash with the deployed verifier"},
+		&cli.StringFlag{Name: "batch", Required: true, Usage: "Full 32-byte statement from settlement inputs"},
+		&cli.StringFlag{Name: "version-hash", Required: true, Usage: "Full Core version hash (0x01 and 32-byte Blake2s digest)"},
+	}}
+	if published {
+		cmd.Name = "verify-published"
+		cmd.Usage = "Verify a Core block publication and its proof against canonical paired NEVM state"
+		cmd.Flags = append(cmd.Flags, &cli.StringFlag{Name: "publication", Required: true, Usage: "Block-qualified syscoingetspvproof JSON from Core"})
+	}
+	return cmd
 }
 
 func readPodaInput(r io.Reader) ([]byte, error) {
@@ -116,13 +126,20 @@ func checkPodaProof(ctx *cli.Context) error {
 		return err
 	}
 	defer client.Close()
+	result := map[string]any{"block": block, "batch": batch, "recursion": profile.Recursion, "versionHash": hexutil.Encode(key), "wireBytes": len(wire)}
+	if ctx.Command.Name == "verify-published" {
+		published, err := verifyPublicationFile(callCtx, client, ctx.String("publication"), block, key)
+		if err != nil {
+			return err
+		}
+		result["coreBlock"] = published.CoreHash.String()
+		result["publicationTx"] = published.TxID.String()
+		result["publicationNEVMBlock"] = published.NEVMHash
+	}
 	if err := verifyPodaWire(callCtx, client, profile, block, batch, wire); err != nil {
 		return err
 	}
-	return json.NewEncoder(ctx.App.Writer).Encode(map[string]any{
-		"block": block, "batch": batch, "recursion": profile.Recursion,
-		"versionHash": hexutil.Encode(key), "wireBytes": len(wire),
-	})
+	return json.NewEncoder(ctx.App.Writer).Encode(result)
 }
 
 func verifyPodaWire(ctx context.Context, client *rpc.Client, profile podaVerifierProfile, block, batch common.Hash, wire []byte) error {

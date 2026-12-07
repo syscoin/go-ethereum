@@ -26,3 +26,9 @@ evm poda-proof verify --rpc "$LOCAL_NEVM" --profile release.json \
 The checker recomputes the supplied PoDA key and authenticates the deployed wrap runtime. It calls the wrap on a trusted local NEVM node and requires the two returned words to match the independent batch and recursion exactly. Both RPC operations require the same canonical block hash. The simulated callback leaves the receipt mapping untouched.
 
 The command provides operator qualification. Existing block import continues to receive digest keys from Core. The `0x63` lookup reports membership. Consensus enforcement still requires passing proof data into block execution, binding consumption to the authoritative settlement statement, and defining historical replay when Core has pruned the bytes.
+
+## Binding the publication to a paired block
+
+Export `syscoingetspvproof TXID CORE_BLOCK_HASH` from Core. Run `evm poda-proof verify-published` with the same flags and input as `verify`, plus `--publication core-publication.json`. Choose an execution view after the publication. The `0x61` precompile exposes the preceding 50,000 paired heights.
+
+The checker reconstructs the Core header hash and transaction Merkle root from the stripped type-137 transaction, stripped coinbase and ordered transaction IDs. It matches the signed Blake2s declaration to the blob key and checks the coinbase's NEVM hash, transaction root and receipt root against that NEVM header. At the requested canonical execution view it reads the preceding Core block hash through `0x61` and requires the exact header from the inclusion proof. This check also works with an archived publication record and archived proof bytes on a cold-restored node. The transient `chainlock` field in the export is informational. An absent historical pair, missing proof or mismatched commitment fails qualification.
