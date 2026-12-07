@@ -29,6 +29,8 @@ var podaProofCommand = &cli.Command{
 		{Name: "pack", Usage: "Read raw wrap calldata from stdin and write a binary PoDA envelope to stdout", Action: packPodaProof},
 		verifyPodaCommand(false),
 		verifyPodaCommand(true),
+		{Name: "stage", Usage: "Authenticate one PoDA content item from stdin and atomically retain it for private replay", Flags: []cli.Flag{&cli.StringFlag{Name: "archive", Required: true}, &cli.StringFlag{Name: "version-hash", Required: true}}, Action: stagePrivateProof},
+		{Name: "reference", Usage: "Write signed-call calldata for a previous typed Core publication", Flags: []cli.Flag{&cli.StringFlag{Name: "publication", Required: true}, &cli.StringFlag{Name: "version-hash", Required: true}, &cli.StringFlag{Name: "batch", Required: true}, &cli.Uint64Flag{Name: "height", Required: true}}, Action: encodePrivateReference},
 	},
 }
 
@@ -172,4 +174,50 @@ func verifyPodaWire(ctx context.Context, client *rpc.Client, profile podaVerifie
 		return errors.New("authenticated statement or recursion mismatch")
 	}
 	return nil
+}
+
+func privateProofKey(ctx *cli.Context) ([33]byte, error) {
+	var key [33]byte
+	if err := hexutil.UnmarshalFixedText("version-hash", []byte(ctx.String("version-hash")), key[:]); err != nil {
+		return key, err
+	}
+	if key[0] != 1 {
+		return key, errors.New("expected typed Blake2s PoDA key")
+	}
+	return key, nil
+}
+func stagePrivateProof(ctx *cli.Context) error {
+	key, err := privateProofKey(ctx)
+	if err != nil {
+		return err
+	}
+	blob, err := readPodaInput(ctx.App.Reader)
+	if err != nil {
+		return err
+	}
+	return podaproof.Archive(ctx.String("archive")).Store(blob, key)
+}
+func encodePrivateReference(ctx *cli.Context) error {
+	key, err := privateProofKey(ctx)
+	if err != nil {
+		return err
+	}
+	var batch common.Hash
+	if err = batch.UnmarshalText([]byte(ctx.String("batch"))); err != nil {
+		return err
+	}
+	height := ctx.Uint64("height")
+	if height == 0 {
+		return errors.New("publication height is zero")
+	}
+	p, err := readPublication(ctx.String("publication"))
+	if err != nil {
+		return err
+	}
+	data, err := p.Calldata(height, key, batch)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(ctx.App.Writer, hexutil.Encode(data))
+	return err
 }

@@ -18,6 +18,7 @@ package vm
 
 import (
 	"errors"
+	"github.com/ethereum/go-ethereum/crypto/podaproof"
 	"math/big"
 	"sync/atomic"
 
@@ -55,6 +56,8 @@ func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
 // BlockContext provides the EVM with auxiliary information. Once provided
 // it shouldn't be modified.
 type BlockContext struct {
+	PrivateProofPair func(*podaproof.Reference) (bool, error)
+	PrivateProofRead func([33]byte) ([]byte, error)
 	// CanTransfer returns whether the account contains
 	// sufficient ether to transfer the value
 	CanTransfer CanTransferFunc
@@ -84,6 +87,8 @@ type BlockContext struct {
 // TxContext provides the EVM with information about a transaction.
 // All fields can change between transactions.
 type TxContext struct {
+	PrivateProofKey  common.Hash
+	PrivateProofWire []byte
 	// Message information
 	Origin       common.Address      // Provides information for ORIGIN
 	GasPrice     *big.Int            // Provides information for GASPRICE (and is used to zero the basefee if NoBaseFee is set)

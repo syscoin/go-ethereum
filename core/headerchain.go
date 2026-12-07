@@ -61,9 +61,10 @@ const (
 // It is not thread safe, the encapsulating chain structures should do the
 // necessary mutex locking/unlocking.
 type HeaderChain struct {
-	config        *params.ChainConfig
-	chainDb       ethdb.Database
-	genesisHeader *types.Header
+	privateProofArchive string
+	config              *params.ChainConfig
+	chainDb             ethdb.Database
+	genesisHeader       *types.Header
 
 	currentHeader     atomic.Pointer[types.Header] // Current head of the header chain (maybe above the block chain!)
 	currentHeaderHash common.Hash                  // Hash of the current head of the header chain (prevent recomputing all the time)

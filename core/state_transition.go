@@ -19,6 +19,7 @@ package core
 import (
 	"bytes"
 	"fmt"
+	"github.com/ethereum/go-ethereum/crypto/podaproof"
 	"math"
 	"math/big"
 
@@ -433,6 +434,14 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	privateRef := rules.IsPrivateGKR && msg.To != nil && *msg.To == st.evm.ChainConfig().PrivateGKR.Relay && podaproof.MatchCalldata(msg.Data)
+	if privateRef {
+		const declarationGas = 2_000_000
+		if gas > math.MaxUint64-declarationGas {
+			return nil, ErrGasUintOverflow
+		}
+		gas += declarationGas
+	}
 	if st.gasRemaining < gas {
 		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining, gas)
 	}
@@ -473,6 +482,11 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		return nil, fmt.Errorf("%w: code size %v limit %v", ErrMaxInitCodeSizeExceeded, len(msg.Data), params.MaxInitCodeSize)
 	}
 
+	if privateRef && st.state.GetCodeHash(*msg.To) == st.evm.ChainConfig().PrivateGKR.RelayCodeHash {
+		if err := preparePrivateProof(st.evm, msg.Data); err != nil {
+			return nil, err
+		}
+	}
 	// Execute the preparatory steps for state transition which includes:
 	// - prepare accessList(post-berlin)
 	// - reset transient storage(eip 1153)

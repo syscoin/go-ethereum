@@ -19,22 +19,8 @@ import (
 )
 
 func verifyPublicationFile(ctx context.Context, client *rpc.Client, path string, at common.Hash, key []byte) (*podaproof.PublishedProof, error) {
-	f, err := os.Open(path)
+	record, err := readPublication(path)
 	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	// The maximum leaf list is below 2 MiB. Allow room for hex-encoded transactions.
-	const maxRecordSize = 8 * 1024 * 1024
-	data, err := io.ReadAll(io.LimitReader(f, maxRecordSize+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > maxRecordSize {
-		return nil, errors.New("oversized Core publication record")
-	}
-	var record podaproof.Publication
-	if err := json.Unmarshal(data, &record); err != nil {
 		return nil, err
 	}
 	p, err := record.Verify(key)
@@ -73,4 +59,26 @@ func verifyPublicationPair(ctx context.Context, client *rpc.Client, at common.Ha
 		return errors.New("Core publication not paired at the requested canonical execution view")
 	}
 	return nil
+}
+
+func readPublication(path string) (*podaproof.Publication, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// The maximum leaf list is below 2 MiB. Allow room for hex-encoded transactions.
+	const maxRecordSize = 8 * 1024 * 1024
+	data, err := io.ReadAll(io.LimitReader(f, maxRecordSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxRecordSize {
+		return nil, errors.New("oversized Core publication record")
+	}
+	var record podaproof.Publication
+	if err := json.Unmarshal(data, &record); err != nil {
+		return nil, err
+	}
+	return &record, nil
 }
