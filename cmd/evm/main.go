@@ -205,6 +205,7 @@ func init() {
 	app.Flags = debug.Flags
 	app.Commands = []*cli.Command{
 		runCommand,
+		podaProofCommand,
 		blockTestCommand,
 		stateTestCommand,
 		stateTransitionCommand,
