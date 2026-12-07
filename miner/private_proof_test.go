@@ -102,7 +102,7 @@ func TestPrivateProofTemplateImportAndColdReplay(t *testing.T) {
 	}
 	relay := common.HexToAddress("0x7bDD2716e9Cc784a4c0BcEC0320D923915bdcFdd")
 	relayHash := crypto.Keccak256Hash(relayCode)
-	if relayHash != common.HexToHash("0xd9115077528d8106b8eef57af787d15bf8103cc34fb5ca872b23ea7ffb2a2749") {
+	if relayHash != common.HexToHash("0x8aac18a9949b4f58c7ece54beb2a983162eb6ba7e635c66e8a519774a251ee91") {
 		t.Fatal("relay runtime changed")
 	}
 	cfg := *params.AllEthashProtocolChanges
