@@ -44,10 +44,7 @@ func TestSyscoinRejectsUnpairedHistory(t *testing.T) {
 				t.Fatalf("disabled history path changed Syscoin metadata: %v", err)
 			}
 			f.check(t, f.chain, db, 1)
-			if _, err := f.chain.InsertChain(f.blocks[1:2]); err != nil {
-				t.Fatalf("paired Core replay: %v", err)
-			}
-			f.check(t, f.chain, db, 2)
+			f.replay(t, f.chain, db)
 		})
 	}
 }
