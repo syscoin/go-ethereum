@@ -145,7 +145,8 @@ be gzipped.`,
 		Flags:     slices.Concat([]cli.Flag{utils.TxLookupLimitFlag, utils.TransactionHistoryFlag}, utils.DatabaseFlags, utils.NetworkFlags),
 		Description: `
 The import-history command will import blocks and their corresponding receipts
-from Era archives.
+from Era archives. Syscoin and Tanenbaum require paired Core block execution
+and do not support this receipt-only import.
 `,
 	}
 	exportHistoryCommand = &cli.Command{
@@ -417,12 +418,18 @@ func importHistory(ctx *cli.Context) error {
 	if ctx.Args().Len() != 1 {
 		utils.Fatalf("usage: %s", ctx.Command.ArgsUsage)
 	}
+	if ctx.Bool(utils.SyscoinFlag.Name) || ctx.Bool(utils.TanenbaumFlag.Name) {
+		return core.ErrSyscoinUnpairedHistory
+	}
 
 	stack, _ := makeConfigNode(ctx)
 	defer stack.Close()
 
 	chain, db := utils.MakeChain(ctx, stack, false)
 	defer db.Close()
+	if chain.Config().SyscoinBlock != nil {
+		return core.ErrSyscoinUnpairedHistory
+	}
 
 	var (
 		start   = time.Now()
@@ -437,11 +444,6 @@ func importHistory(ctx *cli.Context) error {
 			network = "mainnet"
 		case ctx.Bool(utils.SepoliaFlag.Name):
 			network = "sepolia"
-		// SYSCOIN
-		case ctx.Bool(utils.SyscoinFlag.Name):
-			network = "syscoin"
-		case ctx.Bool(utils.TanenbaumFlag.Name):
-			network = "tanenbaum"
 		case ctx.Bool(utils.HoleskyFlag.Name):
 			network = "holesky"
 		case ctx.Bool(utils.HoodiFlag.Name):

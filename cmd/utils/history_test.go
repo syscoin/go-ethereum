@@ -178,3 +178,21 @@ func TestHistoryImportAndExport(t *testing.T) {
 		t.Fatalf("imported chain does not match expected, have (%d, %s) want (%d, %s)", have.Number, have.Hash(), want.Number, want.Hash())
 	}
 }
+
+func TestSyscoinHistoryImportRequiresPairedExecution(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	cfg := *params.TestChainConfig
+	cfg.SyscoinBlock = big.NewInt(0)
+	genesis := &core.Genesis{Config: &cfg}
+	chain, err := core.NewBlockChain(db, core.DefaultCacheConfigWithScheme(rawdb.HashScheme), genesis, nil, ethash.NewFaker(), vm.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+	// Reject before opening an Era directory, without requiring an archive.
+	nonexistent := filepath.Join(t.TempDir(), "not-an-era")
+	if err := ImportHistory(chain, nonexistent, "syscoin"); err != core.ErrSyscoinUnpairedHistory {
+		t.Fatalf("Syscoin history import error = %v, want %v", err, core.ErrSyscoinUnpairedHistory)
+	}
+}
