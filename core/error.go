@@ -28,6 +28,9 @@ var (
 
 	// ErrNoGenesis is returned when there is no Genesis Block.
 	ErrNoGenesis = errors.New("genesis not found in chain")
+
+	// ErrSyscoinUnpairedHistory rejects receipt-only imports and snap pivots.
+	ErrSyscoinUnpairedHistory = errors.New("Syscoin history requires paired Core block execution")
 )
 
 // List of evm-call-message pre-checking errors. All state transition messages will

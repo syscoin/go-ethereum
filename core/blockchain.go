@@ -1123,6 +1123,10 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 // SnapSyncCommitHead sets the current head block to the one defined by the hash
 // irrelevant what the chain contents were prior.
 func (bc *BlockChain) SnapSyncCommitHead(hash common.Hash) error {
+	// SYSCOIN: A snap pivot cannot publish the paired Core/NEVM head.
+	if bc.chainConfig.SyscoinBlock != nil {
+		return ErrSyscoinUnpairedHistory
+	}
 	// Make sure that both the block as well at its state trie exists
 	block := bc.GetBlockByHash(hash)
 	if block == nil {
@@ -1405,12 +1409,17 @@ const (
 
 // InsertReceiptChain inserts a batch of blocks along with their receipts into
 // the database. Unlike InsertChain, this function does not verify the state root
-// in the blocks. It is used exclusively for snap sync. All the inserted blocks
+// in the blocks. It is used for snap sync and offline receipt-only history
+// imports. All the inserted blocks
 // will be regarded as canonical, chain reorg is not supported.
 //
 // The optional ancientLimit can also be specified and chain segment before that
 // will be directly stored in the ancient, getting rid of the chain migration.
 func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain []types.Receipts, ancientLimit uint64) (int, error) {
+	// SYSCOIN: Receipt-only history omits execution and paired metadata.
+	if bc.chainConfig.SyscoinBlock != nil {
+		return 0, ErrSyscoinUnpairedHistory
+	}
 	// Verify the supplied headers before insertion without lock
 	var headers []*types.Header
 	for _, block := range blockChain {
