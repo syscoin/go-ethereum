@@ -238,6 +238,10 @@ func (miner *Miner) prepareWork(genParams *generateParams, witness bool) (*envir
 		log.Error("Failed to prepare header for sealing", "err", err)
 		return nil, err
 	}
+	// Before Nexus, Syscoin requires unit difficulty even when the engine prepares an Ethash header.
+	if miner.chainConfig.IsSyscoin(header.Number) && !miner.chainConfig.IsNexus(header.Number) {
+		header.Difficulty = big.NewInt(1)
+	}
 	// SYSCOIN Apply EIP-4844, EIP-4788.
 	if !miner.chainConfig.IsSyscoin(header.Number) && miner.chainConfig.IsCancun(header.Number, header.Time) {
 		var excessBlobGas uint64

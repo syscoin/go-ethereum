@@ -13,11 +13,13 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/beacon"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/params"
@@ -41,6 +43,31 @@ func (db *syscoinPendingReadFaultDB) Get(key []byte) ([]byte, error) {
 		return nil, db.err
 	}
 	return db.Database.Get(key)
+}
+
+func TestSyscoinTemplateDifficulty(t *testing.T) {
+	// Exercise block one before Shanghai, between Shanghai and Nexus, and at Nexus.
+	for _, fork := range []struct{ shanghai, nexus int64 }{{2, 3}, {1, 2}, {1, 1}} {
+		genesis := core.DefaultTanenbaumGenesisBlock()
+		config := *genesis.Config
+		config.ShanghaiBlock, config.NexusBlock = big.NewInt(fork.shanghai), big.NewInt(fork.nexus)
+		genesis.Config = &config
+		db := &syscoinPendingTestDB{Database: rawdb.NewMemoryDatabase()}
+		engine := beacon.New(ethash.NewFaker())
+		chain, err := core.NewBlockChain(db, nil, genesis, nil, engine, vm.Config{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { chain.Stop(); db.Close() })
+		miner := New(NewMockBackend(chain, nil), testConfig, engine)
+		work := miner.generateWork(&generateParams{noTxs: true}, false)
+		if work.err != nil {
+			t.Fatal(work.err)
+		}
+		if err := engine.VerifyHeader(chain, work.block.Header()); err != nil {
+			t.Errorf("forks %+v, template difficulty %v: %v", fork, work.block.Difficulty(), err)
+		}
+	}
 }
 
 func TestSyscoinTemplateReadFailureIsNotPublished(t *testing.T) {
