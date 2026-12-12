@@ -38,6 +38,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/podaproof"
 	"github.com/ethereum/go-ethereum/eth/gasestimator"
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	"github.com/ethereum/go-ethereum/internal/ethapi/override"
@@ -678,6 +679,19 @@ func (context *ChainContext) fail(err error) {
 }
 
 func (context *ChainContext) Error() error { return context.err }
+
+func readPrivateProof(backend ChainContextBackend, key [33]byte) ([]byte, error) {
+	if r, ok := backend.(interface {
+		ReadPrivateProof([33]byte) ([]byte, error)
+	}); ok {
+		return r.ReadPrivateProof(key)
+	}
+	return nil, podaproof.ErrUnavailable
+}
+
+func (context *ChainContext) ReadPrivateProof(key [33]byte) ([]byte, error) {
+	return readPrivateProof(context.b, key)
+}
 
 func (context *ChainContext) GetHeader(hash common.Hash, number uint64) *types.Header {
 	// This method is called to get the hash for a block number when executing the BLOCKHASH

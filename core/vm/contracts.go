@@ -194,7 +194,15 @@ var (
 	PrecompiledAddressesNexus   []common.Address
 )
 
+var privateProofAddress = common.BytesToAddress([]byte{0x67})
+var privateProofContracts = maps.Clone(PrecompiledContractsNexus)
+var privateProofAddresses []common.Address
+
 func init() {
+	privateProofContracts[privateProofAddress] = privateProofWire{}
+	for a := range privateProofContracts {
+		privateProofAddresses = append(privateProofAddresses, a)
+	}
 	for k := range PrecompiledContractsHomestead {
 		PrecompiledAddressesHomestead = append(PrecompiledAddressesHomestead, k)
 	}
@@ -223,6 +231,8 @@ func init() {
 
 func activePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 	switch {
+	case rules.IsPrivateGKR:
+		return privateProofContracts
 	// SYSCOIN
 	case rules.IsNexus:
 		return PrecompiledContractsNexus
@@ -253,6 +263,8 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 // ActivePrecompiles returns the precompile addresses enabled with the current configuration.
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
+	case rules.IsPrivateGKR:
+		return privateProofAddresses
 	// SYSCOIN
 	case rules.IsNexus:
 		return PrecompiledAddressesNexus

@@ -17,7 +17,9 @@
 package core
 
 import (
+	"errors"
 	"fmt"
+	"github.com/ethereum/go-ethereum/crypto/podaproof"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -107,6 +109,9 @@ func (p *StateProcessor) Process(block *types.Block, statedb *state.StateDB, cfg
 
 		receipt, err := ApplyTransactionWithEVM(msg, gp, statedb, blockNumber, blockHash, tx, usedGas, evm)
 		if err != nil {
+			if errors.Is(err, podaproof.ErrUnavailable) {
+				return nil, &executionStorageError{err}
+			}
 			return nil, invalidBlockExecutionError(block, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err))
 		}
 		receipts = append(receipts, receipt)

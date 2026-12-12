@@ -447,7 +447,8 @@ var NetworkNames = map[string]string{
 // that any network, identified by its genesis block, can have its own
 // set of configuration options.
 type ChainConfig struct {
-	ChainID *big.Int `json:"chainId"` // chainId identifies the current chain and is used for replay protection
+	PrivateGKR *PrivateGKRConfig `json:"privateGkr,omitempty"`
+	ChainID    *big.Int          `json:"chainId"` // chainId identifies the current chain and is used for replay protection
 
 	HomesteadBlock *big.Int `json:"homesteadBlock,omitempty"` // Homestead switch block (nil = no fork, 0 = already homestead)
 
@@ -804,6 +805,9 @@ func (c *ChainConfig) CheckCompatible(newcfg *ChainConfig, height uint64, time u
 // CheckConfigForkOrder checks that we don't "skip" any forks, geth isn't pluggable enough
 // to guarantee that forks can be implemented in a different order than on official networks
 func (c *ChainConfig) CheckConfigForkOrder() error {
+	if err := c.checkPrivateGKR(); err != nil {
+		return err
+	}
 	type fork struct {
 		name      string
 		block     *big.Int // forks up to - and including the merge - were defined with block numbers
@@ -942,6 +946,9 @@ func (bc *BlobConfig) validate() error {
 }
 
 func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, headTimestamp uint64) *ConfigCompatError {
+	if err := c.privateGKRCompatible(newcfg, headNumber); err != nil {
+		return err
+	}
 	if isForkBlockIncompatible(c.HomesteadBlock, newcfg.HomesteadBlock, headNumber) {
 		return newBlockCompatError("Homestead fork block", c.HomesteadBlock, newcfg.HomesteadBlock)
 	}
@@ -1215,6 +1222,7 @@ func (err *ConfigCompatError) Error() string {
 // Rules is a one time interface meaning that it shouldn't be used in between transition
 // phases.
 type Rules struct {
+	IsPrivateGKR                                            bool
 	ChainID                                                 *big.Int
 	IsHomestead, IsEIP150, IsEIP155, IsEIP158               bool
 	IsEIP2929, IsEIP4762                                    bool
@@ -1256,9 +1264,10 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsVerkle:   isVerkle,
 		IsEIP4762:  isVerkle,
 		// SYSCOIN
-		IsSyscoin: c.IsSyscoin(num),
-		IsRollux:  c.IsRollux(num),
-		IsNexus:   c.IsNexus(num),
-		IsLiberty: c.IsLiberty(num),
+		IsSyscoin:    c.IsSyscoin(num),
+		IsPrivateGKR: c.IsPrivateGKR(num),
+		IsRollux:     c.IsRollux(num),
+		IsNexus:      c.IsNexus(num),
+		IsLiberty:    c.IsLiberty(num),
 	}
 }

@@ -127,8 +127,7 @@ func firstCorePayload(tx *wire.MsgTx) ([]byte, error) {
 // the provided Core header. The caller must anchor CoreHash at a canonical
 // paired height before accepting the indicated publication.
 func (p *Publication) Verify(key []byte) (*PublishedProof, error) {
-	const maxLeaves = 4_000_000 / (4 * 60) // MAX_BLOCK_WEIGHT / MIN_TRANSACTION_WEIGHT
-	if len(key) != 33 || key[0] != blake2sVersion || len(p.Siblings) < 2 || len(p.Siblings) > maxLeaves || p.Index == 0 || uint64(p.Index) >= uint64(len(p.Siblings)) {
+	if len(key) != 33 || key[0] != blake2sVersion || len(p.Siblings) < 2 || len(p.Siblings) > maxCoreTransactions || p.Index == 0 || uint64(p.Index) >= uint64(len(p.Siblings)) {
 		return nil, errors.New("invalid Core publication shape")
 	}
 	if len(p.Header) != 160 {
@@ -142,34 +141,10 @@ func (p *Publication) Verify(key []byte) (*PublishedProof, error) {
 	if coreHash.String() != p.BlockHash {
 		return nil, errors.New("Core header hash mismatch")
 	}
-	tx, err := strippedTx(p.Transaction)
+	tx, cb, commit, err := publicationTransactions(p.Transaction, p.Coinbase, key)
 	if err != nil {
 		return nil, err
 	}
-	if tx.Version != 137 {
-		return nil, errors.New("expected Core NEVM data transaction")
-	}
-	payload, err := firstCorePayload(tx)
-	if err != nil || len(payload) != 34 || payload[0] != 33 || !bytes.Equal(payload[1:], key) {
-		return nil, errors.New("Core transaction did not declare the requested Blake2s key")
-	}
-	cb, err := strippedTx(p.Coinbase)
-	if err != nil {
-		return nil, err
-	}
-	if len(cb.TxIn) != 1 || cb.TxIn[0].PreviousOutPoint.Hash != (chainhash.Hash{}) || cb.TxIn[0].PreviousOutPoint.Index != math.MaxUint32 {
-		return nil, errors.New("invalid Core coinbase")
-	}
-	commit, err := firstCorePayload(cb)
-	if err != nil {
-		return nil, err
-	}
-	// Core reads the first NEVM tag and permits other commitments around it.
-	tag := bytes.Index(commit, []byte("nevm"))
-	if tag < 0 || len(commit)-tag < 100 {
-		return nil, errors.New("invalid coinbase NEVM commitment")
-	}
-	commit = commit[tag : tag+100]
 	leaves := make([]chainhash.Hash, len(p.Siblings))
 	for i, h := range p.Siblings {
 		if len(h) != 64 {
@@ -190,5 +165,41 @@ func (p *Publication) Verify(key []byte) (*PublishedProof, error) {
 	if !bytes.Equal(root[:], header[36:68]) {
 		return nil, errors.New("Core transaction root mismatch")
 	}
-	return &PublishedProof{CoreHash: coreHash, TxID: id, NEVMHash: common.BytesToHash(commit[4:36]), TxRoot: common.BytesToHash(commit[36:68]), ReceiptRoot: common.BytesToHash(commit[68:100])}, nil
+	return pairedPublication(coreHash, id, commit), nil
+}
+
+func publicationTransactions(transaction, coinbase string, key []byte) (*wire.MsgTx, *wire.MsgTx, []byte, error) {
+	tx, err := strippedTx(transaction)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if tx.Version != 137 {
+		return nil, nil, nil, errors.New("expected Core NEVM data transaction")
+	}
+	payload, err := firstCorePayload(tx)
+	if err != nil || len(payload) != 34 || payload[0] != 33 || !bytes.Equal(payload[1:], key) {
+		return nil, nil, nil, errors.New("Core transaction did not declare the requested Blake2s key")
+	}
+	cb, err := strippedTx(coinbase)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(cb.TxIn) != 1 || cb.TxIn[0].PreviousOutPoint.Hash != (chainhash.Hash{}) || cb.TxIn[0].PreviousOutPoint.Index != math.MaxUint32 {
+		return nil, nil, nil, errors.New("invalid Core coinbase")
+	}
+	commit, err := firstCorePayload(cb)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	// Core reads the first NEVM tag and permits other commitments around it.
+	tag := bytes.Index(commit, []byte("nevm"))
+	if tag < 0 || len(commit)-tag < 100 {
+		return nil, nil, nil, errors.New("invalid coinbase NEVM commitment")
+	}
+	commit = commit[tag : tag+100]
+	return tx, cb, commit, nil
+}
+
+func pairedPublication(coreHash, id chainhash.Hash, commit []byte) *PublishedProof {
+	return &PublishedProof{CoreHash: coreHash, TxID: id, NEVMHash: common.BytesToHash(commit[4:36]), TxRoot: common.BytesToHash(commit[36:68]), ReceiptRoot: common.BytesToHash(commit[68:100])}
 }

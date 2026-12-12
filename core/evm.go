@@ -73,10 +73,19 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 	if header.Difficulty.Sign() == 0 {
 		random = &header.MixDigest
 	}
+	ancestor := GetHashFn(header, chain)
+	var privateProofRead func([33]byte) ([]byte, error)
+	if reader, ok := chain.(interface {
+		ReadPrivateProof([33]byte) ([]byte, error)
+	}); ok {
+		privateProofRead = reader.ReadPrivateProof
+	}
 	return vm.BlockContext{
-		CanTransfer: CanTransfer,
-		Transfer:    Transfer,
-		GetHash:     GetHashFn(header, chain),
+		PrivateProofPair: privateProofPairFn(header, chain, ancestor),
+		PrivateProofRead: privateProofRead,
+		CanTransfer:      CanTransfer,
+		Transfer:         Transfer,
+		GetHash:          ancestor,
 		// SYSCOIN
 		ReadSYSHash:              ReadSYSHashFn(chain),
 		BTCCheckpointIndex:       BTCCheckpointIndexFn(chain),

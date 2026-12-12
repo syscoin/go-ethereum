@@ -19,6 +19,7 @@ package core
 import (
 	"bytes"
 	"fmt"
+	"github.com/ethereum/go-ethereum/crypto/podaproof"
 	"math"
 	"math/big"
 
@@ -114,6 +115,19 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 		gas += uint64(len(authList)) * params.CallNewAccountGas
 	}
 	return gas, nil
+}
+
+// PrivateGKRIntrinsicGas adds the declaration charge on an active private fork.
+// Both admission and execution price the selector before resolving the relay code.
+func PrivateGKRIntrinsicGas(gas uint64, cfg *params.PrivateGKRConfig, to *common.Address, data []byte) (uint64, bool, error) {
+	if cfg == nil || to == nil || *to != cfg.Relay || !podaproof.MatchCalldata(data) {
+		return gas, false, nil
+	}
+	const declarationGas = 2_000_000
+	if gas > math.MaxUint64-declarationGas {
+		return 0, false, ErrGasUintOverflow
+	}
+	return gas + declarationGas, true, nil
 }
 
 // FloorDataGas computes the minimum gas required for a transaction based on its data tokens (EIP-7623).
@@ -433,6 +447,13 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	var privateRef bool
+	if rules.IsPrivateGKR {
+		gas, privateRef, err = PrivateGKRIntrinsicGas(gas, st.evm.ChainConfig().PrivateGKR, msg.To, msg.Data)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if st.gasRemaining < gas {
 		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining, gas)
 	}
@@ -473,6 +494,11 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		return nil, fmt.Errorf("%w: code size %v limit %v", ErrMaxInitCodeSizeExceeded, len(msg.Data), params.MaxInitCodeSize)
 	}
 
+	if privateRef && st.state.GetCodeHash(*msg.To) == st.evm.ChainConfig().PrivateGKR.RelayCodeHash {
+		if err := preparePrivateProof(st.evm, msg.Data); err != nil {
+			return nil, err
+		}
+	}
 	// Execute the preparatory steps for state transition which includes:
 	// - prepare accessList(post-berlin)
 	// - reset transient storage(eip 1153)

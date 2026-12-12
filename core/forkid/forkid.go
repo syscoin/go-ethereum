@@ -269,6 +269,9 @@ func gatherForks(config *params.ChainConfig, genesis uint64) ([]uint64, []uint64
 			}
 		}
 	}
+	if f := config.PrivateGKR; f != nil && config.IsPrivateGKR(new(big.Int).SetUint64(f.Block)) {
+		forksByBlock = append(forksByBlock, f.Block)
+	}
 	slices.Sort(forksByBlock)
 	slices.Sort(forksByTime)
 

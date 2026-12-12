@@ -508,6 +508,10 @@ type simBackend struct {
 	headers []*types.Header
 }
 
+func (b *simBackend) ReadPrivateProof(key [33]byte) ([]byte, error) {
+	return readPrivateProof(b.b, key)
+}
+
 func (b *simBackend) Engine() consensus.Engine {
 	return b.b.Engine()
 }
