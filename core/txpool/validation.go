@@ -117,6 +117,12 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if err != nil {
 		return err
 	}
+	if rules.IsPrivateGKR {
+		intrGas, _, err = core.PrivateGKRIntrinsicGas(intrGas, opts.Config.PrivateGKR, tx.To(), tx.Data())
+		if err != nil {
+			return err
+		}
+	}
 	if tx.Gas() < intrGas {
 		return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrIntrinsicGas, tx.Gas(), intrGas)
 	}

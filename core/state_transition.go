@@ -117,6 +117,19 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 	return gas, nil
 }
 
+// PrivateGKRIntrinsicGas adds the declaration charge on an active private fork.
+// Both admission and execution price the selector before resolving the relay code.
+func PrivateGKRIntrinsicGas(gas uint64, cfg *params.PrivateGKRConfig, to *common.Address, data []byte) (uint64, bool, error) {
+	if cfg == nil || to == nil || *to != cfg.Relay || !podaproof.MatchCalldata(data) {
+		return gas, false, nil
+	}
+	const declarationGas = 2_000_000
+	if gas > math.MaxUint64-declarationGas {
+		return 0, false, ErrGasUintOverflow
+	}
+	return gas + declarationGas, true, nil
+}
+
 // FloorDataGas computes the minimum gas required for a transaction based on its data tokens (EIP-7623).
 func FloorDataGas(data []byte) (uint64, error) {
 	var (
@@ -434,13 +447,12 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	privateRef := rules.IsPrivateGKR && msg.To != nil && *msg.To == st.evm.ChainConfig().PrivateGKR.Relay && podaproof.MatchCalldata(msg.Data)
-	if privateRef {
-		const declarationGas = 2_000_000
-		if gas > math.MaxUint64-declarationGas {
-			return nil, ErrGasUintOverflow
+	var privateRef bool
+	if rules.IsPrivateGKR {
+		gas, privateRef, err = PrivateGKRIntrinsicGas(gas, st.evm.ChainConfig().PrivateGKR, msg.To, msg.Data)
+		if err != nil {
+			return nil, err
 		}
-		gas += declarationGas
 	}
 	if st.gasRemaining < gas {
 		return nil, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gasRemaining, gas)
