@@ -114,6 +114,12 @@ func (b *EthAPIBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx ui
 	}
 	return hash, err
 }
+
+func (b *EthAPIBackend) ReadDataHashAt(ctx context.Context, number uint64, block, hash common.Hash) ([]byte, error) {
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
+	return rawdb.ReadDataHashAt(b.eth.chainDb, number, block, hash)
+}
+
 func (b *EthAPIBackend) ReadProofHashAt(ctx context.Context, number uint64, block, hash common.Hash) ([]byte, error) {
 	defer b.eth.blockchain.LockSyscoinMetadataRead()()
 	return rawdb.ReadProofHashAt(b.eth.chainDb, number, block, hash)

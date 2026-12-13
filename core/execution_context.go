@@ -120,6 +120,15 @@ func (c *executionChainContext) ReadDataHash(hash common.Hash) []byte {
 
 // The Core pair for this block is published after execution. During replay
 // the live index may already include this block and later publications.
+func (c *executionChainContext) ReadDataHashAt(header *types.Header, hash common.Hash) []byte {
+	if header.Number.Sign() == 0 {
+		return nil
+	}
+	data, err := rawdb.ReadDataHashAt(c.chainDb, header.Number.Uint64()-1, header.ParentHash, hash)
+	c.fail(err)
+	return data
+}
+
 func (c *executionChainContext) ReadProofHashAt(header *types.Header, hash common.Hash) []byte {
 	if header.Number.Sign() == 0 {
 		return nil

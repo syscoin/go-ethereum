@@ -64,6 +64,8 @@ func TestNativePoDAProofLookup(t *testing.T) {
 	server := &ZMQRep{eth: eth}
 	key := common.HexToHash("0x42")
 	proof := append([]byte{2}, key[:]...)
+	// A DA hash may share all its bytes with the prefix of a typed receipt.
+	later := common.BytesToHash(proof[:common.HashLength])
 	call := append(crypto.Keccak256([]byte("receipt(bytes32)"))[:4], key[:]...)
 	zero := make([]byte, common.HashLength)
 	send := func(i int, entries ...[]byte) string {
@@ -92,24 +94,21 @@ func TestNativePoDAProofLookup(t *testing.T) {
 	query := func(address byte, input hexutil.Bytes) (*core.ExecutionResult, error) {
 		return queryAt(address, input, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
 	}
-	assertReceipt := func(at rpc.BlockNumberOrHash, want []byte) {
-		t.Helper()
-		result, err := queryAt(0x67, call, at)
-		if err != nil || result == nil || result.Err != nil || !bytes.Equal(result.Return(), want) {
-			t.Fatalf("receipt at %v: got %v %v, want %x", at, result, err, want)
-		}
-	}
-	check := func(legacy, typed []byte) {
+	checkAt := func(at rpc.BlockNumberOrHash, da common.Hash, legacy, typed []byte) {
 		t.Helper()
 		for _, c := range []struct {
 			addr     byte
 			in, want []byte
-		}{{0x63, key[:], legacy}, {0x67, call, typed}} {
-			result, err := query(c.addr, c.in)
+		}{{0x63, da[:], legacy}, {0x67, call, typed}} {
+			result, err := queryAt(c.addr, c.in, at)
 			if err != nil || result == nil || result.Err != nil || !bytes.Equal(result.Return(), c.want) {
-				t.Fatalf("query %x got %v %v want %x", c.in, result, err, c.want)
+				t.Fatalf("%x at %v: got %v %v, want %x", c.addr, at, result, err, c.want)
 			}
 		}
+	}
+	check := func(legacy, typed []byte) {
+		t.Helper()
+		checkAt(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), key, legacy, typed)
 		if got, err := backend.ReadDataHash(context.Background(), key); err != nil || !bytes.Equal(got, legacy) {
 			t.Fatalf("legacy RPC got %x %v", got, err)
 		}
@@ -129,20 +128,27 @@ func TestNativePoDAProofLookup(t *testing.T) {
 	if err := chain.SetSyscoinFinality(1, blocks[0].Hash().Bytes()); err != nil {
 		t.Fatal(err)
 	}
-	assertReceipt(finalized, zero)
+	checkAt(finalized, later, nil, zero)
 	for _, i := range []int{1, 1, 2} {
-		if got := send(i, proof); got != "connected" {
+		if got := send(i, proof, later[:]); got != "connected" {
 			t.Fatal(got)
 		}
 		check(key[:], key[:])
-		assertReceipt(finalized, zero)
-		assertReceipt(one, zero)
-		assertReceipt(two, key[:])
+		checkAt(finalized, later, nil, zero)
+		checkAt(one, later, nil, zero)
+		checkAt(two, later, later[:], key[:])
 	}
 	// Replaying transactions inside the carrier must still see the parent.
 	for i, want := range [][]byte{nil, key[:]} {
+		var wantDA []byte
+		if i != 0 {
+			wantDA = later[:]
+		}
 		for _, replay := range []core.ChainContext{ethapi.NewReplayChainContext(context.Background(), backend), core.NewBlockBuildChainContext(chain)} {
 			ctx := core.NewEVMBlockContext(blocks[i+1].Header(), replay, nil)
+			if got := ctx.ReadDataHash(later); !bytes.Equal(got, wantDA) || ctx.MetadataReadError() != nil {
+				t.Fatalf("in-block DA at %d from %T: %x, %v", i+2, replay, got, ctx.MetadataReadError())
+			}
 			if got := ctx.ReadProofHash(key); !bytes.Equal(got, want) || ctx.MetadataReadError() != nil {
 				t.Fatalf("in-block receipt at %d from %T: %x, %v", i+2, replay, got, ctx.MetadataReadError())
 			}
@@ -163,13 +169,13 @@ func TestNativePoDAProofLookup(t *testing.T) {
 	if got := send(2); got != "connected" {
 		t.Fatal(got)
 	}
-	assertReceipt(two, zero)
+	checkAt(two, later, nil, zero)
 	for _, i := range []int{2, 1} {
 		if err := eth.DeleteBlock(makeNEVMDisconnect(blocks[i].Hash().Bytes())); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := send(1, proof); got != "connected" {
+	if got := send(1, proof, later[:]); got != "connected" {
 		t.Fatal(got)
 	}
 	check(key[:], key[:])
@@ -184,7 +190,7 @@ func TestNativePoDAProofLookup(t *testing.T) {
 	if err := chain.SetSyscoinFinality(2, blocks[1].Hash().Bytes()); err != nil {
 		t.Fatal(err)
 	}
-	assertReceipt(finalized, key[:])
+	checkAt(finalized, later, later[:], key[:])
 	if err := db.Put(append([]byte{'w'}, proof...), []byte{1}); err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +210,6 @@ func TestNativePoDAProofLookup(t *testing.T) {
 	if got, err := rawdb.ReadProofHashWithError(db, key); err != nil || len(got) != 0 {
 		t.Fatalf("live receipt should have expired, got %x %v", got, err)
 	}
-	assertReceipt(finalized, key[:])
-	assertReceipt(one, zero)
+	checkAt(finalized, later, later[:], key[:])
+	checkAt(one, later, nil, zero)
 }

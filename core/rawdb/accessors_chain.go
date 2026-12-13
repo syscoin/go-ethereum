@@ -909,14 +909,18 @@ func proofEntry(hash common.Hash) string {
 	return string([]byte{wire.NativeProofReceipt}) + string(hash[:])
 }
 
-// Retain one height per distinct receipt in a block for historical RPC reads.
-// Never use this auxiliary index in place of live consensus refcounts.
-func (entries dataHashJournal) indexProofs(db ethdb.KeyValueWriter, number uint64, remove bool) error {
+// Refcounts and journals keep their original keys. Historical lookups need
+// fixed-width prefixes so a 32-byte DA hash cannot prefix a tagged receipt.
+func podaHeightPrefix(entry string) []byte {
+	if len(entry) == common.HashLength {
+		return podaKey("\x00" + entry)
+	}
+	return podaKey(entry)
+}
+
+func (entries dataHashJournal) indexHeights(db ethdb.KeyValueWriter, number uint64, remove bool) error {
 	for _, entry := range entries {
-		if len(entry) == common.HashLength {
-			continue
-		}
-		key := binary.BigEndian.AppendUint64(podaKey(entry), number)
+		key := binary.BigEndian.AppendUint64(podaHeightPrefix(entry), number)
 		if remove {
 			if err := db.Delete(key); err != nil {
 				return err
@@ -1086,7 +1090,8 @@ func RebuildDataHashIndex(dbw ethdb.KeyValueWriter, dbr dataHashIndexReader, hea
 	for iterator.Next() {
 		key := iterator.Key()
 		entry := key[len(dataHashKeyPrefix):]
-		if validPoDAEntry(string(entry)) || (len(entry) == 1+common.HashLength+8 && entry[0] == wire.NativeProofReceipt) {
+		height := len(entry) == 1+common.HashLength+8 && (entry[0] == 0 || entry[0] == wire.NativeProofReceipt)
+		if validPoDAEntry(string(entry)) || height {
 			if err := dbw.Delete(bytes.Clone(key)); err != nil {
 				iterator.Release()
 				return err
@@ -1105,7 +1110,7 @@ func RebuildDataHashIndex(dbw ethdb.KeyValueWriter, dbr dataHashIndexReader, hea
 		if err != nil {
 			return err
 		}
-		if err := hashes.indexProofs(dbw, number, false); err != nil {
+		if err := hashes.indexHeights(dbw, number, false); err != nil {
 			return err
 		}
 		if number < start {
@@ -1194,7 +1199,7 @@ func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, hashe
 				if err != nil {
 					return err
 				}
-				if err := retired.indexProofs(dbw, oldest, true); err != nil {
+				if err := retired.indexHeights(dbw, oldest, true); err != nil {
 					return err
 				}
 				state.historyFloor = oldest + 1
@@ -1210,7 +1215,7 @@ func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, hashe
 	if err := collectDataHashDeltas(deltas, dataHashes, true); err != nil {
 		return err
 	}
-	if err := dataHashes.indexProofs(dbw, n, false); err != nil {
+	if err := dataHashes.indexHeights(dbw, n, false); err != nil {
 		return err
 	}
 	if err := writeDataHashJournal(dbw, n, dataHashes); err != nil {
@@ -1254,7 +1259,7 @@ func deleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) ([]*
 			return nil, err
 		}
 	}
-	if err := removed.indexProofs(dbw, n, true); err != nil {
+	if err := removed.indexHeights(dbw, n, true); err != nil {
 		return nil, err
 	}
 	if err := dbw.Delete(dataHashesKey(n)); err != nil {

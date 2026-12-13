@@ -125,11 +125,19 @@ func ReadProofHashWithError(db ethdb.KeyValueReader, hash common.Hash) ([]byte, 
 	return hash.Bytes(), nil
 }
 
-// ReadProofHashAt returns post-connect membership on a canonical snapshot. A
-// single indexed seek avoids replaying up to DataBlockLimit journals per call.
+func ReadDataHashAt(db dataHashIndexReader, number uint64, block, hash common.Hash) ([]byte, error) {
+	return readPoDAHashAt(db, number, block, hash, string(hash[:]))
+}
+
 func ReadProofHashAt(db dataHashIndexReader, number uint64, block, hash common.Hash) ([]byte, error) {
+	return readPoDAHashAt(db, number, block, hash, proofEntry(hash))
+}
+
+// The tip uses live refcounts. A single indexed seek answers historical calls
+// without replaying up to DataBlockLimit journals per lookup.
+func readPoDAHashAt(db dataHashIndexReader, number uint64, block, hash common.Hash, entry string) ([]byte, error) {
 	if block == (common.Hash{}) || ReadCanonicalHash(db, number) != block {
-		return nil, fmt.Errorf("non-canonical proof receipt block %d", number)
+		return nil, fmt.Errorf("non-canonical PoDA block %d", number)
 	}
 	state, ok, err := readDataHashIndexState(db)
 	if err != nil {
@@ -137,20 +145,22 @@ func ReadProofHashAt(db dataHashIndexReader, number uint64, block, hash common.H
 	}
 	start := dataHashWindowStart(number)
 	if !ok || number > state.head || start < state.historyFloor {
-		return nil, fmt.Errorf("proof receipt history unavailable at block %d", number)
+		return nil, fmt.Errorf("PoDA history unavailable at block %d", number)
 	}
 	if number == state.head {
+		if len(entry) == common.HashLength {
+			return ReadDataHashWithError(db, hash)
+		}
 		return ReadProofHashWithError(db, hash)
 	}
-	entry := proofEntry(hash)
-	prefix := podaKey(entry)
+	prefix := podaHeightPrefix(entry)
 	it := db.NewIterator(prefix, binary.BigEndian.AppendUint64(nil, start))
 	defer it.Release()
 	if !it.Next() {
 		return nil, it.Error()
 	}
 	if len(it.Key()) != len(prefix)+8 || len(it.Value()) != 1 || it.Value()[0] != 1 {
-		return nil, errors.New("invalid proof receipt height entry")
+		return nil, errors.New("invalid PoDA height entry")
 	}
 	height := binary.BigEndian.Uint64(it.Key()[len(prefix):])
 	if height > number {
@@ -162,7 +172,7 @@ func ReadProofHashAt(db dataHashIndexReader, number uint64, block, hash common.H
 		return nil, err
 	}
 	if !slices.Contains(entries, entry) {
-		return nil, fmt.Errorf("inconsistent proof receipt journal at block %d", height)
+		return nil, fmt.Errorf("inconsistent PoDA journal at block %d", height)
 	}
 	return hash.Bytes(), nil
 }

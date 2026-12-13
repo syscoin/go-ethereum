@@ -657,10 +657,10 @@ type ChainContextBackend interface {
 // ChainContext is an implementation of core.ChainContext. It's main use-case
 // is instantiating a vm.BlockContext without having access to the BlockChain object.
 type ChainContext struct {
-	proofParent bool
-	b           ChainContextBackend
-	ctx         context.Context
-	err         error
+	podaParent bool
+	b          ChainContextBackend
+	ctx        context.Context
+	err        error
 }
 
 // NewChainContext creates a new ChainContext object.
@@ -728,7 +728,7 @@ func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
 // Calls observe the selected block after its Core pairing. Replayed transactions
 // and pending templates execute before the incoming pair has been published.
 func NewReplayChainContext(ctx context.Context, b ChainContextBackend) *ChainContext {
-	return &ChainContext{ctx: ctx, b: b, proofParent: true}
+	return &ChainContext{ctx: ctx, b: b, podaParent: true}
 }
 
 func callChainContext(ctx context.Context, b ChainContextBackend, selector rpc.BlockNumberOrHash) *ChainContext {
@@ -736,6 +736,26 @@ func callChainContext(ctx context.Context, b ChainContextBackend, selector rpc.B
 		return NewReplayChainContext(ctx, b)
 	}
 	return NewChainContext(ctx, b)
+}
+
+func (c *ChainContext) podaBlock(header *types.Header) (uint64, common.Hash) {
+	if c.podaParent && header.Number.Sign() != 0 {
+		return header.Number.Uint64() - 1, header.ParentHash
+	}
+	return header.Number.Uint64(), header.Hash()
+}
+
+func (c *ChainContext) ReadDataHashAt(header *types.Header, hash common.Hash) []byte {
+	reader, ok := c.b.(interface {
+		ReadDataHashAt(context.Context, uint64, common.Hash, common.Hash) ([]byte, error)
+	})
+	if !ok {
+		return c.ReadDataHash(hash)
+	}
+	number, block := c.podaBlock(header)
+	data, err := reader.ReadDataHashAt(c.ctx, number, block, hash)
+	c.fail(err)
+	return data
 }
 
 func (c *ChainContext) ReadProofHashAt(header *types.Header, hash common.Hash) []byte {
@@ -746,10 +766,7 @@ func (c *ChainContext) ReadProofHashAt(header *types.Header, hash common.Hash) [
 		c.fail(errors.New("proof index unavailable"))
 		return nil
 	}
-	number, block := header.Number.Uint64(), header.Hash()
-	if c.proofParent && number != 0 {
-		number, block = number-1, header.ParentHash
-	}
+	number, block := c.podaBlock(header)
 	data, err := reader.ReadProofHashAt(c.ctx, number, block, hash)
 	c.fail(err)
 	return data
@@ -936,7 +953,7 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 		b:           api.b,
 		state:       state,
 		base:        base,
-		proofBase:   callChainContext(ctx, api.b, *blockNrOrHash),
+		podaBase:    callChainContext(ctx, api.b, *blockNrOrHash),
 		chainConfig: api.b.ChainConfig(),
 		// Each tx and all the series of txes shouldn't consume more gas than cap
 		gp:             new(core.GasPool).AddGas(gasCap),

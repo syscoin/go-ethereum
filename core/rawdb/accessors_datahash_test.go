@@ -508,7 +508,7 @@ func TestNativeProofReceiptLifecycle(t *testing.T) {
 	}
 }
 
-func TestNativeProofHistory(t *testing.T) {
+func TestPoDAHistory(t *testing.T) {
 	db := NewMemoryDatabase()
 	defer db.Close()
 	if err := EnsureDataHashIndex(db, 0); err != nil {
@@ -518,32 +518,41 @@ func TestNativeProofHistory(t *testing.T) {
 	block := func(n uint64) common.Hash {
 		return common.BytesToHash(binary.BigEndian.AppendUint64(nil, n))
 	}
-	check := func(n uint64, want bool) {
+	check := func(n uint64, receipt, blob bool) {
 		t.Helper()
 		got, err := ReadProofHashAt(db, n, block(n), *proof)
-		if err != nil || bytes.Equal(got, proof[:]) != want {
-			t.Fatalf("at %d: got %x %v, want membership %t", n, got, err, want)
+		if err != nil || bytes.Equal(got, proof[:]) != receipt {
+			t.Fatalf("receipt at %d: got %x %v, want membership %t", n, got, err, receipt)
+		}
+		got, err = ReadDataHashAt(db, n, block(n), *proof)
+		if err != nil || bytes.Equal(got, proof[:]) != blob {
+			t.Fatalf("DA at %d: got %x %v, want membership %t", n, got, err, blob)
 		}
 	}
 	for n := uint64(1); n <= DataBlockLimit+4; n++ {
-		var receipts []*common.Hash
+		var receipts, blobs []*common.Hash
 		if n == 1 || n == 3 {
 			receipts = []*common.Hash{proof, proof}
 		}
-		if err := WriteDataHashes(db, db, n, nil, receipts...); err != nil {
+		if n == 2 || n == 4 {
+			blobs = []*common.Hash{proof, proof}
+		}
+		if err := WriteDataHashes(db, db, n, blobs, receipts...); err != nil {
 			t.Fatal(err)
 		}
 		WriteCanonicalHash(db, block(n), n)
 	}
-	check(1, true)
-	check(DataBlockLimit+2, true)
-	check(DataBlockLimit+3, false)
+	check(1, true, false)
+	check(DataBlockLimit+2, true, true)
+	check(DataBlockLimit+3, false, true)
+	check(DataBlockLimit+4, false, false)
 	if err := EnsureDataHashIndex(db, DataBlockLimit+4); err != nil {
 		t.Fatal(err)
 	}
-	check(1, true)
-	check(DataBlockLimit+2, true)
-	check(DataBlockLimit+3, false)
+	check(1, true, false)
+	check(DataBlockLimit+2, true, true)
+	check(DataBlockLimit+3, false, true)
+	check(DataBlockLimit+4, false, false)
 	if _, err := ReadProofHashAt(db, 1, block(2), *proof); err == nil {
 		t.Fatal("accepted mismatched canonical hash")
 	}
@@ -553,10 +562,12 @@ func TestNativeProofHistory(t *testing.T) {
 	if err := WriteDataHashes(db, db, 3, nil); err != nil {
 		t.Fatal(err)
 	}
-	// The old publication at 3 must not survive an index rewind.
-	it := db.NewIterator(podaKey(proofEntry(*proof)), binary.BigEndian.AppendUint64(nil, 3))
-	defer it.Release()
-	if it.Next() || it.Error() != nil {
-		t.Fatalf("unexpected retained publication: %x %v", it.Key(), it.Error())
+	// Neither forward publication may remain after rebuilding at height 2.
+	for _, entry := range []string{proofEntry(*proof), string(proof[:])} {
+		it := db.NewIterator(podaHeightPrefix(entry), binary.BigEndian.AppendUint64(nil, 3))
+		defer it.Release()
+		if it.Next() || it.Error() != nil {
+			t.Fatalf("unexpected retained publication: %x %v", it.Key(), it.Error())
+		}
 	}
 }

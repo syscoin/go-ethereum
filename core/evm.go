@@ -53,6 +53,7 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		blobBaseFee *big.Int
 		random      *common.Hash
 		readError   func() error
+		readData    = ReadDataHashFn(chain)
 		readProof   vm.ReadDataHashFunc
 	)
 	if reader, ok := chain.(interface{ Error() error }); ok {
@@ -60,8 +61,12 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 	}
 	switch reader := chain.(type) {
 	case interface {
+		ReadDataHashAt(*types.Header, common.Hash) []byte
 		ReadProofHashAt(*types.Header, common.Hash) []byte
 	}:
+		readData = func(hash common.Hash) []byte {
+			return reader.ReadDataHashAt(header, hash)
+		}
 		readProof = func(hash common.Hash) []byte {
 			return reader.ReadProofHashAt(header, hash)
 		}
@@ -93,7 +98,7 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		BTCCheckpointIndex:       BTCCheckpointIndexFn(chain),
 		BTCCheckpointLastIndex:   BTCCheckpointLastIndexFn(chain),
 		BTCCheckpointHashByIndex: BTCCheckpointHashByIndexFn(chain),
-		ReadDataHash:             ReadDataHashFn(chain),
+		ReadDataHash:             readData,
 		ReadProofHash:            readProof,
 		GetNEVMAddress:           GetNEVMAddressFn(chain),
 		MetadataReadError:        readError,

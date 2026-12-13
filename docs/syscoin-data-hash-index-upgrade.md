@@ -5,6 +5,11 @@ one-byte presence entries with reference counts and makes the persisted index,
 not an in-memory cache, authoritative. The membership window remains exactly
 50,001 blocks.
 
+Queries to `0x63` and `0x67` use the selected canonical block after Core pairing.
+Transactions in a block see the parent pairing. A historical query outside
+retained coverage returns an error. Startup rebuilds both height indexes from
+the retained journals. DA and proof entries occupy separate key ranges.
+
 The PQ cutover resets managed Geth and replays the retained Core blocks. That
 replay creates a journal entry for each execution block, including an empty
 list for a block with no publications. Automatic mainnet and Tanenbaum snapshot

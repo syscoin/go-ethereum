@@ -48,11 +48,11 @@ func (b *syscoinRPCPausedBackend) StateAndHeaderByNumberOrHash(ctx context.Conte
 	return state, header, err
 }
 
-func (b *syscoinRPCPausedBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
+func (b *syscoinRPCPausedBackend) ReadDataHashAt(ctx context.Context, number uint64, block, hash common.Hash) ([]byte, error) {
 	if b.beforeMetadata != nil {
 		b.beforeMetadata()
 	}
-	return b.EthAPIBackend.ReadDataHash(ctx, hash)
+	return b.EthAPIBackend.ReadDataHashAt(ctx, number, block, hash)
 }
 
 func (b *syscoinRPCPausedBackend) GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error) {
