@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
@@ -120,6 +121,48 @@ func ReadProofHashWithError(db ethdb.KeyValueReader, hash common.Hash) ([]byte, 
 	count, err := readPoDARefCount(db, podaKey(proofEntry(hash)))
 	if err != nil || count == 0 {
 		return nil, err
+	}
+	return hash.Bytes(), nil
+}
+
+// ReadProofHashAt returns post-connect membership on a canonical snapshot. A
+// single indexed seek avoids replaying up to DataBlockLimit journals per call.
+func ReadProofHashAt(db dataHashIndexReader, number uint64, block, hash common.Hash) ([]byte, error) {
+	if block == (common.Hash{}) || ReadCanonicalHash(db, number) != block {
+		return nil, fmt.Errorf("non-canonical proof receipt block %d", number)
+	}
+	state, ok, err := readDataHashIndexState(db)
+	if err != nil {
+		return nil, err
+	}
+	start := dataHashWindowStart(number)
+	if !ok || number > state.head || start < state.historyFloor {
+		return nil, fmt.Errorf("proof receipt history unavailable at block %d", number)
+	}
+	if number == state.head {
+		return ReadProofHashWithError(db, hash)
+	}
+	entry := proofEntry(hash)
+	prefix := podaKey(entry)
+	it := db.NewIterator(prefix, binary.BigEndian.AppendUint64(nil, start))
+	defer it.Release()
+	if !it.Next() {
+		return nil, it.Error()
+	}
+	if len(it.Key()) != len(prefix)+8 || len(it.Value()) != 1 || it.Value()[0] != 1 {
+		return nil, errors.New("invalid proof receipt height entry")
+	}
+	height := binary.BigEndian.Uint64(it.Key()[len(prefix):])
+	if height > number {
+		return nil, nil
+	}
+	// Check the journal authorizing this positive result, including after rewind.
+	entries, err := readCompleteDataHashes(db, height)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(entries, entry) {
+		return nil, fmt.Errorf("inconsistent proof receipt journal at block %d", height)
 	}
 	return hash.Bytes(), nil
 }

@@ -58,8 +58,15 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 	if reader, ok := chain.(interface{ Error() error }); ok {
 		readError = reader.Error
 	}
-	if r, ok := chain.(interface{ ReadProofHash(common.Hash) []byte }); ok {
-		readProof = r.ReadProofHash
+	switch reader := chain.(type) {
+	case interface {
+		ReadProofHashAt(*types.Header, common.Hash) []byte
+	}:
+		readProof = func(hash common.Hash) []byte {
+			return reader.ReadProofHashAt(header, hash)
+		}
+	case interface{ ReadProofHash(common.Hash) []byte }:
+		readProof = reader.ReadProofHash
 	}
 
 	// If we don't have an explicit author (i.e. not mining), extract from the header

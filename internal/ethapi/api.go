@@ -657,9 +657,10 @@ type ChainContextBackend interface {
 // ChainContext is an implementation of core.ChainContext. It's main use-case
 // is instantiating a vm.BlockContext without having access to the BlockChain object.
 type ChainContext struct {
-	b   ChainContextBackend
-	ctx context.Context
-	err error
+	proofParent bool
+	b           ChainContextBackend
+	ctx         context.Context
+	err         error
 }
 
 // NewChainContext creates a new ChainContext object.
@@ -723,18 +724,33 @@ func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
 	}
 	return hashBytes
 }
-func readProofHash(ctx context.Context, backend ChainContextBackend, hash common.Hash) ([]byte, error) {
-	reader, ok := backend.(interface {
-		ReadProofHash(context.Context, common.Hash) ([]byte, error)
-	})
-	if !ok {
-		return nil, errors.New("proof index unavailable")
-	}
-	return reader.ReadProofHash(ctx, hash)
+
+// Calls observe the selected block after its Core pairing. Replayed transactions
+// and pending templates execute before the incoming pair has been published.
+func NewReplayChainContext(ctx context.Context, b ChainContextBackend) *ChainContext {
+	return &ChainContext{ctx: ctx, b: b, proofParent: true}
 }
 
-func (c *ChainContext) ReadProofHash(hash common.Hash) []byte {
-	data, err := readProofHash(c.ctx, c.b, hash)
+func callChainContext(ctx context.Context, b ChainContextBackend, selector rpc.BlockNumberOrHash) *ChainContext {
+	if n, ok := selector.Number(); ok && n == rpc.PendingBlockNumber {
+		return NewReplayChainContext(ctx, b)
+	}
+	return NewChainContext(ctx, b)
+}
+
+func (c *ChainContext) ReadProofHashAt(header *types.Header, hash common.Hash) []byte {
+	reader, ok := c.b.(interface {
+		ReadProofHashAt(context.Context, uint64, common.Hash, common.Hash) ([]byte, error)
+	})
+	if !ok {
+		c.fail(errors.New("proof index unavailable"))
+		return nil
+	}
+	number, block := header.Number.Uint64(), header.Hash()
+	if c.proofParent && number != 0 {
+		number, block = number-1, header.ParentHash
+	}
+	data, err := reader.ReadProofHashAt(c.ctx, number, block, hash)
 	c.fail(err)
 	return data
 }
@@ -760,8 +776,8 @@ func (context *ChainContext) Config() *params.ChainConfig {
 	return context.b.ChainConfig()
 }
 
-func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
-	chainContext := NewChainContext(ctx, b)
+func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
+	chainContext := callChainContext(ctx, b, blockNrOrHash)
 	blockCtx := core.NewEVMBlockContext(header, chainContext, nil)
 	if blockOverrides != nil {
 		if err := blockOverrides.Apply(&blockCtx); err != nil {
@@ -860,7 +876,7 @@ func DoCall(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash 
 	if state == nil || err != nil {
 		return nil, err
 	}
-	return doCall(ctx, b, args, state, header, overrides, blockOverrides, timeout, globalGasCap)
+	return doCall(ctx, b, args, state, header, blockNrOrHash, overrides, blockOverrides, timeout, globalGasCap)
 }
 
 // Call executes the given transaction on the state for the given block number.
@@ -920,6 +936,7 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 		b:           api.b,
 		state:       state,
 		base:        base,
+		proofBase:   callChainContext(ctx, api.b, *blockNrOrHash),
 		chainConfig: api.b.ChainConfig(),
 		// Each tx and all the series of txes shouldn't consume more gas than cap
 		gp:             new(core.GasPool).AddGas(gasCap),
@@ -951,7 +968,7 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 		return 0, err
 	}
 	// Construct the gas estimator option from the user input
-	chainContext := NewChainContext(ctx, b)
+	chainContext := callChainContext(ctx, b, blockNrOrHash)
 	opts := &gasestimator.Options{
 		Config:         b.ChainConfig(),
 		Chain:          chainContext,
@@ -1301,7 +1318,7 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		nonce := hexutil.Uint64(db.GetNonce(args.from()))
 		args.Nonce = &nonce
 	}
-	chainContext := NewChainContext(ctx, b)
+	chainContext := callChainContext(ctx, b, blockNrOrHash)
 	blockCtx := core.NewEVMBlockContext(header, chainContext, nil)
 	if err = args.CallDefaults(b.RPCGasCap(), blockCtx.BaseFee, b.ChainConfig().ChainID); err != nil {
 		return nil, 0, nil, err

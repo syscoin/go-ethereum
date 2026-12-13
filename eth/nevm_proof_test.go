@@ -84,10 +84,20 @@ func TestNativePoDAProofLookup(t *testing.T) {
 		}
 		return server.handleNEVMConnectPair(nevmTestPositionedPayload(uint64(i+1), parent, buf.Bytes()))
 	}
-	query := func(address byte, input hexutil.Bytes) (*core.ExecutionResult, error) {
+	queryAt := func(address byte, input hexutil.Bytes, at rpc.BlockNumberOrHash) (*core.ExecutionResult, error) {
 		addr := common.BytesToAddress([]byte{address})
 		gas := hexutil.Uint64(1000000)
-		return ethapi.DoCall(context.Background(), backend, ethapi.TransactionArgs{To: &addr, Input: &input, Gas: &gas}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), nil, nil, 5*time.Second, uint64(gas))
+		return ethapi.DoCall(context.Background(), backend, ethapi.TransactionArgs{To: &addr, Input: &input, Gas: &gas}, at, nil, nil, 5*time.Second, uint64(gas))
+	}
+	query := func(address byte, input hexutil.Bytes) (*core.ExecutionResult, error) {
+		return queryAt(address, input, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}
+	assertReceipt := func(at rpc.BlockNumberOrHash, want []byte) {
+		t.Helper()
+		result, err := queryAt(0x67, call, at)
+		if err != nil || result == nil || result.Err != nil || !bytes.Equal(result.Return(), want) {
+			t.Fatalf("receipt at %v: got %v %v, want %x", at, result, err, want)
+		}
 	}
 	check := func(legacy, typed []byte) {
 		t.Helper()
@@ -113,11 +123,30 @@ func TestNativePoDAProofLookup(t *testing.T) {
 		t.Fatal(got)
 	}
 	check(key[:], zero)
+	finalized := rpc.BlockNumberOrHashWithNumber(rpc.FinalizedBlockNumber)
+	one := rpc.BlockNumberOrHashWithHash(blocks[0].Hash(), true)
+	two := rpc.BlockNumberOrHashWithNumber(2)
+	if err := chain.SetSyscoinFinality(1, blocks[0].Hash().Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt(finalized, zero)
 	for _, i := range []int{1, 1, 2} {
 		if got := send(i, proof); got != "connected" {
 			t.Fatal(got)
 		}
 		check(key[:], key[:])
+		assertReceipt(finalized, zero)
+		assertReceipt(one, zero)
+		assertReceipt(two, key[:])
+	}
+	// Replaying transactions inside the carrier must still see the parent.
+	for i, want := range [][]byte{nil, key[:]} {
+		for _, replay := range []core.ChainContext{ethapi.NewReplayChainContext(context.Background(), backend), core.NewBlockBuildChainContext(chain)} {
+			ctx := core.NewEVMBlockContext(blocks[i+1].Header(), replay, nil)
+			if got := ctx.ReadProofHash(key); !bytes.Equal(got, want) || ctx.MetadataReadError() != nil {
+				t.Fatalf("in-block receipt at %d from %T: %x, %v", i+2, replay, got, ctx.MetadataReadError())
+			}
+		}
 	}
 	for _, i := range []int{2, 1} {
 		if err := eth.DeleteBlock(makeNEVMDisconnect(blocks[i].Hash().Bytes())); err != nil {
@@ -128,6 +157,18 @@ func TestNativePoDAProofLookup(t *testing.T) {
 		}
 	}
 	check(key[:], zero)
+	if got := send(1); got != "connected" {
+		t.Fatal(got)
+	}
+	if got := send(2); got != "connected" {
+		t.Fatal(got)
+	}
+	assertReceipt(two, zero)
+	for _, i := range []int{2, 1} {
+		if err := eth.DeleteBlock(makeNEVMDisconnect(blocks[i].Hash().Bytes())); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if got := send(1, proof); got != "connected" {
 		t.Fatal(got)
 	}
@@ -140,10 +181,29 @@ func TestNativePoDAProofLookup(t *testing.T) {
 	if result, err := query(0x63, proof); err == nil && result.Err == nil {
 		t.Fatal("ordinary precompile accepted tagged receipt")
 	}
+	if err := chain.SetSyscoinFinality(2, blocks[1].Hash().Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	assertReceipt(finalized, key[:])
 	if err := db.Put(append([]byte{'w'}, proof...), []byte{1}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := query(0x67, call); err == nil {
 		t.Fatal("corrupt proof index returned a normal result")
 	}
+	if err := rawdb.EnsureDataHashIndex(db, 2); err != nil {
+		t.Fatal(err)
+	}
+	// Advance only the metadata window; the anchored finalized EVM state and
+	// its canonical header stay exactly the same throughout this fixture.
+	for n := uint64(3); n <= rawdb.DataBlockLimit+2; n++ {
+		if err := rawdb.WriteDataHashes(db, db, n, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := rawdb.ReadProofHashWithError(db, key); err != nil || len(got) != 0 {
+		t.Fatalf("live receipt should have expired, got %x %v", got, err)
+	}
+	assertReceipt(finalized, key[:])
+	assertReceipt(one, zero)
 }

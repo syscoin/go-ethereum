@@ -234,6 +234,10 @@ func TestDataHashIndexBoundedHistoryFailsClosed(t *testing.T) {
 	if err != nil || state.historyFloor != 2 {
 		t.Fatalf("history floor = %d, want 2 (err=%v)", state.historyFloor, err)
 	}
+	WriteCanonicalHash(db, *old, 1)
+	if _, err := ReadProofHashAt(db, 1, *old, *old); err == nil {
+		t.Fatal("answered historical receipt query beyond retained journals")
+	}
 	batch := db.NewBatch()
 	if err := RebuildDataHashIndex(batch, db, DataBlockLimit); err == nil {
 		t.Fatal("deep rewind rebuilt from unavailable history")
@@ -501,5 +505,58 @@ func TestNativeProofReceiptLifecycle(t *testing.T) {
 	}
 	if err := EnsureDataHashIndex(db, DataBlockLimit+1); err == nil {
 		t.Fatal("accepted malformed journal")
+	}
+}
+
+func TestNativeProofHistory(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	if err := EnsureDataHashIndex(db, 0); err != nil {
+		t.Fatal(err)
+	}
+	proof := testDataHash(0x37)
+	block := func(n uint64) common.Hash {
+		return common.BytesToHash(binary.BigEndian.AppendUint64(nil, n))
+	}
+	check := func(n uint64, want bool) {
+		t.Helper()
+		got, err := ReadProofHashAt(db, n, block(n), *proof)
+		if err != nil || bytes.Equal(got, proof[:]) != want {
+			t.Fatalf("at %d: got %x %v, want membership %t", n, got, err, want)
+		}
+	}
+	for n := uint64(1); n <= DataBlockLimit+4; n++ {
+		var receipts []*common.Hash
+		if n == 1 || n == 3 {
+			receipts = []*common.Hash{proof, proof}
+		}
+		if err := WriteDataHashes(db, db, n, nil, receipts...); err != nil {
+			t.Fatal(err)
+		}
+		WriteCanonicalHash(db, block(n), n)
+	}
+	check(1, true)
+	check(DataBlockLimit+2, true)
+	check(DataBlockLimit+3, false)
+	if err := EnsureDataHashIndex(db, DataBlockLimit+4); err != nil {
+		t.Fatal(err)
+	}
+	check(1, true)
+	check(DataBlockLimit+2, true)
+	check(DataBlockLimit+3, false)
+	if _, err := ReadProofHashAt(db, 1, block(2), *proof); err == nil {
+		t.Fatal("accepted mismatched canonical hash")
+	}
+	if err := EnsureDataHashIndex(db, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteDataHashes(db, db, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The old publication at 3 must not survive an index rewind.
+	it := db.NewIterator(podaKey(proofEntry(*proof)), binary.BigEndian.AppendUint64(nil, 3))
+	defer it.Release()
+	if it.Next() || it.Error() != nil {
+		t.Fatalf("unexpected retained publication: %x %v", it.Key(), it.Error())
 	}
 }

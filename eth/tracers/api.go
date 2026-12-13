@@ -112,7 +112,7 @@ func NewAPI(backend Backend) *API {
 // chainContext constructs the context reader which is used by the evm for reading
 // the necessary chain context.
 func (api *API) chainContext(ctx context.Context) core.ChainContext {
-	return ethapi.NewChainContext(ctx, api.backend)
+	return ethapi.NewReplayChainContext(ctx, api.backend)
 }
 
 func traceExecutionReadError(blockContext vm.BlockContext, statedb *state.StateDB) error {
@@ -1178,7 +1178,11 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 	}
 	defer release()
 
-	vmctx := core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
+	chain := api.chainContext(ctx)
+	if config == nil || config.TxIndex == nil {
+		chain = ethapi.NewChainContext(ctx, api.backend)
+	}
+	vmctx := core.NewEVMBlockContext(block.Header(), chain, nil)
 	// Apply the customization rules if required.
 	if config != nil {
 		if overrideErr := config.BlockOverrides.Apply(&vmctx); overrideErr != nil {

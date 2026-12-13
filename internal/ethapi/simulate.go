@@ -138,6 +138,7 @@ func (m *simChainHeadReader) GetHeaderByHash(hash common.Hash) *types.Header {
 // simulator is a stateful object that simulates a series of blocks.
 // it is not safe for concurrent use.
 type simulator struct {
+	proofBase      *ChainContext
 	b              Backend
 	state          *state.StateDB
 	base           *types.Header
@@ -499,13 +500,14 @@ func (sim *simulator) makeHeaders(blocks []simBlock) ([]*types.Header, error) {
 }
 
 func (sim *simulator) newSimulatedChainContext(ctx context.Context, headers []*types.Header) *ChainContext {
-	return NewChainContext(ctx, &simBackend{base: sim.base, b: sim.b, headers: headers})
+	return NewChainContext(ctx, &simBackend{base: sim.base, b: sim.b, headers: headers, proofBase: sim.proofBase})
 }
 
 type simBackend struct {
-	b       ChainContextBackend
-	base    *types.Header
-	headers []*types.Header
+	proofBase *ChainContext
+	b         ChainContextBackend
+	base      *types.Header
+	headers   []*types.Header
 }
 
 func (b *simBackend) Engine() consensus.Engine {
@@ -545,8 +547,9 @@ func (b *simBackend) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, er
 func (b *simBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error) {
 	return b.b.ReadBTCCheckpointHashByIndex(ctx, idx)
 }
-func (b *simBackend) ReadProofHash(ctx context.Context, hash common.Hash) ([]byte, error) {
-	return readProofHash(ctx, b.b, hash)
+func (b *simBackend) ReadProofHashAt(_ context.Context, _ uint64, _, hash common.Hash) ([]byte, error) {
+	// Simulated blocks have no additional Core pairings.
+	return b.proofBase.ReadProofHashAt(b.base, hash), b.proofBase.Error()
 }
 
 func (b *simBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
