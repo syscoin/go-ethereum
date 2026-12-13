@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings" // SYSCOIN: exact recovery durability command.
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -52,33 +53,37 @@ func (zmq *ZMQRep) currentNEVMBlockInfo() (uint64, string, bool) {
 
 // SYSCOIN: Core owns a managed endpoint only if its fresh challenge exists
 // inside this running node's instance directory. Never accept a caller's path.
-func (zmq *ZMQRep) managedNEVMCommand(command string) (reply string, stop bool) {
+func (zmq *ZMQRep) managedNEVMCommand(command string) (reply, stopMarker string) {
 	const denied = "managed-owner-unverified"
 	if len(command) < 2 || int(command[0]) != len(command)-1 {
-		return denied, false
+		return denied, ""
 	}
 	text := command[1:]
 	verb, nonce, ok := strings.Cut(text, ":")
 	if !ok || (verb != "managed-status-v1" && verb != "managed-stop-v1") || len(nonce) != 64 {
-		return denied, false
+		return denied, ""
 	}
 	for _, ch := range nonce {
 		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
-			return denied, false
+			return denied, ""
 		}
 	}
 	if zmq.eth == nil || zmq.eth.stack == nil {
-		return denied, false
+		return denied, ""
 	}
 	dir := zmq.eth.stack.InstanceDir()
 	if dir == "" {
-		return denied, false
+		return denied, ""
 	}
-	marker, err := os.Lstat(filepath.Join(dir, ".syscoin-nevm-owner-"+nonce))
+	path := filepath.Join(dir, ".syscoin-nevm-owner-"+nonce)
+	marker, err := os.Lstat(path)
 	if err != nil || !marker.Mode().IsRegular() || marker.Size() != 0 {
-		return denied, false
+		return denied, ""
 	}
-	return text, verb == "managed-stop-v1"
+	if verb == "managed-stop-v1" {
+		return text, path
+	}
+	return text, ""
 }
 
 // handleNEVMComms receives Core's serialized string, including its length byte.
@@ -224,10 +229,9 @@ func (zmq *ZMQRep) InitZMQListener() error {
 						go zmq.eth.Shutdown()
 						return
 					}
-					var result string
-					var stop bool
+					var result, stopMarker string
 					if len(command) > 1 && strings.HasPrefix(command[1:], "managed-") {
-						result, stop = zmq.managedNEVMCommand(command)
+						result, stopMarker = zmq.managedNEVMCommand(command)
 					} else {
 						result = zmq.handleNEVMComms(command)
 					}
@@ -235,7 +239,15 @@ func (zmq *ZMQRep) InitZMQListener() error {
 					if err := zmq.rep.SendMulti(msgSend); err != nil {
 						log.Error("ZMQ send error", "topic", strTopic, "err", err)
 					}
-					if stop {
+					if stopMarker != "" {
+						// SendMulti queues the reply. Core removes its marker after receiving
+						// it or timing out. Bound the wait in case Core exits first.
+						for end := time.Now().Add(2 * time.Second); time.Now().Before(end) && zmq.ctx.Err() == nil; {
+							if _, err := os.Lstat(stopMarker); err != nil {
+								break
+							}
+							time.Sleep(10 * time.Millisecond)
+						}
 						zmq.eth.Shutdown()
 						return
 					}

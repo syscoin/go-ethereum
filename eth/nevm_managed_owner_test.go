@@ -61,6 +61,14 @@ func TestNEVMManagedOwnerBindsStatusAndStopToInstanceDir(t *testing.T) {
 		managedRequest(t, ownerClient, stop+malformed, denied)
 	}
 	managedRequest(t, ownerClient, stop+nonce, stop+nonce)
+	select {
+	case <-owner.zmqRep.done:
+		t.Fatal("managed listener exited before Core released the stop marker")
+	default:
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan struct{})
 	go func() { stack.Wait(); close(done) }()
 	waitNEVMListenerSignal(t, done, "managed stop did not close the owning node")
