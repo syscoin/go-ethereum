@@ -177,6 +177,8 @@ var PrecompiledContractsNexus = PrecompiledContracts{
 	common.BytesToAddress([]byte{0x66}): &btccheckpointhashbyindex{},
 }
 
+var precompiledContractsProofReceipt = maps.Clone(PrecompiledContractsNexus)
+
 var PrecompiledContractsBLS = PrecompiledContractsPrague
 
 var PrecompiledContractsVerkle = PrecompiledContractsPrague
@@ -189,9 +191,10 @@ var (
 	PrecompiledAddressesByzantium []common.Address
 	PrecompiledAddressesHomestead []common.Address
 	// SYSCOIN
-	PrecompiledAddressesSyscoin []common.Address
-	PrecompiledAddressesRollux  []common.Address
-	PrecompiledAddressesNexus   []common.Address
+	PrecompiledAddressesSyscoin      []common.Address
+	PrecompiledAddressesRollux       []common.Address
+	PrecompiledAddressesNexus        []common.Address
+	precompiledAddressesProofReceipt []common.Address
 )
 
 func init() {
@@ -219,11 +222,20 @@ func init() {
 	for k := range PrecompiledContractsNexus {
 		PrecompiledAddressesNexus = append(PrecompiledAddressesNexus, k)
 	}
+	// Adding an address also changes warm-access gas, so historical blocks
+	// must continue using the original Nexus set.
+	addr := common.BytesToAddress([]byte{0x67})
+	precompiledContractsProofReceipt[addr] = &proofReceipt{}
+	for k := range precompiledContractsProofReceipt {
+		precompiledAddressesProofReceipt = append(precompiledAddressesProofReceipt, k)
+	}
 }
 
 func activePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 	switch {
 	// SYSCOIN
+	case rules.IsProofReceipt:
+		return precompiledContractsProofReceipt
 	case rules.IsNexus:
 		return PrecompiledContractsNexus
 	case rules.IsVerkle:
@@ -254,6 +266,8 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
 	// SYSCOIN
+	case rules.IsProofReceipt:
+		return precompiledAddressesProofReceipt
 	case rules.IsNexus:
 		return PrecompiledAddressesNexus
 	case rules.IsPrague:
@@ -1223,6 +1237,26 @@ func (c *datahash) Run(input []byte, interpreter *EVMInterpreter) ([]byte, error
 	}
 
 	return interpreter.evm.Context.ReadDataHash(common.BytesToHash(input)), nil
+}
+
+// receipt(bytes32) echoes the digest only for a Core-verified proof. An
+// ordinary DA commitment with identical bytes has a distinct database key.
+type proofReceipt struct{}
+
+func (*proofReceipt) RequiredGas([]byte) uint64 { return params.SYSDataHashGas }
+
+func (*proofReceipt) Run(input []byte, interpreter *EVMInterpreter) ([]byte, error) {
+	if len(input) != 4+common.HashLength || binary.BigEndian.Uint32(input) != 0x198a27aa {
+		return nil, errors.New("invalid receipt(bytes32) call")
+	}
+	if interpreter == nil || interpreter.evm == nil || interpreter.evm.Context.ReadProofHash == nil {
+		return nil, errors.New("proof index unavailable")
+	}
+	hash := interpreter.evm.Context.ReadProofHash(common.Hash(input[4:]))
+	if len(hash) == 0 {
+		return make([]byte, common.HashLength), nil
+	}
+	return hash, nil
 }
 
 type sysblockhash struct{}

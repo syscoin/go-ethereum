@@ -475,6 +475,7 @@ type ChainConfig struct {
 	ShanghaiBlock       *big.Int `json:"shanghaiBlock,omitempty"`       // Rollux switch block (nil = no fork, 0 = already on syscoin)
 	NexusBlock          *big.Int `json:"nexusBlock,omitempty"`          // Nexus switch block (nil = no fork, 0 = already on syscoin)
 	LibertyBlock        *big.Int `json:"libertyBlock,omitempty"`        // Liberty opcode switch block (nil = no fork, 0 = already on syscoin)
+	ProofReceiptBlock   *big.Int `json:"proofReceiptBlock,omitempty"`   // NEVM height for native PoDA receipts
 	VaultMigrationBlock *big.Int `json:"vaultMigrationBlock,omitempty"` // Bridge V2 vault balance migration block (nil = no fork)
 	// VaultManagerV2 is the destination for VaultMigrationBlock balance move.
 	// Per-network so Tanenbaum and mainnet may use different UUPS proxy addresses.
@@ -719,6 +720,10 @@ func (c *ChainConfig) IsNexus(num *big.Int) bool {
 }
 
 // SYSCOIN
+func (c *ChainConfig) IsProofReceipt(num *big.Int) bool {
+	return isBlockForked(c.ProofReceiptBlock, num)
+}
+
 func (c *ChainConfig) IsLiberty(num *big.Int) bool {
 	return isBlockForked(c.LibertyBlock, num)
 }
@@ -868,6 +873,10 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		}
 	}
 
+	if fork := c.ProofReceiptBlock; fork != nil && (!fork.IsUint64() || !c.IsNexus(fork) || !c.IsSyscoin(fork)) {
+		return fmt.Errorf("proofReceiptBlock %v requires Syscoin and Nexus", fork)
+	}
+
 	// SYSCOIN: vault migration requires Nexus first (balance only exists after Nexus).
 	if c.VaultMigrationBlock != nil {
 		// Block 0 is committed via Genesis, not StateProcessor — migration would never run.
@@ -1008,6 +1017,9 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	}
 	if isForkBlockIncompatible(c.LibertyBlock, newcfg.LibertyBlock, headNumber) {
 		return newBlockCompatError("Liberty fork block", c.LibertyBlock, newcfg.LibertyBlock)
+	}
+	if isForkBlockIncompatible(c.ProofReceiptBlock, newcfg.ProofReceiptBlock, headNumber) {
+		return newBlockCompatError("Proof receipt fork block", c.ProofReceiptBlock, newcfg.ProofReceiptBlock)
 	}
 	if isForkBlockIncompatible(c.VaultMigrationBlock, newcfg.VaultMigrationBlock, headNumber) {
 		return newBlockCompatError("Vault migration fork block", c.VaultMigrationBlock, newcfg.VaultMigrationBlock)
@@ -1221,6 +1233,7 @@ type Rules struct {
 	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul bool
 	// SYSCOIN
 	IsBerlin, IsLondon, IsSyscoin, IsRollux, IsNexus, IsLiberty bool
+	IsProofReceipt                                              bool
 	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka            bool
 	IsVerkle                                                    bool
 }
@@ -1256,9 +1269,10 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsVerkle:   isVerkle,
 		IsEIP4762:  isVerkle,
 		// SYSCOIN
-		IsSyscoin: c.IsSyscoin(num),
-		IsRollux:  c.IsRollux(num),
-		IsNexus:   c.IsNexus(num),
-		IsLiberty: c.IsLiberty(num),
+		IsSyscoin:      c.IsSyscoin(num),
+		IsRollux:       c.IsRollux(num),
+		IsNexus:        c.IsNexus(num),
+		IsLiberty:      c.IsLiberty(num),
+		IsProofReceipt: c.IsProofReceipt(num),
 	}
 }

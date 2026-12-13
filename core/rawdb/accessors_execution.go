@@ -115,3 +115,11 @@ func ReadDataHashWithError(db ethdb.KeyValueReader, hash common.Hash) ([]byte, e
 	}
 	return hash.Bytes(), nil
 }
+
+func ReadProofHashWithError(db ethdb.KeyValueReader, hash common.Hash) ([]byte, error) {
+	count, err := readPoDARefCount(db, podaKey(proofEntry(hash)))
+	if err != nil || count == 0 {
+		return nil, err
+	}
+	return hash.Bytes(), nil
+}

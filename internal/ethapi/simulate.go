@@ -545,6 +545,10 @@ func (b *simBackend) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, er
 func (b *simBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error) {
 	return b.b.ReadBTCCheckpointHashByIndex(ctx, idx)
 }
+func (b *simBackend) ReadProofHash(ctx context.Context, hash common.Hash) ([]byte, error) {
+	return readProofHash(ctx, b.b, hash)
+}
+
 func (b *simBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
 	return b.b.ReadDataHash(ctx, hash)
 }

@@ -723,6 +723,22 @@ func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
 	}
 	return hashBytes
 }
+func readProofHash(ctx context.Context, backend ChainContextBackend, hash common.Hash) ([]byte, error) {
+	reader, ok := backend.(interface {
+		ReadProofHash(context.Context, common.Hash) ([]byte, error)
+	})
+	if !ok {
+		return nil, errors.New("proof index unavailable")
+	}
+	return reader.ReadProofHash(ctx, hash)
+}
+
+func (c *ChainContext) ReadProofHash(hash common.Hash) []byte {
+	data, err := readProofHash(c.ctx, c.b, hash)
+	c.fail(err)
+	return data
+}
+
 func (context *ChainContext) ReadDataHash(hash common.Hash) []byte {
 	dataHash, err := context.b.ReadDataHash(context.ctx, hash)
 	context.fail(err)

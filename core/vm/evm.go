@@ -68,6 +68,7 @@ type BlockContext struct {
 	BTCCheckpointLastIndex   BTCCheckpointLastIndexFunc
 	BTCCheckpointHashByIndex BTCCheckpointHashByIndexFunc
 	ReadDataHash             ReadDataHashFunc
+	ReadProofHash            ReadDataHashFunc
 	GetNEVMAddress           GetNEVMAddressFunc
 	MetadataReadError        func() error
 	// Block information

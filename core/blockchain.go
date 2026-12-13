@@ -1660,6 +1660,9 @@ func (bc *BlockChain) writeCanonicalBlock(block *types.Block) error {
 
 // SYSCOIN: validate transient Core metadata before any canonical-head mutation.
 func (bc *BlockChain) validateNEVMData(block *types.Block) error {
+	if pair := block.NevmBlockConnect; pair != nil && len(pair.ProofHashes) > 0 && !bc.Config().IsProofReceipt(block.Number()) {
+		return errors.New("proof receipts before activation")
+	}
 	if bc.Config().IsSyscoin(block.Number()) && block.NevmBlockConnect == nil {
 		return errors.New("missing NEVM connect metadata for Syscoin block")
 	}
@@ -1689,7 +1692,7 @@ func (bc *BlockChain) writeNEVMData(blockBatch ethdb.KeyValueWriter, block *type
 			}
 		}
 		proposedBlockNumber := nevmBlockConnect.Block.NumberU64()
-		if err := bc.WriteDataHashes(blockBatch, proposedBlockNumber, nevmBlockConnect.VersionHashes); err != nil {
+		if err := bc.WriteDataHashes(blockBatch, proposedBlockNumber, nevmBlockConnect.VersionHashes, nevmBlockConnect.ProofHashes...); err != nil {
 			return err
 		}
 		bc.WriteSYSHash(blockBatch, nevmBlockConnect.Sysblockhash, proposedBlockNumber)

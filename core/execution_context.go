@@ -117,3 +117,9 @@ func (c *executionChainContext) ReadDataHash(hash common.Hash) []byte {
 	c.fail(err)
 	return data
 }
+
+func (c *executionChainContext) ReadProofHash(hash common.Hash) []byte {
+	data, err := rawdb.ReadProofHashWithError(c.chainDb, hash)
+	c.fail(err)
+	return data
+}

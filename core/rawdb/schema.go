@@ -120,7 +120,7 @@ var (
 	btcCheckpointI2HPrefix             = []byte("btcchk-i2h-")          // btcCheckpointI2HPrefix + decimal index -> 32B btc hash
 	blockNumToBtcCheckpointIndexPrefix = []byte("btcchk-b2i-")          // blockNumToBtcCheckpointIndexPrefix + decimal block number -> checkpoint index (uint64 big endian)
 	dataHashesKeyPrefix                = []byte("y")                    // dataHashesKeyPrefix + block number -> versioned hashes
-	dataHashKeyPrefix                  = []byte("w")                    // dataHashKeyPrefix + versioned hash -> versioned hash
+	dataHashKeyPrefix                  = []byte("w")                    // dataHashKeyPrefix + PoDA entry -> refcount
 	dataHashIndexStateKey              = []byte("datahash-index-state") // SYSCOIN: version + indexed head + retained-history floor
 	nevmAddressUndoPrefix              = []byte("nevm-address-undo-")   // SYSCOIN: prefix + uint64 block number -> paired address before-images
 
@@ -376,6 +376,10 @@ func dataHashesKey(n uint64) []byte {
 }
 func dataHashKey(hash common.Hash) []byte {
 	return append(dataHashKeyPrefix, hash.Bytes()...)
+}
+
+func podaKey(entry string) []byte {
+	return append(dataHashKeyPrefix, entry...)
 }
 
 // filterMapRowKey = filterMapRowPrefix + mapRowIndex (uint64 big endian)

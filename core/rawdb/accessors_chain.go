@@ -32,6 +32,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/syscoin/syscoinwire/syscoin/wire"
 )
 
 const (
@@ -895,11 +896,31 @@ func dataHashWindowStart(head uint64) uint64 {
 	return 0
 }
 
-func readDataHashes(db ethdb.Reader, number uint64) ([]*common.Hash, error) {
-	return readDataHashesWithCompleteness(db, number, false)
+// Hashes are binary strings so the same bytes identify a journal entry and its
+// refcount. Ordinary hashes keep their original RLP and database keys. Receipts
+// retain the wire tag, even if the digest also appears as an ordinary DA hash.
+type dataHashJournal []string
+
+func validPoDAEntry(entry string) bool {
+	return len(entry) == common.HashLength || (len(entry) == common.HashLength+1 && entry[0] == wire.NativeProofReceipt)
 }
 
-func readDataHashesWithCompleteness(db ethdb.Reader, number uint64, required bool) ([]*common.Hash, error) {
+func proofEntry(hash common.Hash) string {
+	return string([]byte{wire.NativeProofReceipt}) + string(hash[:])
+}
+
+func (entries dataHashJournal) ordinary() []*common.Hash {
+	var hashes []*common.Hash
+	for _, entry := range entries {
+		if len(entry) == common.HashLength {
+			hash := common.Hash([]byte(entry))
+			hashes = append(hashes, &hash)
+		}
+	}
+	return hashes
+}
+
+func readDataHashesWithCompleteness(db ethdb.Reader, number uint64, required bool) (dataHashJournal, error) {
 	data, err := db.Get(dataHashesKey(number))
 	if errors.Is(err, ethdb.ErrKeyNotFound) {
 		if required {
@@ -910,13 +931,13 @@ func readDataHashesWithCompleteness(db ethdb.Reader, number uint64, required boo
 	if err != nil {
 		return nil, err
 	}
-	var hashes []*common.Hash
+	var hashes dataHashJournal
 	if err := rlp.DecodeBytes(data, &hashes); err != nil {
 		return nil, fmt.Errorf("invalid data-hash array RLP at block %d: %w", number, err)
 	}
 	for i, hash := range hashes {
-		if hash == nil {
-			return nil, fmt.Errorf("nil data hash at block %d index %d", number, i)
+		if !validPoDAEntry(hash) {
+			return nil, fmt.Errorf("invalid data hash at block %d index %d", number, i)
 		}
 	}
 	return hashes, nil
@@ -925,7 +946,7 @@ func readDataHashesWithCompleteness(db ethdb.Reader, number uint64, required boo
 // SYSCOIN: only genesis is known to be empty without a Core journal. This
 // holds for legacy databases too, where a lost record is indistinguishable
 // from a height at which no record was written.
-func readCompleteDataHashes(db ethdb.Reader, number uint64) ([]*common.Hash, error) {
+func readCompleteDataHashes(db ethdb.Reader, number uint64) (dataHashJournal, error) {
 	hashes, err := readDataHashesWithCompleteness(db, number, number != 0)
 	if err == nil && number == 0 && len(hashes) != 0 {
 		return nil, fmt.Errorf("unexpected data-hash journal entries at genesis")
@@ -935,20 +956,15 @@ func readCompleteDataHashes(db ethdb.Reader, number uint64) ([]*common.Hash, err
 
 // ReadRawDataHashes retrieves all the data hashes belonging to a block.
 func ReadRawDataHashes(db ethdb.Reader, number uint64) []*common.Hash {
-	hashes, err := readDataHashes(db, number)
+	hashes, err := readDataHashesWithCompleteness(db, number, false)
 	if err != nil {
 		log.Error("Failed to read block data hashes", "number", number, "err", err)
 		return nil
 	}
-	return hashes
+	return hashes.ordinary()
 }
 
-func writeDataHashesRecord(db ethdb.KeyValueWriter, number uint64, hashes []*common.Hash) error {
-	for i, hash := range hashes {
-		if hash == nil {
-			return fmt.Errorf("nil data hash at index %d", i)
-		}
-	}
+func writeDataHashJournal(db ethdb.KeyValueWriter, number uint64, hashes dataHashJournal) error {
 	encoded, err := rlp.EncodeToBytes(hashes)
 	if err != nil {
 		return err
@@ -957,8 +973,12 @@ func writeDataHashesRecord(db ethdb.KeyValueWriter, number uint64, hashes []*com
 }
 
 func readDataHashRefCount(db ethdb.KeyValueReader, hash common.Hash) (uint64, error) {
+	return readPoDARefCount(db, dataHashKey(hash))
+}
+
+func readPoDARefCount(db ethdb.KeyValueReader, key []byte) (uint64, error) {
 	// SYSCOIN: one lookup keeps expiry/disconnect from racing a prior Has check.
-	data, err := db.Get(dataHashKey(hash))
+	data, err := db.Get(key)
 	if errors.Is(err, ethdb.ErrKeyNotFound) {
 		return 0, nil
 	}
@@ -977,25 +997,25 @@ func readDataHashRefCount(db ethdb.KeyValueReader, hash common.Hash) (uint64, er
 
 type dataHashDelta struct{ add, remove uint64 }
 
-func collectDataHashDeltas(deltas map[common.Hash]dataHashDelta, hashes []*common.Hash, add bool) error {
+func collectDataHashDeltas(deltas map[string]dataHashDelta, hashes dataHashJournal, add bool) error {
 	for _, hash := range hashes {
-		delta := deltas[*hash] // nil pointers are rejected when records/inputs are decoded
+		delta := deltas[hash]
 		counter := &delta.remove
 		if add {
 			counter = &delta.add
 		}
 		if *counter == ^uint64(0) {
-			return fmt.Errorf("data-hash delta overflow for %x", *hash)
+			return fmt.Errorf("data-hash delta overflow for %x", hash)
 		}
 		*counter = *counter + 1
-		deltas[*hash] = delta
+		deltas[hash] = delta
 	}
 	return nil
 }
 
-func applyDataHashDeltas(dbw ethdb.KeyValueWriter, dbr ethdb.KeyValueReader, deltas map[common.Hash]dataHashDelta) error {
+func applyDataHashDeltas(dbw ethdb.KeyValueWriter, dbr ethdb.KeyValueReader, deltas map[string]dataHashDelta) error {
 	for hash, delta := range deltas {
-		count, err := readDataHashRefCount(dbr, hash)
+		count, err := readPoDARefCount(dbr, podaKey(hash))
 		if err != nil {
 			return fmt.Errorf("read data-hash refcount %x: %w", hash, err)
 		}
@@ -1008,14 +1028,14 @@ func applyDataHashDeltas(dbw ethdb.KeyValueWriter, dbr ethdb.KeyValueReader, del
 		}
 		count += delta.add
 		if count == 0 {
-			if err := dbw.Delete(dataHashKey(hash)); err != nil {
+			if err := dbw.Delete(podaKey(hash)); err != nil {
 				return err
 			}
 			continue
 		}
 		var encoded [8]byte
 		binary.BigEndian.PutUint64(encoded[:], count)
-		if err := dbw.Put(dataHashKey(hash), encoded[:]); err != nil {
+		if err := dbw.Put(podaKey(hash), encoded[:]); err != nil {
 			return err
 		}
 	}
@@ -1046,7 +1066,7 @@ func RebuildDataHashIndex(dbw ethdb.KeyValueWriter, dbr dataHashIndexReader, hea
 	iterator := dbr.NewIterator(dataHashKeyPrefix, nil)
 	for iterator.Next() {
 		key := iterator.Key()
-		if len(key) == len(dataHashKeyPrefix)+common.HashLength {
+		if validPoDAEntry(string(key[len(dataHashKeyPrefix):])) {
 			if err := dbw.Delete(bytes.Clone(key)); err != nil {
 				iterator.Release()
 				return err
@@ -1059,17 +1079,17 @@ func RebuildDataHashIndex(dbw ethdb.KeyValueWriter, dbr dataHashIndexReader, hea
 	}
 	iterator.Release()
 
-	counts := make(map[common.Hash]uint64)
+	counts := make(map[string]uint64)
 	for number := start; ; number++ {
 		hashes, err := readCompleteDataHashes(dbr, number)
 		if err != nil {
 			return err
 		}
 		for _, hash := range hashes {
-			if counts[*hash] == ^uint64(0) {
-				return fmt.Errorf("data-hash refcount overflow for %x", *hash)
+			if counts[hash] == ^uint64(0) {
+				return fmt.Errorf("data-hash refcount overflow for %x", hash)
 			}
-			counts[*hash]++
+			counts[hash]++
 		}
 		if number == head {
 			break
@@ -1078,7 +1098,7 @@ func RebuildDataHashIndex(dbw ethdb.KeyValueWriter, dbr dataHashIndexReader, hea
 	for hash, count := range counts {
 		var encoded [8]byte
 		binary.BigEndian.PutUint64(encoded[:], count)
-		if err := dbw.Put(dataHashKey(hash), encoded[:]); err != nil {
+		if err := dbw.Put(podaKey(hash), encoded[:]); err != nil {
 			return err
 		}
 	}
@@ -1097,7 +1117,7 @@ func EnsureDataHashIndex(db ethdb.Database, head uint64) error {
 
 // SYSCOIN: WriteDataHashes stages the canonical DA append. The caller must
 // discard its batch on error so the index and the paired head advance together.
-func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataHashes []*common.Hash) error {
+func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, hashes []*common.Hash, proofs ...*common.Hash) error {
 	state, initialized, err := readDataHashIndexState(dbr)
 	if err != nil {
 		return err
@@ -1105,12 +1125,20 @@ func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataH
 	if !initialized {
 		return fmt.Errorf("data-hash index is not initialized")
 	}
-	for i, hash := range dataHashes {
+	dataHashes := make(dataHashJournal, 0, len(hashes)+len(proofs))
+	for i, hash := range hashes {
 		if hash == nil {
 			return fmt.Errorf("nil data hash at index %d", i)
 		}
+		dataHashes = append(dataHashes, string(hash[:]))
 	}
-	deltas := make(map[common.Hash]dataHashDelta)
+	for i, proof := range proofs {
+		if proof == nil {
+			return fmt.Errorf("nil proof receipt at index %d", i)
+		}
+		dataHashes = append(dataHashes, proofEntry(*proof))
+	}
+	deltas := make(map[string]dataHashDelta)
 	switch {
 	case n == state.head:
 		previous, err := readCompleteDataHashes(dbr, n)
@@ -1119,13 +1147,8 @@ func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataH
 		}
 		// SYSCOIN: only an exact retry is idempotent. A replacement must first
 		// disconnect the old canonical height and then append its new pairing.
-		if len(previous) != len(dataHashes) {
+		if !slices.Equal(previous, dataHashes) {
 			return fmt.Errorf("conflicting data-hash retry at height %d", n)
-		}
-		for i, hash := range previous {
-			if *hash != *dataHashes[i] {
-				return fmt.Errorf("conflicting data-hash retry at height %d", n)
-			}
 		}
 		return nil
 	case state.head != ^uint64(0) && n == state.head+1:
@@ -1154,7 +1177,7 @@ func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataH
 	if err := collectDataHashDeltas(deltas, dataHashes, true); err != nil {
 		return err
 	}
-	if err := writeDataHashesRecord(dbw, n, dataHashes); err != nil {
+	if err := writeDataHashJournal(dbw, n, dataHashes); err != nil {
 		return err
 	}
 	if err := applyDataHashDeltas(dbw, dbr, deltas); err != nil {
@@ -1178,7 +1201,7 @@ func deleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) ([]*
 	if err != nil {
 		return nil, err
 	}
-	deltas := make(map[common.Hash]dataHashDelta)
+	deltas := make(map[string]dataHashDelta)
 	if err := collectDataHashDeltas(deltas, removed, false); err != nil {
 		return nil, err
 	}
@@ -1205,7 +1228,7 @@ func deleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) ([]*
 	if err := writeDataHashIndexState(dbw, state); err != nil {
 		return nil, err
 	}
-	return removed, nil
+	return removed.ordinary(), nil
 }
 
 func DeleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) []*common.Hash {

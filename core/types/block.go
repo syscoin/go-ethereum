@@ -289,6 +289,7 @@ type NEVMBlockConnect struct {
 	BTCPrevHash   common.Hash
 	Block         *Block
 	VersionHashes []*common.Hash
+	ProofHashes   []*common.Hash
 	Diff          *wire.NEVMAddressDiff
 	payload       *nevmPayloadContext
 }
@@ -300,15 +301,20 @@ func (n *NEVMBlockDisconnect) HasDiff() bool {
 	return len(n.Diff.AddedMNNEVM) > 0 || len(n.Diff.RemovedMNNEVM) > 0 || len(n.Diff.UpdatedMNNEVM) > 0
 }
 func (n *NEVMBlockConnect) Deserialize(bytesIn []byte) error {
+	n.VersionHashes, n.ProofHashes = nil, nil
 	// A reused receiver must never retain evidence from an earlier request.
 	n.payload = nil
 	n.Position = nil
 	var NEVMBlockWire wire.NEVMBlockWire
 	r := bytes.NewReader(bytesIn)
-	err := NEVMBlockWire.Deserialize(r)
+	err := NEVMBlockWire.DeserializePoDA(r)
 	if err != nil {
 		log.Error("NEVMBlockConnect: could not deserialize", "err", err)
 		return err
+	}
+
+	if r.Len() != 0 {
+		return errors.New("trailing typed PoDA connect data")
 	}
 
 	// Assign deserialized fields to NEVMBlockConnect fields
@@ -352,12 +358,19 @@ func (n *NEVMBlockConnect) Deserialize(bytesIn []byte) error {
 		return &nevmCommittedRootError{err: errors.New("receipt Root mismatch"), block: &block, context: n.payload}
 	}
 
-	// Process VersionHashes
-	numVH := len(NEVMBlockWire.VersionHashes)
-	n.VersionHashes = make([]*common.Hash, numVH)
-	for i := 0; i < numVH; i++ {
-		vh := common.BytesToHash(NEVMBlockWire.VersionHashes[i])
-		n.VersionHashes[i] = &vh
+	// Split first. BytesToHash would silently drop the proof tag.
+	n.VersionHashes = make([]*common.Hash, 0, len(NEVMBlockWire.VersionHashes))
+	for _, data := range NEVMBlockWire.VersionHashes {
+		switch {
+		case len(data) == common.HashLength:
+			hash := common.BytesToHash(data)
+			n.VersionHashes = append(n.VersionHashes, &hash)
+		case len(data) == common.HashLength+1 && data[0] == wire.NativeProofReceipt:
+			hash := common.BytesToHash(data[1:])
+			n.ProofHashes = append(n.ProofHashes, &hash)
+		default:
+			return errors.New("invalid PoDA commitment format")
+		}
 	}
 
 	// Deserialize and handle the Diff field

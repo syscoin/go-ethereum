@@ -527,6 +527,10 @@ func (bc *BlockChain) RemoveNEVMAddress(db ethdb.KeyValueWriter, address common.
 	bc.hc.RemoveNEVMAddress(db, address)
 }
 
+func (bc *BlockChain) ReadProofHash(hash common.Hash) []byte {
+	return bc.hc.ReadProofHash(hash)
+}
+
 func (bc *BlockChain) ReadDataHash(hash common.Hash) []byte {
 	return bc.hc.ReadDataHash(hash)
 }
@@ -540,8 +544,8 @@ func (bc *BlockChain) WriteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64, btcH
 }
 
 // SYSCOIN: return DA index errors to the canonical batch writer.
-func (bc *BlockChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash) error {
-	return bc.hc.WriteDataHashes(db, n, dataHashes)
+func (bc *BlockChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash, proofs ...*common.Hash) error {
+	return bc.hc.WriteDataHashes(db, n, dataHashes, proofs...)
 }
 func (bc *BlockChain) DeleteDataHashes(db ethdb.KeyValueWriter, n uint64) {
 	bc.hc.DeleteDataHashes(db, n)

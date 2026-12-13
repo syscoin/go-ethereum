@@ -53,9 +53,13 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		blobBaseFee *big.Int
 		random      *common.Hash
 		readError   func() error
+		readProof   vm.ReadDataHashFunc
 	)
 	if reader, ok := chain.(interface{ Error() error }); ok {
 		readError = reader.Error
+	}
+	if r, ok := chain.(interface{ ReadProofHash(common.Hash) []byte }); ok {
+		readProof = r.ReadProofHash
 	}
 
 	// If we don't have an explicit author (i.e. not mining), extract from the header
@@ -83,6 +87,7 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		BTCCheckpointLastIndex:   BTCCheckpointLastIndexFn(chain),
 		BTCCheckpointHashByIndex: BTCCheckpointHashByIndexFn(chain),
 		ReadDataHash:             ReadDataHashFn(chain),
+		ReadProofHash:            readProof,
 		GetNEVMAddress:           GetNEVMAddressFn(chain),
 		MetadataReadError:        readError,
 		Coinbase:                 beneficiary,

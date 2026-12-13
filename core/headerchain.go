@@ -710,6 +710,14 @@ func (hc *HeaderChain) ReadDataHash(hash common.Hash) []byte {
 	return rawdb.ReadDataHash(hc.chainDb, hash)
 }
 
+func (hc *HeaderChain) ReadProofHash(hash common.Hash) []byte {
+	data, err := rawdb.ReadProofHashWithError(hc.chainDb, hash)
+	if err != nil {
+		log.Crit("Failed to read proof refcount", "hash", hash, "err", err)
+	}
+	return data
+}
+
 func (hc *HeaderChain) WriteSYSHash(db ethdb.KeyValueWriter, sysBlockhash string, n uint64) {
 	rawdb.WriteSYSHash(db, sysBlockhash, n)
 	if batch, ok := db.(*syscoinCacheBatch); ok {
@@ -778,8 +786,8 @@ func (hc *HeaderChain) WriteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64, btc
 }
 
 // SYSCOIN: return DA index errors to the canonical batch writer.
-func (hc *HeaderChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash) error {
-	if err := rawdb.WriteDataHashes(db, hc.chainDb, n, dataHashes); err != nil {
+func (hc *HeaderChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash, proofs ...*common.Hash) error {
+	if err := rawdb.WriteDataHashes(db, hc.chainDb, n, dataHashes, proofs...); err != nil {
 		return fmt.Errorf("write data-hash index at block %d: %w", n, err)
 	}
 	return nil

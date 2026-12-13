@@ -11,7 +11,17 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/rlp"
 )
+
+// Original untyped journal encoding, retained for compatibility tests.
+func writeDataHashesRecord(db ethdb.KeyValueWriter, number uint64, hashes []*common.Hash) error {
+	encoded, err := rlp.EncodeToBytes(hashes)
+	if err != nil {
+		return err
+	}
+	return db.Put(dataHashesKey(number), encoded)
+}
 
 func testDataHash(tag byte) *common.Hash {
 	hash := new(common.Hash)
@@ -436,5 +446,60 @@ func TestMigratedDataHashIndexUnavailableRollbackIsNonMutating(t *testing.T) {
 	}
 	if err := EnsureDataHashIndex(db, head); err != nil {
 		t.Fatalf("restart repair after valid append/rollback failed: %v", err)
+	}
+}
+
+func TestNativeProofReceiptLifecycle(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	if err := EnsureDataHashIndex(db, 0); err != nil {
+		t.Fatal(err)
+	}
+	h := testDataHash(0x42)
+	check := func(proof, data bool) {
+		t.Helper()
+		r, err := ReadProofHashWithError(db, *h)
+		if err != nil || bytes.Equal(r, h[:]) != proof || bytes.Equal(ReadDataHash(db, *h), h[:]) != data {
+			t.Fatalf("want receipt=%t data=%t, got %x %x %v", proof, data, r, ReadDataHash(db, *h), err)
+		}
+	}
+	if err := WriteDataHashes(db, db, 1, nil, h); err != nil {
+		t.Fatal(err)
+	}
+	check(true, false)
+	if err := WriteDataHashes(db, db, 1, []*common.Hash{h}); err == nil {
+		t.Fatal("retry changed type")
+	}
+	if err := WriteDataHashes(db, db, 2, []*common.Hash{h}, h); err != nil {
+		t.Fatal(err)
+	}
+	check(true, true)
+	if hashes := ReadRawDataHashes(db, 2); len(hashes) != 1 || *hashes[0] != *h {
+		t.Fatalf("ordinary data projection changed: %v", hashes)
+	}
+	writeEmptyJournals(t, db, 3, DataBlockLimit)
+	if err := writeDataHashIndexState(db, dataHashIndexState{head: DataBlockLimit}); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDataHashIndex(db, DataBlockLimit); err != nil {
+		t.Fatal(err)
+	}
+	for i := uint64(1); i <= 2; i++ {
+		if err := WriteDataHashes(db, db, DataBlockLimit+i, nil); err != nil {
+			t.Fatal(err)
+		}
+		check(i == 1, i == 1)
+	}
+	DeleteDataHashes(db, db, DataBlockLimit+2)
+	check(true, true)
+	if err := EnsureDataHashIndex(db, DataBlockLimit+1); err != nil {
+		t.Fatal(err)
+	}
+	check(true, true)
+	if err := writeDataHashJournal(db, 2, dataHashJournal{"bad"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureDataHashIndex(db, DataBlockLimit+1); err == nil {
+		t.Fatal("accepted malformed journal")
 	}
 }
