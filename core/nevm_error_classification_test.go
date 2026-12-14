@@ -232,6 +232,25 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 	rawdb.WriteSYSHash(db, blocks[0].NevmBlockConnect.Sysblockhash, 1)
 	db.setCapture(false)
 	chain.hc.SYSHashCache.Purge()
+	t.Run("prefetch-read-failure", func(t *testing.T) {
+		for _, fault := range []error{errors.New("temporary SYS read failure"), nil} {
+			scratch, err := state.New(blocks[0].Root(), chain.statedb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db.setFault(fault)
+			chain.prefetcher.Prefetch(blocks[1], scratch, vm.Config{}, nil)
+			db.setFault(nil)
+			want := uint64(2)
+			if fault != nil {
+				want = 1 // The first transaction reads the unavailable SYS hash.
+			}
+			if got := scratch.GetNonce(crypto.PubkeyToAddress(key.PublicKey)); got != want {
+				t.Fatalf("prefetched %d transactions, want %d (read failure %v)", got, want, fault)
+			}
+			chain.hc.SYSHashCache.Purge()
+		}
+	})
 	for _, mode := range []string{"valid", "read-failure", "read-before-transaction-failure"} {
 		t.Run(mode, func(t *testing.T) {
 			block := blocks[1]
