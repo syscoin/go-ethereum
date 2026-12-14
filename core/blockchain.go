@@ -2079,27 +2079,17 @@ func (bc *BlockChain) insertChain(chain types.Blocks, setHead bool, makeWitness 
 
 		// If we have a followup block, run that against the current state to pre-cache
 		// transactions and probabilistically some of the account/storage trie nodes.
-		var followupInterrupt atomic.Bool
+		var followupInterrupt *atomic.Bool
 		if !bc.cacheConfig.TrieCleanNoPrefetch {
 			if followup, err := it.peek(); followup != nil && err == nil {
-				throwaway, _ := state.New(parent.Root, bc.statedb)
-
-				go func(start time.Time, followup *types.Block, throwaway *state.StateDB) {
-					// Disable tracing for prefetcher executions.
-					vmCfg := bc.vmConfig
-					vmCfg.Tracer = nil
-					bc.prefetcher.Prefetch(followup, throwaway, vmCfg, &followupInterrupt)
-
-					blockPrefetchExecuteTimer.Update(time.Since(start))
-					if followupInterrupt.Load() {
-						blockPrefetchInterruptMeter.Mark(1)
-					}
-				}(time.Now(), followup, throwaway)
+				followupInterrupt = bc.startBlockPrefetch(parent.Root, followup)
 			}
 		}
 		// The traced section of block import.
 		res, err := bc.processBlock(block, statedb, start, setHead)
-		followupInterrupt.Store(true)
+		if followupInterrupt != nil {
+			followupInterrupt.Store(true)
+		}
 		if err != nil {
 			return nil, it.index, err
 		}
@@ -2153,6 +2143,26 @@ func (bc *BlockChain) insertChain(chain types.Blocks, setHead bool, makeWitness 
 
 	stats.ignored += it.remaining()
 	return witness, it.index, err
+}
+
+// A scratch state read can fail independently of the canonical state opened
+// for import. In that case skip the optional work and let processBlock validate.
+func (bc *BlockChain) startBlockPrefetch(root common.Hash, block *types.Block) *atomic.Bool {
+	scratch, err := state.New(root, bc.statedb)
+	if err != nil {
+		return nil
+	}
+	var interrupt atomic.Bool
+	go func(start time.Time) {
+		vmCfg := bc.vmConfig
+		vmCfg.Tracer = nil
+		bc.prefetcher.Prefetch(block, scratch, vmCfg, &interrupt)
+		blockPrefetchExecuteTimer.Update(time.Since(start))
+		if interrupt.Load() {
+			blockPrefetchInterruptMeter.Mark(1)
+		}
+	}(time.Now())
+	return &interrupt
 }
 
 // blockProcessingResult is a summary of block processing

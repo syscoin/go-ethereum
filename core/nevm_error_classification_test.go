@@ -165,6 +165,9 @@ func (db *classificationFaultDB) SyncKeyValue() error { return ethdb.SyncKeyValu
 func (db *classificationFaultDB) Get(key []byte) ([]byte, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if db.captureKey {
+		db.faultKey = bytes.Clone(key)
+	}
 	if db.fault != nil && (db.faultKey == nil || bytes.Equal(key, db.faultKey)) {
 		return nil, db.fault
 	}
@@ -192,7 +195,30 @@ func (db *classificationFaultDB) setCapture(enabled bool) {
 	db.captureKey = enabled
 }
 
+func TestBlockPrefetchUnavailableScratchState(t *testing.T) {
+	db := &syscoinDurabilityDB{Database: rawdb.NewMemoryDatabase()}
+	t.Cleanup(func() { db.Close() })
+	chain, genesis, engine := classificationChain(t, db, true)
+	genDB, blocks, _ := GenerateChainWithGenesis(genesis, engine, 2, nil)
+	defer genDB.Close()
+	for _, block := range blocks {
+		pairClassificationBlock(block)
+	}
+	missing := common.HexToHash("0x1234")
+	if interrupt := chain.startBlockPrefetch(missing, blocks[1]); interrupt != nil {
+		t.Fatal("started look-ahead without a usable scratch state")
+	}
+	if _, err := chain.InsertChain(blocks); err != nil || chain.CurrentBlock().Hash() != blocks[1].Hash() {
+		t.Fatalf("import after skipped prefetch: head %v, err %v", chain.CurrentBlock().Hash(), err)
+	}
+}
+
 func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
+	t.Run("sys-hash", func(t *testing.T) { testProcessorChainReadError(t, false) })
+	t.Run("proof-receipt", func(t *testing.T) { testProcessorChainReadError(t, true) })
+}
+
+func testProcessorChainReadError(t *testing.T, proof bool) {
 	db := &classificationFaultDB{Database: &syscoinDurabilityDB{Database: rawdb.NewMemoryDatabase()}}
 	t.Cleanup(func() { db.Close() })
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -206,6 +232,13 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 		crypto.PubkeyToAddress(key.PublicKey): {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)},
 		contract:                              {Code: []byte{byte(vm.PUSH1), 1, byte(vm.SYSBLOCKHASH), byte(vm.POP), byte(vm.STOP)}},
 	}}
+	var input []byte
+	digest := common.HexToHash("0x42")
+	if proof {
+		config.LibertyBlock, config.NexusBlock, config.ProofReceiptBlock = big.NewInt(0), big.NewInt(0), big.NewInt(1)
+		contract = common.HexToAddress("0x67")
+		input = append(crypto.Keccak256([]byte("receipt(bytes32)"))[:4], digest[:]...)
+	}
 	engine := ethash.NewFaker()
 	chain, err := NewBlockChain(db, DefaultCacheConfigWithScheme(rawdb.HashScheme), genesis, nil, engine, vm.Config{}, nil)
 	if err != nil {
@@ -214,7 +247,7 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 	t.Cleanup(chain.Stop)
 	newTx := func(nonce uint64) *types.Transaction {
 		return types.MustSignNewTx(key, types.LatestSigner(&config), &types.LegacyTx{
-			Nonce: nonce, To: &contract, Gas: 50000, GasPrice: big.NewInt(params.InitialBaseFee),
+			Nonce: nonce, To: &contract, Data: input, Gas: 50000, GasPrice: big.NewInt(params.InitialBaseFee),
 		})
 	}
 	genDB, blocks, _ := GenerateChainWithGenesis(genesis, engine, 2, func(i int, b *BlockGen) {
@@ -225,15 +258,25 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 	})
 	defer genDB.Close()
 	pairClassificationBlock(blocks[0])
+	if proof {
+		blocks[0].NevmBlockConnect.ProofHashes = []*common.Hash{&digest}
+	}
 	if _, err := chain.InsertChain(blocks[:1]); err != nil {
 		t.Fatal(err)
 	}
+	// Fail only the exact metadata key. State and canonical block reads must still work.
 	db.setCapture(true)
-	rawdb.WriteSYSHash(db, blocks[0].NevmBlockConnect.Sysblockhash, 1)
+	if proof {
+		if got, err := rawdb.ReadProofHashWithError(db, digest); err != nil || !bytes.Equal(got, digest[:]) {
+			t.Fatalf("parent proof receipt: got %x, err %v", got, err)
+		}
+	} else {
+		rawdb.WriteSYSHash(db, blocks[0].NevmBlockConnect.Sysblockhash, 1)
+	}
 	db.setCapture(false)
 	chain.hc.SYSHashCache.Purge()
 	t.Run("prefetch-read-failure", func(t *testing.T) {
-		for _, fault := range []error{errors.New("temporary SYS read failure"), nil} {
+		for _, fault := range []error{errors.New("temporary metadata read failure"), nil} {
 			scratch, err := state.New(blocks[0].Root(), chain.statedb)
 			if err != nil {
 				t.Fatal(err)
@@ -243,7 +286,7 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 			db.setFault(nil)
 			want := uint64(2)
 			if fault != nil {
-				want = 1 // The first transaction reads the unavailable SYS hash.
+				want = 1 // The first transaction reads the unavailable metadata.
 			}
 			if got := scratch.GetNonce(crypto.PubkeyToAddress(key.PublicKey)); got != want {
 				t.Fatalf("prefetched %d transactions, want %d (read failure %v)", got, want, fault)
@@ -264,7 +307,7 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			localErr := errors.New("SYS execution lookup unavailable")
+			localErr := errors.New("execution lookup unavailable")
 			if mode != "valid" {
 				db.setFault(localErr)
 			}
@@ -286,7 +329,7 @@ func TestNEVMProcessorChainReadErrorOverridesInvalidity(t *testing.T) {
 		})
 	}
 	pairClassificationBlock(blocks[1])
-	localErr := errors.New("SYS execution lookup unavailable")
+	localErr := errors.New("execution lookup unavailable")
 	db.setFault(localErr)
 	_, err = chain.InsertChain(blocks[1:])
 	db.setFault(nil)
