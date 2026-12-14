@@ -760,12 +760,72 @@ type addressHistoryBackend struct {
 	*testBackend
 	selections []common.Hash
 	lookup     context.Context
+	onRead     func()
 }
 
 func (b *addressHistoryBackend) NEVMAddressChanges(ctx context.Context, n uint64, hash common.Hash) (map[common.Address][]byte, error) {
 	b.lookup = ctx
 	b.selections = append(b.selections, hash)
+	if b.onRead != nil {
+		b.onRead()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	return map[common.Address][]byte{{1}: {byte(n), 0, 0, 12}}, nil
+}
+
+func TestTraceAddressCancellation(t *testing.T) {
+	header := &types.Header{Number: big.NewInt(1), ParentHash: common.Hash{1}}
+	t.Run("reader", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		b := &addressHistoryBackend{onRead: cancel}
+		parent := NewReplayChainContext(t.Context(), b)
+		worker := parent.ForkForTrace()
+		worker.BindTraceContext(ctx)
+
+		require.Nil(t, worker.NEVMAddressChanges(header))
+		require.ErrorIs(t, worker.Error(), context.Canceled)
+		require.NotNil(t, parent.NEVMAddressChanges(header))
+		require.NoError(t, parent.Error())
+		require.Len(t, b.selections, 2)
+	})
+	t.Run("waiter", func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		b := &addressHistoryBackend{onRead: func() {
+			close(started)
+			<-release
+		}}
+		parent := NewReplayChainContext(t.Context(), b)
+		worker := parent.ForkForTrace()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			parent.NEVMAddressChanges(header)
+		}()
+		<-started
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		worker.BindTraceContext(ctx)
+		result := make(chan error, 1)
+		go func() {
+			worker.NEVMAddressChanges(header)
+			result <- worker.Error()
+		}()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("waiting worker returned %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("expired worker remained blocked behind the feeder")
+		}
+		close(release)
+		<-done
+		require.NoError(t, parent.Error())
+		require.Len(t, b.selections, 1)
+	})
 }
 
 func TestSyscoinSimulatedAddressView(t *testing.T) {

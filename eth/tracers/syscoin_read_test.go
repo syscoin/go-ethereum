@@ -639,14 +639,38 @@ type registryTraceBackend struct {
 	*testBackend
 	reads   atomic.Int32
 	failure error
+	timed   atomic.Bool
 }
 
-func (b *registryTraceBackend) NEVMAddressChanges(_ context.Context, number uint64, hash common.Hash) (map[common.Address][]byte, error) {
+func (b *registryTraceBackend) NEVMAddressChanges(ctx context.Context, number uint64, hash common.Hash) (map[common.Address][]byte, error) {
 	b.reads.Add(1)
+	_, timed := ctx.Deadline()
+	b.timed.Store(timed)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if number != 0 || hash != b.chain.Genesis().Hash() {
 		return nil, errors.New("expected parent selection")
 	}
 	return map[common.Address][]byte{{}: {0, 0, 0, 12}}, b.failure
+}
+
+// The ordinary tracer fixture returns a chain with no Core pairing. Return the
+// request's populated registry view as StateAtTransaction does after a prefix.
+func (b *registryTraceBackend) StateAtTransaction(ctx context.Context, block *types.Block, index int, reexec uint64) (*types.Transaction, vm.BlockContext, *state.StateDB, StateReleaseFunc, error) {
+	tx, _, db, release, err := b.testBackend.StateAtTransaction(ctx, block, index, reexec)
+	if err != nil {
+		return nil, vm.BlockContext{}, nil, nil, err
+	}
+	view := core.NewEVMBlockContext(block.Header(), ethapi.NewReplayChainContext(ctx, b), nil)
+	if index > 0 {
+		view.GetNEVMAddress(common.Address{})
+		if err := view.MetadataReadError(); err != nil {
+			release()
+			return nil, vm.BlockContext{}, nil, nil, err
+		}
+	}
+	return tx, view, db, release, nil
 }
 
 func TestSyscoinTraceParallelRegistry(t *testing.T) {
@@ -677,6 +701,31 @@ func TestSyscoinTraceParallelRegistry(t *testing.T) {
 	cfg.SyscoinBlock, cfg.NexusBlock = big.NewInt(0), big.NewInt(0)
 	b.chainConfig = &cfg
 	api := NewAPI(b)
+	t.Run("call", func(t *testing.T) {
+		to, input, gas := common.HexToAddress("0x62"), hexutil.Bytes(make([]byte, 20)), hexutil.Uint64(100000)
+		args := ethapi.TransactionArgs{From: &accounts[0].addr, To: &to, Input: &input, Gas: &gas}
+		timeout := "1s"
+		opts := &TraceCallConfig{TraceConfig: TraceConfig{Timeout: &timeout}}
+		zero, one := hexutil.Uint(0), hexutil.Uint(1)
+		for _, index := range []*hexutil.Uint{nil, &zero, &one} {
+			opts.TxIndex = index
+			b.reads.Store(0)
+			b.timed.Store(false)
+			at := rpc.BlockNumber(0)
+			if index != nil {
+				at = 1
+			}
+			_, err := api.TraceCall(context.Background(), args, rpc.BlockNumberOrHashWithNumber(at), opts)
+			if err != nil || b.reads.Load() != 1 || b.timed.Load() != (index != &one) {
+				t.Errorf("call at %d: %d registry walks, timed=%v, err=%v", at, b.reads.Load(), b.timed.Load(), err)
+			}
+		}
+		opts.TxIndex = nil
+		timeout = "0s"
+		if _, err := api.TraceCall(context.Background(), args, rpc.BlockNumberOrHashWithNumber(0), opts); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired trace: %v", err)
+		}
+	})
 	for _, tc := range []struct {
 		height  rpc.BlockNumber
 		want    int32

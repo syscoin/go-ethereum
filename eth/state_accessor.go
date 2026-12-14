@@ -266,6 +266,7 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	var reads *core.BlockBuildChainContext
 	if eth.blockchain.Config().IsSyscoin(block.Number()) {
 		reads = core.NewBlockBuildChainContext(eth.blockchain)
+		reads.BindTraceContext(ctx)
 		chainContext = reads
 	}
 	context := core.NewEVMBlockContext(block.Header(), chainContext, nil)

@@ -31,13 +31,26 @@ type executionChainContext struct {
 // template, just as executionChainContext does when importing a block.
 type BlockBuildChainContext struct {
 	*executionChainContext
+	readContext context.Context
 }
 
 func NewBlockBuildChainContext(chain *BlockChain) *BlockBuildChainContext {
-	return &BlockBuildChainContext{&executionChainContext{HeaderChain: chain.hc}}
+	return &BlockBuildChainContext{&executionChainContext{HeaderChain: chain.hc}, context.Background()}
 }
 
 func (c *BlockBuildChainContext) Error() error { return c.err }
+
+// BindTraceContext lets transaction replay interrupt a history walk without
+// changing the metadata and header checks used during block execution.
+func (c *BlockBuildChainContext) BindTraceContext(ctx context.Context) func() {
+	previous := c.readContext
+	c.readContext = ctx
+	return func() { c.readContext = previous }
+}
+
+func (c *BlockBuildChainContext) NEVMAddressChanges(header *types.Header) map[common.Address][]byte {
+	return c.nevmAddressChanges(c.readContext, header)
+}
 
 func (c *executionChainContext) fail(err error) {
 	if c.err == nil && err != nil {
@@ -122,10 +135,14 @@ func (c *executionChainContext) ReadDataHash(hash common.Hash) []byte {
 // The Core pair for this block is published after execution. During replay
 // the live index may already include this block and later publications.
 func (c *executionChainContext) NEVMAddressChanges(header *types.Header) map[common.Address][]byte {
+	return c.nevmAddressChanges(context.Background(), header)
+}
+
+func (c *executionChainContext) nevmAddressChanges(ctx context.Context, header *types.Header) map[common.Address][]byte {
 	if header.Number.Sign() == 0 {
 		return nil
 	}
-	changes, err := rawdb.ReadNEVMAddressChanges(context.Background(), c.chainDb, c.CurrentHeader(), header.Number.Uint64()-1, header.ParentHash)
+	changes, err := rawdb.ReadNEVMAddressChanges(ctx, c.chainDb, c.CurrentHeader(), header.Number.Uint64()-1, header.ParentHash)
 	c.fail(err)
 	return changes
 }

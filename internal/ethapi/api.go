@@ -24,7 +24,6 @@ import (
 	gomath "math"
 	"math/big"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
@@ -48,6 +47,7 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ethereum/go-ethereum/trie"
+	"golang.org/x/sync/semaphore"
 )
 
 // estimateGasErrorRatio is the amount of overestimation eth_estimateGas is
@@ -666,9 +666,9 @@ type ChainContext struct {
 }
 
 // One metadata fence covers estimation, simulation or a block's parallel traces.
-// Cache failures too, so a single request never mixes a failed walk with a retry.
+// Share storage errors, but keep a canceled trace from failing the block feeder.
 type addressHistory struct {
-	mu      sync.Mutex
+	gate    *semaphore.Weighted
 	height  uint64
 	block   common.Hash
 	changes map[common.Address][]byte
@@ -677,7 +677,7 @@ type addressHistory struct {
 
 // NewChainContext creates a new ChainContext object.
 func NewChainContext(ctx context.Context, backend ChainContextBackend) *ChainContext {
-	return &ChainContext{ctx: ctx, b: backend, history: new(addressHistory)}
+	return &ChainContext{ctx: ctx, b: backend, history: &addressHistory{gate: semaphore.NewWeighted(1)}}
 }
 
 func (context *ChainContext) Engine() consensus.Engine {
@@ -751,6 +751,14 @@ func (c *ChainContext) ForkForTrace() *ChainContext {
 	return &ChainContext{ctx: c.ctx, b: c.b, pairedParent: c.pairedParent, history: c.history}
 }
 
+// BindTraceContext limits metadata reads to one traced transaction. The next
+// transaction on a serial tracer must regain the original request context.
+func (c *ChainContext) BindTraceContext(ctx context.Context) func() {
+	previous := c.ctx
+	c.ctx = ctx
+	return func() { c.ctx = previous }
+}
+
 func callChainContext(ctx context.Context, b ChainContextBackend, selector rpc.BlockNumberOrHash) *ChainContext {
 	if n, ok := selector.Number(); ok && n == rpc.PendingBlockNumber {
 		return NewReplayChainContext(ctx, b)
@@ -775,11 +783,19 @@ func (c *ChainContext) NEVMAddressChanges(header *types.Header) map[common.Addre
 	}
 	number, block := c.pairedBlock(header)
 	view := c.history
-	view.mu.Lock()
-	defer view.mu.Unlock()
+	if err := view.gate.Acquire(c.ctx, 1); err != nil {
+		c.fail(err)
+		return nil
+	}
+	defer view.gate.Release(1)
 	if block == (common.Hash{}) || view.block != block || view.height != number {
-		view.changes, view.err = reader.NEVMAddressChanges(c.ctx, number, block)
+		changes, err := reader.NEVMAddressChanges(c.ctx, number, block)
+		if err != nil && errors.Is(err, c.ctx.Err()) {
+			c.fail(err)
+			return nil
+		}
 		view.height, view.block = number, block
+		view.changes, view.err = changes, err
 	}
 	if view.err != nil {
 		c.fail(view.err)

@@ -70,7 +70,7 @@ type BlockContext struct {
 	ReadDataHash             ReadDataHashFunc
 	ReadProofHash            ReadDataHashFunc
 	GetNEVMAddress           GetNEVMAddressFunc
-	MetadataReadError        func() error
+	MetadataReader           interface{ Error() error }
 	// Block information
 	Coinbase    common.Address // Provides information for COINBASE
 	GasLimit    uint64         // Provides information for GASLIMIT
@@ -80,6 +80,14 @@ type BlockContext struct {
 	BaseFee     *big.Int       // Provides information for BASEFEE (0 if vm runs with NoBaseFee flag and 0 gas price)
 	BlobBaseFee *big.Int       // Provides information for BLOBBASEFEE (0 if vm runs with NoBaseFee flag and 0 blob gas price)
 	Random      *common.Hash   // Provides information for PREVRANDAO
+}
+
+// MetadataReadError reports local read failures outside the EVM state trie.
+func (ctx *BlockContext) MetadataReadError() error {
+	if ctx.MetadataReader == nil {
+		return nil
+	}
+	return ctx.MetadataReader.Error()
 }
 
 // TxContext provides the EVM with information about a transaction.

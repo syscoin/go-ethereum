@@ -53,14 +53,11 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		baseFee     *big.Int
 		blobBaseFee *big.Int
 		random      *common.Hash
-		readError   func() error
 		readAddress = GetNEVMAddressFn(chain)
 		readData    = ReadDataHashFn(chain)
 		readProof   vm.ReadDataHashFunc
 	)
-	if reader, ok := chain.(interface{ Error() error }); ok {
-		readError = reader.Error
-	}
+	metadata, _ := chain.(interface{ Error() error })
 	if reader, ok := chain.(interface {
 		NEVMAddressChanges(*types.Header) map[common.Address][]byte
 	}); ok && chain.Config().SyscoinBlock != nil {
@@ -71,7 +68,7 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 			if previous, changed := changes()[addr]; changed {
 				return previous
 			}
-			if readError != nil && readError() != nil {
+			if metadata != nil && metadata.Error() != nil {
 				return nil
 			}
 			return chain.GetNEVMAddress(addr)
@@ -119,7 +116,7 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		ReadDataHash:             readData,
 		ReadProofHash:            readProof,
 		GetNEVMAddress:           readAddress,
-		MetadataReadError:        readError,
+		MetadataReader:           metadata,
 		Coinbase:                 beneficiary,
 		BlockNumber:              new(big.Int).Set(header.Number),
 		Time:                     header.Time,

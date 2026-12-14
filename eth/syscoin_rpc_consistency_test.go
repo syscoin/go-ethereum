@@ -385,6 +385,27 @@ func TestHistoricalReplayVerifiesStateRoot(t *testing.T) {
 	})
 }
 
+func TestTraceTransactionRegistryCancellation(t *testing.T) {
+	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
+		t.Run(scheme, func(t *testing.T) {
+			f := newSyscoinRPCFixture(t, scheme, "disconnect")
+			block := f.block.WithBody(types.Body{Transactions: types.Transactions{types.NewTx(&types.LegacyTx{})}})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			_, view, _, release, err := f.backend.StateAtTransaction(ctx, block, 0, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			cancel()
+			view.GetNEVMAddress(f.address)
+			if err := view.MetadataReadError(); !errors.Is(err, context.Canceled) {
+				t.Fatalf("registry lookup after cancellation: %v", err)
+			}
+		})
+	}
+}
+
 func TestTraceTransactionIndexBeforeStateLookup(t *testing.T) {
 	f := newSyscoinRPCFixture(t, rawdb.HashScheme, "disconnect")
 	ctx := context.Background()

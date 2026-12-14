@@ -116,10 +116,8 @@ func (api *API) chainContext(ctx context.Context) *ethapi.ChainContext {
 }
 
 func traceExecutionReadError(blockContext vm.BlockContext, statedb *state.StateDB) error {
-	if blockContext.MetadataReadError != nil {
-		if err := blockContext.MetadataReadError(); err != nil {
-			return err
-		}
+	if err := blockContext.MetadataReadError(); err != nil {
+		return err
 	}
 	return statedb.Error()
 }
@@ -1169,8 +1167,9 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 		reexec = *config.Reexec
 	}
 
+	var vmctx vm.BlockContext
 	if config != nil && config.TxIndex != nil {
-		_, _, statedb, release, err = api.backend.StateAtTransaction(ctx, block, int(*config.TxIndex), reexec)
+		_, vmctx, statedb, release, err = api.backend.StateAtTransaction(ctx, block, int(*config.TxIndex), reexec)
 	} else {
 		statedb, release, err = api.backend.StateAtBlock(ctx, block, reexec, nil, true, false)
 	}
@@ -1179,11 +1178,12 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 	}
 	defer release()
 
-	chain := api.chainContext(ctx)
+	// Keep the parent view already read by any prefix transactions.
 	if config == nil || config.TxIndex == nil {
-		chain = ethapi.NewChainContext(ctx, api.backend)
+		vmctx = core.NewEVMBlockContext(block.Header(), ethapi.NewChainContext(ctx, api.backend), nil)
+	} else if vmctx.MetadataReader == nil {
+		vmctx = core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
 	}
-	vmctx := core.NewEVMBlockContext(block.Header(), chain, nil)
 	// Apply the customization rules if required.
 	if config != nil {
 		if overrideErr := config.BlockOverrides.Apply(&vmctx); overrideErr != nil {
@@ -1259,6 +1259,9 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 		}
 	}
 	deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
+	if chain, ok := vmctx.MetadataReader.(interface{ BindTraceContext(context.Context) func() }); ok {
+		defer chain.BindTraceContext(deadlineCtx)()
+	}
 	go func() {
 		<-deadlineCtx.Done()
 		if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
