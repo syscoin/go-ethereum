@@ -977,7 +977,6 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 		b:           api.b,
 		state:       state,
 		base:        base,
-		pairedBase:  callChainContext(ctx, api.b, *blockNrOrHash),
 		chainConfig: api.b.ChainConfig(),
 		// Each tx and all the series of txes shouldn't consume more gas than cap
 		gp:             new(core.GasPool).AddGas(gasCap),
@@ -985,7 +984,7 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 		validate:       opts.Validation,
 		fullTx:         opts.ReturnFullTransactions,
 	}
-	return sim.execute(ctx, opts.BlockStateCalls)
+	return sim.execute(ctx, opts.BlockStateCalls, *blockNrOrHash)
 }
 
 // DoEstimateGas returns the lowest possible gas limit that allows the transaction to run

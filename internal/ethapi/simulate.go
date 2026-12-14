@@ -150,7 +150,7 @@ type simulator struct {
 }
 
 // execute runs the simulation of a series of blocks.
-func (sim *simulator) execute(ctx context.Context, blocks []simBlock) ([]*simBlockResult, error) {
+func (sim *simulator) execute(ctx context.Context, blocks []simBlock, selector rpc.BlockNumberOrHash) ([]*simBlockResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -167,6 +167,8 @@ func (sim *simulator) execute(ctx context.Context, blocks []simBlock) ([]*simBlo
 	// this makes sure resources are cleaned up.
 	defer cancel()
 
+	// Share one historical view across blocks within the simulation deadline.
+	sim.pairedBase = callChainContext(ctx, sim.b, selector)
 	var err error
 	blocks, err = sim.sanitizeChain(blocks)
 	if err != nil {

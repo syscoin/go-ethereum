@@ -757,29 +757,43 @@ func TestChainContextSyscoinReaders(t *testing.T) {
 }
 
 type addressHistoryBackend struct {
-	testBackend
+	*testBackend
 	selections []common.Hash
+	lookup     context.Context
 }
 
 func (b *addressHistoryBackend) NEVMAddressChanges(ctx context.Context, n uint64, hash common.Hash) (map[common.Address][]byte, error) {
+	b.lookup = ctx
 	b.selections = append(b.selections, hash)
-	return map[common.Address][]byte{{1}: {0, 0, 0, byte(n)}}, nil
+	return map[common.Address][]byte{{1}: {byte(n), 0, 0, 12}}, nil
 }
+
 func TestSyscoinSimulatedAddressView(t *testing.T) {
-	b := new(addressHistoryBackend)
-	base := &types.Header{Number: big.NewInt(12), ParentHash: common.HexToHash("0x123")}
-	sim := &simBackend{b: b, base: base, pairedBase: NewChainContext(t.Context(), b)}
-	for i := int64(13); i <= 14; i++ {
-		chain := NewChainContext(t.Context(), sim)
-		header := &types.Header{Number: big.NewInt(i)}
-		if got := chain.NEVMAddressChanges(header)[common.Address{1}]; !bytes.Equal(got, []byte{0, 0, 0, 12}) || chain.Error() != nil {
-			t.Fatalf("simulated height: %x, %v", got, chain.Error())
-		}
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
+	genesis := &core.Genesis{Config: &config, Alloc: types.GenesisAlloc{}, GasLimit: 5_000_000}
+	b := &addressHistoryBackend{testBackend: newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)}
+	t.Cleanup(func() { b.chain.Stop(); b.db.Close(); b.accman.Close() })
+	base := b.CurrentHeader()
+	to, input := common.HexToAddress("0x62"), hexutil.Bytes(common.Address{1}.Bytes())
+	block := simBlock{Calls: []TransactionArgs{{From: &b.acc.Address, To: &to, Input: &input, Gas: newUint64(1000000)}}}
+	ctx := context.Background()
+	results, err := NewBlockChainAPI(b).SimulateV1(ctx, simOpts{BlockStateCalls: []simBlock{block, block}}, nil)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	for _, result := range results {
+		require.Len(t, result.Calls, 1)
+		require.Equal(t, hexutil.Uint64(types.ReceiptStatusSuccessful), result.Calls[0].Status)
+		require.Equal(t, hexutil.Bytes(common.HexToHash("0x0c").Bytes()), result.Calls[0].ReturnValue)
 	}
-	if len(b.selections) != 1 || b.selections[0] != base.Hash() {
-		t.Fatalf("base reads %v", b.selections)
-	}
-	sim.pairedBase = NewReplayChainContext(t.Context(), b)
+	require.Equal(t, []common.Hash{base.Hash()}, b.selections)
+	_, timed := b.lookup.Deadline()
+	require.True(t, timed, "registry history must share the simulation timeout")
+	require.ErrorIs(t, b.lookup.Err(), context.Canceled)
+	require.NoError(t, ctx.Err())
+
+	base = &types.Header{Number: big.NewInt(1), ParentHash: base.Hash()}
+	sim := &simBackend{b: b, base: base, pairedBase: NewReplayChainContext(t.Context(), b)}
 	if _, err := sim.NEVMAddressChanges(t.Context(), 0, common.Hash{}); err != nil || len(b.selections) != 2 || b.selections[1] != base.ParentHash {
 		t.Fatalf("pending reads %v, %v", b.selections, err)
 	}
@@ -2652,7 +2666,7 @@ func TestSimulateV1ChainLinkage(t *testing.T) {
 		}
 	)
 
-	results, err := sim.execute(ctx, blocks)
+	results, err := sim.execute(ctx, blocks, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
 	if err != nil {
 		t.Fatalf("simulation execution failed: %v", err)
 	}
