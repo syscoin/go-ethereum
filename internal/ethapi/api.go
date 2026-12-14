@@ -24,6 +24,7 @@ import (
 	gomath "math"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/davecgh/go-spew/spew"
@@ -658,18 +659,25 @@ type ChainContextBackend interface {
 // is instantiating a vm.BlockContext without having access to the BlockChain object.
 type ChainContext struct {
 	pairedParent bool
-	// Estimation and simulation may execute repeatedly inside one metadata fence.
-	addressHeight  uint64
-	addressBlock   common.Hash
-	addressChanges map[common.Address][]byte
-	b              ChainContextBackend
-	ctx            context.Context
-	err            error
+	history      *addressHistory
+	b            ChainContextBackend
+	ctx          context.Context
+	err          error
+}
+
+// One metadata fence covers estimation, simulation or a block's parallel traces.
+// Cache failures too, so a single request never mixes a failed walk with a retry.
+type addressHistory struct {
+	mu      sync.Mutex
+	height  uint64
+	block   common.Hash
+	changes map[common.Address][]byte
+	err     error
 }
 
 // NewChainContext creates a new ChainContext object.
 func NewChainContext(ctx context.Context, backend ChainContextBackend) *ChainContext {
-	return &ChainContext{ctx: ctx, b: backend}
+	return &ChainContext{ctx: ctx, b: backend, history: new(addressHistory)}
 }
 
 func (context *ChainContext) Engine() consensus.Engine {
@@ -732,7 +740,15 @@ func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
 // Calls observe the selected block after its Core pairing. Replayed transactions
 // and pending templates execute before the incoming pair has been published.
 func NewReplayChainContext(ctx context.Context, b ChainContextBackend) *ChainContext {
-	return &ChainContext{ctx: ctx, b: b, pairedParent: true}
+	c := NewChainContext(ctx, b)
+	c.pairedParent = true
+	return c
+}
+
+// ForkForTrace keeps execution errors private while sharing the immutable
+// registry view between workers tracing the same block.
+func (c *ChainContext) ForkForTrace() *ChainContext {
+	return &ChainContext{ctx: c.ctx, b: c.b, pairedParent: c.pairedParent, history: c.history}
 }
 
 func callChainContext(ctx context.Context, b ChainContextBackend, selector rpc.BlockNumberOrHash) *ChainContext {
@@ -758,16 +774,18 @@ func (c *ChainContext) NEVMAddressChanges(header *types.Header) map[common.Addre
 		return nil
 	}
 	number, block := c.pairedBlock(header)
-	if block != (common.Hash{}) && block == c.addressBlock && number == c.addressHeight {
-		return c.addressChanges
+	view := c.history
+	view.mu.Lock()
+	defer view.mu.Unlock()
+	if block == (common.Hash{}) || view.block != block || view.height != number {
+		view.changes, view.err = reader.NEVMAddressChanges(c.ctx, number, block)
+		view.height, view.block = number, block
 	}
-	changes, err := reader.NEVMAddressChanges(c.ctx, number, block)
-	if err != nil {
-		c.fail(err)
+	if view.err != nil {
+		c.fail(view.err)
 		return nil
 	}
-	c.addressHeight, c.addressBlock, c.addressChanges = number, block, changes
-	return changes
+	return view.changes
 }
 
 func (c *ChainContext) ReadDataHashAt(header *types.Header, hash common.Hash) []byte {

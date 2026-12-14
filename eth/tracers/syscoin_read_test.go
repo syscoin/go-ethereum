@@ -634,3 +634,72 @@ func TestSyscoinTraceChainAbortReleasesQueuedStates(t *testing.T) {
 		}
 	}
 }
+
+type registryTraceBackend struct {
+	*testBackend
+	reads   atomic.Int32
+	failure error
+}
+
+func (b *registryTraceBackend) NEVMAddressChanges(_ context.Context, number uint64, hash common.Hash) (map[common.Address][]byte, error) {
+	b.reads.Add(1)
+	if number != 0 || hash != b.chain.Genesis().Hash() {
+		return nil, errors.New("expected parent selection")
+	}
+	return map[common.Address][]byte{{}: {0, 0, 0, 12}}, b.failure
+}
+
+func TestSyscoinTraceParallelRegistry(t *testing.T) {
+	// Route a deterministic tracer through the parallel dispatcher.
+	name := "syscoinRegistryTrace"
+	DefaultDirectory.Register(name, func(*Context, json.RawMessage, *params.ChainConfig) (*Tracer, error) {
+		return &Tracer{Hooks: &tracing.Hooks{}, GetResult: func() (json.RawMessage, error) { return json.RawMessage("{}"), nil }, Stop: func(error) {}}, nil
+	}, true)
+	defer delete(DefaultDirectory.elems, name)
+	accounts := newAccounts(1)
+	genesis := &core.Genesis{Config: params.TestChainConfig, Alloc: types.GenesisAlloc{accounts[0].addr: {Balance: big.NewInt(params.Ether)}}}
+	b := &registryTraceBackend{testBackend: newTestBackend(t, 2, genesis, func(i int, block *core.BlockGen) {
+		to := common.HexToAddress("0x62")
+		if i == 1 {
+			to = common.Address{1}
+		}
+		for j := 0; j < 3; j++ {
+			tx, err := types.SignTx(types.NewTransaction(uint64(i*3+j), to, new(big.Int), 50000, block.BaseFee(), make([]byte, 20)), types.HomesteadSigner{}, accounts[0].key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			block.AddTx(tx)
+		}
+	})}
+	defer b.teardown()
+	// Only the replay uses the Syscoin precompiles. The fixture omits Core pairing data.
+	cfg := *b.ChainConfig()
+	cfg.SyscoinBlock, cfg.NexusBlock = big.NewInt(0), big.NewInt(0)
+	b.chainConfig = &cfg
+	api := NewAPI(b)
+	for _, tc := range []struct {
+		height  rpc.BlockNumber
+		want    int32
+		failure error
+	}{
+		{2, 0, nil}, {1, 1, nil}, {1, 1, errors.New("missing registry history")}, {1, 1, nil},
+	} {
+		b.failure = tc.failure
+		b.reads.Store(0)
+		results, err := api.TraceBlockByNumber(t.Context(), tc.height, &TraceConfig{Tracer: &name})
+		if !errors.Is(err, tc.failure) || b.reads.Load() != tc.want {
+			t.Fatalf("block %d: %d history reads, error %v; want %d, %v", tc.height, b.reads.Load(), err, tc.want, tc.failure)
+		}
+		if err != nil {
+			continue
+		}
+		if len(results) != 3 {
+			t.Fatalf("got %d traces", len(results))
+		}
+		for _, res := range results {
+			if res.Error != "" {
+				t.Fatal(res.Error)
+			}
+		}
+	}
+}
