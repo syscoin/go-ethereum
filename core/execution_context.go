@@ -4,6 +4,7 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"math/big"
 
@@ -120,6 +121,15 @@ func (c *executionChainContext) ReadDataHash(hash common.Hash) []byte {
 
 // The Core pair for this block is published after execution. During replay
 // the live index may already include this block and later publications.
+func (c *executionChainContext) NEVMAddressChanges(header *types.Header) map[common.Address][]byte {
+	if header.Number.Sign() == 0 {
+		return nil
+	}
+	changes, err := rawdb.ReadNEVMAddressChanges(context.Background(), c.chainDb, c.CurrentHeader(), header.Number.Uint64()-1, header.ParentHash)
+	c.fail(err)
+	return changes
+}
+
 func (c *executionChainContext) ReadDataHashAt(header *types.Header, hash common.Hash) []byte {
 	if header.Number.Sign() == 0 {
 		return nil

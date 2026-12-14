@@ -35,8 +35,8 @@ var ErrSyscoinMetadataChanged = errors.New("Syscoin canonical metadata changed d
 
 // BeginSyscoinMetadataRead starts an optimistic RPC read before header/state
 // selection. The returned check must run before delivering any result, including
-// execution errors. No lock is held while the RPC executes. Historical queries
-// retain their existing tip-metadata semantics, but cannot mix tip generations.
+// execution errors. No lock is held while the RPC executes.
+// The read must use one canonical generation for both undo and live values.
 func (bc *BlockChain) BeginSyscoinMetadataRead() func() error {
 	if bc.chainConfig.SyscoinBlock == nil {
 		return func() error { return nil }

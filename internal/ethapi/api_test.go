@@ -756,6 +756,35 @@ func TestChainContextSyscoinReaders(t *testing.T) {
 	}
 }
 
+type addressHistoryBackend struct {
+	testBackend
+	selections []common.Hash
+}
+
+func (b *addressHistoryBackend) NEVMAddressChanges(ctx context.Context, n uint64, hash common.Hash) (map[common.Address][]byte, error) {
+	b.selections = append(b.selections, hash)
+	return map[common.Address][]byte{{1}: {0, 0, 0, byte(n)}}, nil
+}
+func TestSyscoinSimulatedAddressView(t *testing.T) {
+	b := new(addressHistoryBackend)
+	base := &types.Header{Number: big.NewInt(12), ParentHash: common.HexToHash("0x123")}
+	sim := &simBackend{b: b, base: base, pairedBase: NewChainContext(t.Context(), b)}
+	for i := int64(13); i <= 14; i++ {
+		chain := NewChainContext(t.Context(), sim)
+		header := &types.Header{Number: big.NewInt(i)}
+		if got := chain.NEVMAddressChanges(header)[common.Address{1}]; !bytes.Equal(got, []byte{0, 0, 0, 12}) || chain.Error() != nil {
+			t.Fatalf("simulated height: %x, %v", got, chain.Error())
+		}
+	}
+	if len(b.selections) != 1 || b.selections[0] != base.Hash() {
+		t.Fatalf("base reads %v", b.selections)
+	}
+	sim.pairedBase = NewReplayChainContext(t.Context(), b)
+	if _, err := sim.NEVMAddressChanges(t.Context(), 0, common.Hash{}); err != nil || len(b.selections) != 2 || b.selections[1] != base.ParentHash {
+		t.Fatalf("pending reads %v, %v", b.selections, err)
+	}
+}
+
 func TestSimBackendSyscoinReadersDelegate(t *testing.T) {
 	t.Parallel()
 

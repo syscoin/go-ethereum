@@ -5,11 +5,14 @@ package rawdb
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
 )
@@ -237,5 +240,44 @@ func TestNEVMAddressUndoPruning(t *testing.T) {
 		if _, err := ReadNEVMAddressUndo(db, height, nevm, sys); err != nil {
 			t.Fatalf("in-window record missing at %d: %v", height, err)
 		}
+	}
+}
+
+func TestNEVMAddressHistoryRequiresCanonicalPairs(t *testing.T) {
+	db := NewMemoryDatabase()
+	defer db.Close()
+	head := &types.Header{Number: big.NewInt(1)}
+	genesis, sys := common.HexToHash("0x11"), common.HexToHash("0x22")
+	WriteCanonicalHash(db, genesis, 0)
+	WriteCanonicalHash(db, head.Hash(), 1)
+	WriteSYSHash(db, string(sys.Bytes()), 1)
+	if err := WriteNEVMAddressUndo(db, db, 1, head.Hash(), sys, nil); err != nil {
+		t.Fatal(err)
+	}
+	read := func(ctx context.Context, n uint64, hash common.Hash) error {
+		_, err := ReadNEVMAddressChanges(ctx, db, head, n, hash)
+		return err
+	}
+	if err := read(t.Context(), 0, genesis); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := read(canceled, 0, genesis); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	for _, n := range []uint64{0, 1, 2} {
+		if err := read(t.Context(), n, sys); err == nil {
+			t.Fatalf("accepted a noncanonical selection at %d", n)
+		}
+	}
+	WriteSYSHash(db, string(genesis.Bytes()), 1)
+	if err := read(t.Context(), 0, genesis); err == nil {
+		t.Fatal("wrong Core pair")
+	}
+	WriteSYSHash(db, string(sys.Bytes()), 1)
+	DeleteCanonicalHash(db, 1)
+	if err := read(t.Context(), 0, genesis); err == nil {
+		t.Fatal("missing canonical block")
 	}
 }

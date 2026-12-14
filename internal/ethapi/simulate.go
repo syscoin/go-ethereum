@@ -138,7 +138,7 @@ func (m *simChainHeadReader) GetHeaderByHash(hash common.Hash) *types.Header {
 // simulator is a stateful object that simulates a series of blocks.
 // it is not safe for concurrent use.
 type simulator struct {
-	podaBase       *ChainContext
+	pairedBase     *ChainContext
 	b              Backend
 	state          *state.StateDB
 	base           *types.Header
@@ -500,14 +500,14 @@ func (sim *simulator) makeHeaders(blocks []simBlock) ([]*types.Header, error) {
 }
 
 func (sim *simulator) newSimulatedChainContext(ctx context.Context, headers []*types.Header) *ChainContext {
-	return NewChainContext(ctx, &simBackend{base: sim.base, b: sim.b, headers: headers, podaBase: sim.podaBase})
+	return NewChainContext(ctx, &simBackend{base: sim.base, b: sim.b, headers: headers, pairedBase: sim.pairedBase})
 }
 
 type simBackend struct {
-	podaBase *ChainContext
-	b        ChainContextBackend
-	base     *types.Header
-	headers  []*types.Header
+	pairedBase *ChainContext
+	b          ChainContextBackend
+	base       *types.Header
+	headers    []*types.Header
 }
 
 func (b *simBackend) Engine() consensus.Engine {
@@ -549,12 +549,16 @@ func (b *simBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint6
 }
 
 // Simulated blocks have no additional Core pairings.
+func (b *simBackend) NEVMAddressChanges(_ context.Context, _ uint64, _ common.Hash) (map[common.Address][]byte, error) {
+	return b.pairedBase.NEVMAddressChanges(b.base), b.pairedBase.Error()
+}
+
 func (b *simBackend) ReadDataHashAt(_ context.Context, _ uint64, _, hash common.Hash) ([]byte, error) {
-	return b.podaBase.ReadDataHashAt(b.base, hash), b.podaBase.Error()
+	return b.pairedBase.ReadDataHashAt(b.base, hash), b.pairedBase.Error()
 }
 
 func (b *simBackend) ReadProofHashAt(_ context.Context, _ uint64, _, hash common.Hash) ([]byte, error) {
-	return b.podaBase.ReadProofHashAt(b.base, hash), b.podaBase.Error()
+	return b.pairedBase.ReadProofHashAt(b.base, hash), b.pairedBase.Error()
 }
 
 func (b *simBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {

@@ -18,6 +18,7 @@ package core
 
 import (
 	"math/big"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
@@ -53,11 +54,28 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		blobBaseFee *big.Int
 		random      *common.Hash
 		readError   func() error
+		readAddress = GetNEVMAddressFn(chain)
 		readData    = ReadDataHashFn(chain)
 		readProof   vm.ReadDataHashFunc
 	)
 	if reader, ok := chain.(interface{ Error() error }); ok {
 		readError = reader.Error
+	}
+	if reader, ok := chain.(interface {
+		NEVMAddressChanges(*types.Header) map[common.Address][]byte
+	}); ok && chain.Config().SyscoinBlock != nil {
+		// Only 0x62 needs the undo walk. Share its result across all calls in this
+		// execution, never across requests or canonical generations.
+		changes := sync.OnceValue(func() map[common.Address][]byte { return reader.NEVMAddressChanges(header) })
+		readAddress = func(addr common.Address) []byte {
+			if previous, changed := changes()[addr]; changed {
+				return previous
+			}
+			if readError != nil && readError() != nil {
+				return nil
+			}
+			return chain.GetNEVMAddress(addr)
+		}
 	}
 	switch reader := chain.(type) {
 	case interface {
@@ -100,7 +118,7 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		BTCCheckpointHashByIndex: BTCCheckpointHashByIndexFn(chain),
 		ReadDataHash:             readData,
 		ReadProofHash:            readProof,
-		GetNEVMAddress:           GetNEVMAddressFn(chain),
+		GetNEVMAddress:           readAddress,
 		MetadataReadError:        readError,
 		Coinbase:                 beneficiary,
 		BlockNumber:              new(big.Int).Set(header.Number),

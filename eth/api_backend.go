@@ -115,6 +115,16 @@ func (b *EthAPIBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx ui
 	return hash, err
 }
 
+func (b *EthAPIBackend) NEVMAddressChanges(ctx context.Context, number uint64, block common.Hash) (map[common.Address][]byte, error) {
+	// A historical walk may span many blocks. Do not hold the publication lock.
+	check := b.BeginSyscoinMetadataRead()
+	changes, err := rawdb.ReadNEVMAddressChanges(ctx, b.eth.chainDb, b.eth.blockchain.CurrentBlock(), number, block)
+	if changed := check(); changed != nil {
+		return nil, changed
+	}
+	return changes, err
+}
+
 func (b *EthAPIBackend) ReadDataHashAt(ctx context.Context, number uint64, block, hash common.Hash) ([]byte, error) {
 	defer b.eth.blockchain.LockSyscoinMetadataRead()()
 	return rawdb.ReadDataHashAt(b.eth.chainDb, number, block, hash)

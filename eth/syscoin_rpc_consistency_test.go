@@ -74,6 +74,7 @@ type syscoinRPCFixture struct {
 	backend *EthAPIBackend
 	db      *disconnectTestDB
 	block   *types.Block
+	next    *types.Block
 	da      common.Hash
 	address common.Address
 }
@@ -95,10 +96,10 @@ func newSyscoinRPCFixture(t *testing.T, scheme, operation string) *syscoinRPCFix
 	if err := chain.SyncSyscoinPair(0, common.Hash{}.Bytes()); err != nil {
 		t.Fatal(err)
 	}
-	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 1, nil)
+	genDB, blocks, _ := core.GenerateChainWithGenesis(genesis, engine, 2, nil)
 	t.Cleanup(func() { genDB.Close() })
 	f := &syscoinRPCFixture{
-		eth: &Ethereum{blockchain: chain, chainDb: db, engine: engine}, db: db, block: blocks[0],
+		eth: &Ethereum{blockchain: chain, chainDb: db, engine: engine}, db: db, block: blocks[0], next: blocks[1],
 		da: common.HexToHash("0x1234"), address: common.HexToAddress("0x3456"),
 	}
 	f.backend = &EthAPIBackend{eth: f.eth}
@@ -108,7 +109,7 @@ func newSyscoinRPCFixture(t *testing.T, scheme, operation string) *syscoinRPCFix
 	connect.Diff.AddedMNNEVM = []wire.NEVMAddressEntry{{Address: f.address.Bytes(), CollateralHeight: 12}}
 	f.block.NevmBlockConnect = connect
 	if operation != "connect" {
-		if _, err := chain.InsertChain(blocks); err != nil {
+		if _, err := chain.InsertChain(blocks[:1]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -227,6 +228,68 @@ func TestSyscoinRPCCanonicalChangeInvalidatesCall(t *testing.T) {
 	}
 }
 
+func TestNEVMAddressAtSelectedBlock(t *testing.T) {
+	for _, scheme := range []string{rawdb.HashScheme, rawdb.PathScheme} {
+		t.Run(scheme, func(t *testing.T) {
+			f := newSyscoinRPCFixture(t, scheme, "connect")
+			chain := f.eth.blockchain
+			addr := common.HexToAddress("0x62")
+			input := hexutil.Bytes(f.address[:])
+			check := func(at rpc.BlockNumberOrHash, want uint64) {
+				t.Helper()
+				gas := hexutil.Uint64(100000)
+				r, err := ethapi.DoCall(context.Background(), f.backend, ethapi.TransactionArgs{To: &addr, Input: &input, Gas: &gas}, at, nil, nil, 5*time.Second, uint64(gas))
+				if err != nil || r == nil || r.Err != nil || !bytes.Equal(r.Return(), common.BigToHash(new(big.Int).SetUint64(want)).Bytes()) {
+					t.Fatalf("address at %v: got %v, %v, want %d", at, r, err, want)
+				}
+			}
+			for i := 0; i < 2; i++ {
+				if err := f.mutate("connect"); err != nil {
+					t.Fatal(err)
+				}
+				check(rpc.BlockNumberOrHashWithNumber(0), 0)
+				check(rpc.BlockNumberOrHashWithHash(chain.Genesis().Hash(), true), 0)
+				check(rpc.BlockNumberOrHashWithNumber(1), 12)
+				for _, replay := range []core.ChainContext{ethapi.NewReplayChainContext(context.Background(), f.backend), core.NewBlockBuildChainContext(chain)} {
+					evm := core.NewEVMBlockContext(f.block.Header(), replay, nil)
+					if got := evm.GetNEVMAddress(f.address); len(got) != 0 || evm.MetadataReadError() != nil {
+						t.Fatalf("in-block address from %T: %x, %v", replay, got, evm.MetadataReadError())
+					}
+				}
+				if err := f.mutate("disconnect"); err != nil {
+					t.Fatal(err)
+				}
+				check(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), 0)
+			}
+			if err := f.mutate("connect"); err != nil {
+				t.Fatal(err)
+			}
+			if err := chain.SetSyscoinFinality(1, []byte(f.block.NevmBlockConnect.Sysblockhash)); err != nil {
+				t.Fatal(err)
+			}
+			pair := makeNEVMConnect(f.next, f.next.Hash().Bytes())
+			pair.Diff.RemovedMNNEVM = []wire.NEVMRemoveEntry{{Address: f.address.Bytes()}}
+			f.next.NevmBlockConnect = pair
+			if _, err := chain.InsertChain(types.Blocks{f.next}); err != nil {
+				t.Fatal(err)
+			}
+			check(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), 0)
+			check(rpc.BlockNumberOrHashWithNumber(rpc.FinalizedBlockNumber), 12)
+			check(rpc.BlockNumberOrHashWithHash(f.block.Hash(), true), 12)
+			check(rpc.BlockNumberOrHashWithNumber(0), 0)
+			if err := rawdb.DeleteNEVMAddressUndo(f.db, 2); err != nil {
+				t.Fatal(err)
+			}
+			gas := hexutil.Uint64(100000)
+			_, err := ethapi.DoCall(t.Context(), f.backend, ethapi.TransactionArgs{To: &addr, Input: &input, Gas: &gas}, rpc.BlockNumberOrHashWithNumber(rpc.FinalizedBlockNumber), nil, nil, 5*time.Second, uint64(gas))
+			if err == nil || !strings.Contains(err.Error(), "NEVM address undo") {
+				t.Fatalf("missing history returned %v", err)
+			}
+			check(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), 0)
+		})
+	}
+}
+
 func TestHistoricalReplayVerifiesStateRoot(t *testing.T) {
 	config := *params.AllEthashProtocolChanges
 	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
@@ -280,10 +343,23 @@ func TestHistoricalReplayVerifiesStateRoot(t *testing.T) {
 	if _, err := chain.InsertChain(blocks[1:]); err != nil {
 		t.Fatal(err)
 	}
-	_, before, _ := base.Database().TrieDB().Size()
 	replayed, release, err = backend.StateAtBlock(ctx, blocks[0], 1, base.Copy(), false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := replayed.GetState(reader, common.Hash{}); got != (common.Hash{}) {
+		t.Fatalf("later registration changed replay: %x", got)
+	}
+	release()
+
+	// The previous block's metadata is now recoverable. Supply a deliberately
+	// inconsistent starting state to exercise the independent root check.
+	wrong := base.Copy()
+	wrong.SetState(reader, common.HexToHash("0x01"), common.HexToHash("0x02"))
+	_, before, _ := base.Database().TrieDB().Size()
+	replayed, release, err = backend.StateAtBlock(ctx, blocks[0], 1, wrong, false, false)
 	if err == nil || !strings.Contains(err.Error(), "replayed root") || replayed != nil || release != nil {
-		t.Fatalf("replay with later metadata: state=%v release=%t err=%v", replayed, release != nil, err)
+		t.Fatalf("replay with wrong base: state=%v release=%t err=%v", replayed, release != nil, err)
 	}
 	if _, after, _ := base.Database().TrieDB().Size(); after != before {
 		t.Fatalf("failed replay retained trie nodes: size before %v, after %v", before, after)

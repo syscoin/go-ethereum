@@ -4,10 +4,12 @@
 package rawdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/rlp"
 )
@@ -98,6 +100,57 @@ func ReadNEVMAddressUndo(db ethdb.KeyValueReader, number uint64, nevmHash, sysHa
 		seen[entry.Address] = struct{}{}
 	}
 	return record.Entries, nil
+}
+
+// ReadNEVMAddressChanges reconstructs just the keys changed after a canonical
+// selection. A present empty value means the address did not exist then.
+// Callers must check for canonical publication across the entire execution.
+func ReadNEVMAddressChanges(ctx context.Context, db ethdb.Reader, head *types.Header, number uint64, block common.Hash) (map[common.Address][]byte, error) {
+	if head == nil || head.Number == nil || !head.Number.IsUint64() || number > head.Number.Uint64() || block == (common.Hash{}) {
+		return nil, fmt.Errorf("invalid NEVM address selection at block %d", number)
+	}
+	tip := head.Number.Uint64()
+	if tip == number {
+		if head.Hash() != block {
+			return nil, fmt.Errorf("noncanonical NEVM address selection at block %d", number)
+		}
+		return nil, nil
+	}
+	if tip-number > DataBlockLimit {
+		return nil, fmt.Errorf("NEVM address history unavailable at block %d (head %d)", number, tip)
+	}
+	selected, err := ReadCanonicalHashWithError(db, number)
+	if err != nil {
+		return nil, err
+	}
+	if selected != block {
+		return nil, fmt.Errorf("noncanonical NEVM address selection at block %d", number)
+	}
+	changes := make(map[common.Address][]byte)
+	for n := tip; n > number; n-- {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		nevm, err := ReadCanonicalHashWithError(db, n)
+		if err != nil {
+			return nil, err
+		}
+		if nevm == (common.Hash{}) || n == tip && nevm != head.Hash() {
+			return nil, fmt.Errorf("missing or inconsistent canonical NEVM block %d", n)
+		}
+		sys, err := ReadSYSHashWithError(db, n)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := ReadNEVMAddressUndo(db, n, nevm, common.BytesToHash(sys))
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			changes[entry.Address] = entry.Previous
+		}
+	}
+	return changes, nil
 }
 
 // DeleteNEVMAddressUndo removes a record in the block's atomic disconnect batch.

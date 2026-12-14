@@ -93,11 +93,16 @@ Engine shutdown stops admission to pending construction and waits for admitted
 builders, including their state copies, before closing execution dependencies.
 Closing an RPC transport alone does not retire the miner.
 
-This is a consistency fence, not a historical metadata index. Historical,
-pending and simulated EVM state retain their existing current-tip metadata
-semantics. Long historical traces can therefore require retry after a normal
-head change; this patch does not reconstruct metadata for their historical
-block or change consensus execution rules.
+A call at a canonical block sees its paired NEVM address registry (0x62),
+PoDA (0x63) and typed receipt (0x67). Pending templates and transactions
+replayed inside a block see the parent pair. Simulated blocks use the selected
+base pair. A publication during a long read can require a retry.
+
+An older 0x62 lookup walks the retained address undo records once per selected
+view. The earliest change after the selection gives the previous value for
+each changed address. Unchanged addresses use the live index. Missing,
+mismatched or expired history returns an error. Reading the current head
+requires no undo records.
 
 When hash-mode tracing regenerates historical EVM state, it follows the
 requested block's ancestry and checks each replayed state root against its

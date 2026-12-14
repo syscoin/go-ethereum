@@ -657,10 +657,14 @@ type ChainContextBackend interface {
 // ChainContext is an implementation of core.ChainContext. It's main use-case
 // is instantiating a vm.BlockContext without having access to the BlockChain object.
 type ChainContext struct {
-	podaParent bool
-	b          ChainContextBackend
-	ctx        context.Context
-	err        error
+	pairedParent bool
+	// Estimation and simulation may execute repeatedly inside one metadata fence.
+	addressHeight  uint64
+	addressBlock   common.Hash
+	addressChanges map[common.Address][]byte
+	b              ChainContextBackend
+	ctx            context.Context
+	err            error
 }
 
 // NewChainContext creates a new ChainContext object.
@@ -728,7 +732,7 @@ func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
 // Calls observe the selected block after its Core pairing. Replayed transactions
 // and pending templates execute before the incoming pair has been published.
 func NewReplayChainContext(ctx context.Context, b ChainContextBackend) *ChainContext {
-	return &ChainContext{ctx: ctx, b: b, podaParent: true}
+	return &ChainContext{ctx: ctx, b: b, pairedParent: true}
 }
 
 func callChainContext(ctx context.Context, b ChainContextBackend, selector rpc.BlockNumberOrHash) *ChainContext {
@@ -738,11 +742,32 @@ func callChainContext(ctx context.Context, b ChainContextBackend, selector rpc.B
 	return NewChainContext(ctx, b)
 }
 
-func (c *ChainContext) podaBlock(header *types.Header) (uint64, common.Hash) {
-	if c.podaParent && header.Number.Sign() != 0 {
+func (c *ChainContext) pairedBlock(header *types.Header) (uint64, common.Hash) {
+	if c.pairedParent && header.Number.Sign() != 0 {
 		return header.Number.Uint64() - 1, header.ParentHash
 	}
 	return header.Number.Uint64(), header.Hash()
+}
+
+func (c *ChainContext) NEVMAddressChanges(header *types.Header) map[common.Address][]byte {
+	reader, ok := c.b.(interface {
+		NEVMAddressChanges(context.Context, uint64, common.Hash) (map[common.Address][]byte, error)
+	})
+	if !ok {
+		c.fail(errors.New("NEVM address history unavailable"))
+		return nil
+	}
+	number, block := c.pairedBlock(header)
+	if block != (common.Hash{}) && block == c.addressBlock && number == c.addressHeight {
+		return c.addressChanges
+	}
+	changes, err := reader.NEVMAddressChanges(c.ctx, number, block)
+	if err != nil {
+		c.fail(err)
+		return nil
+	}
+	c.addressHeight, c.addressBlock, c.addressChanges = number, block, changes
+	return changes
 }
 
 func (c *ChainContext) ReadDataHashAt(header *types.Header, hash common.Hash) []byte {
@@ -752,7 +777,7 @@ func (c *ChainContext) ReadDataHashAt(header *types.Header, hash common.Hash) []
 	if !ok {
 		return c.ReadDataHash(hash)
 	}
-	number, block := c.podaBlock(header)
+	number, block := c.pairedBlock(header)
 	data, err := reader.ReadDataHashAt(c.ctx, number, block, hash)
 	c.fail(err)
 	return data
@@ -766,7 +791,7 @@ func (c *ChainContext) ReadProofHashAt(header *types.Header, hash common.Hash) [
 		c.fail(errors.New("proof index unavailable"))
 		return nil
 	}
-	number, block := c.podaBlock(header)
+	number, block := c.pairedBlock(header)
 	data, err := reader.ReadProofHashAt(c.ctx, number, block, hash)
 	c.fail(err)
 	return data
@@ -794,6 +819,16 @@ func (context *ChainContext) Config() *params.ChainConfig {
 }
 
 func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
+	// Include historical metadata reads in the call timeout.
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	// Make sure the context is cancelled when the call has completed
+	// this makes sure resources are cleaned up.
+	defer cancel()
 	chainContext := callChainContext(ctx, b, blockNrOrHash)
 	blockCtx := core.NewEVMBlockContext(header, chainContext, nil)
 	if blockOverrides != nil {
@@ -807,17 +842,6 @@ func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.S
 		return nil, err
 	}
 
-	// Setup context so it may be cancelled the call has completed
-	// or, in case of unmetered gas, setup a context with a timeout.
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-	} else {
-		ctx, cancel = context.WithCancel(ctx)
-	}
-	// Make sure the context is cancelled when the call has completed
-	// this makes sure resources are cleaned up.
-	defer cancel()
 	gp := new(core.GasPool)
 	if globalGasCap == 0 {
 		gp.AddGas(gomath.MaxUint64)
@@ -953,7 +977,7 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 		b:           api.b,
 		state:       state,
 		base:        base,
-		podaBase:    callChainContext(ctx, api.b, *blockNrOrHash),
+		pairedBase:  callChainContext(ctx, api.b, *blockNrOrHash),
 		chainConfig: api.b.ChainConfig(),
 		// Each tx and all the series of txes shouldn't consume more gas than cap
 		gp:             new(core.GasPool).AddGas(gasCap),
