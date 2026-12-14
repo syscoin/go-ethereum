@@ -665,7 +665,7 @@ type ChainContext struct {
 	err          error
 }
 
-// One metadata fence covers estimation, simulation or a block's parallel traces.
+// SYSCOIN: One metadata fence covers estimation, simulation or a block's parallel traces.
 // Share storage errors, but keep a canceled trace from failing the block feeder.
 type addressHistory struct {
 	gate    *semaphore.Weighted
@@ -680,23 +680,23 @@ func NewChainContext(ctx context.Context, backend ChainContextBackend) *ChainCon
 	return &ChainContext{ctx: ctx, b: backend, history: &addressHistory{gate: semaphore.NewWeighted(1)}}
 }
 
-func (context *ChainContext) Engine() consensus.Engine {
-	return context.b.Engine()
+func (c *ChainContext) Engine() consensus.Engine {
+	return c.b.Engine()
 }
 
-func (context *ChainContext) fail(err error) {
-	if context.err == nil && err != nil {
-		context.err = fmt.Errorf("RPC execution metadata read: %w", err)
+func (c *ChainContext) fail(err error) {
+	if c.err == nil && err != nil {
+		c.err = fmt.Errorf("RPC execution metadata read: %w", err)
 	}
 }
 
-func (context *ChainContext) Error() error { return context.err }
+func (c *ChainContext) Error() error { return c.err }
 
-func (context *ChainContext) GetHeader(hash common.Hash, number uint64) *types.Header {
+func (c *ChainContext) GetHeader(hash common.Hash, number uint64) *types.Header {
 	// This method is called to get the hash for a block number when executing the BLOCKHASH
 	// opcode. Hence no need to search for non-canonical blocks.
-	header, err := context.b.HeaderByNumber(context.ctx, rpc.BlockNumber(number))
-	context.fail(err)
+	header, err := c.b.HeaderByNumber(c.ctx, rpc.BlockNumber(number))
+	c.fail(err)
 	if err != nil || header == nil || header.Hash() != hash {
 		return nil
 	}
@@ -704,33 +704,33 @@ func (context *ChainContext) GetHeader(hash common.Hash, number uint64) *types.H
 }
 
 // SYSCOIN
-func (context *ChainContext) ReadSYSHash(n uint64) []byte {
-	sysBlockHash, err := context.b.ReadSYSHash(context.ctx, rpc.BlockNumber(n))
-	context.fail(err)
+func (c *ChainContext) ReadSYSHash(n uint64) []byte {
+	sysBlockHash, err := c.b.ReadSYSHash(c.ctx, rpc.BlockNumber(n))
+	c.fail(err)
 	if err != nil {
 		return nil
 	}
 	return sysBlockHash
 }
-func (context *ChainContext) BTCCheckpointIndex(hash common.Hash) uint64 {
-	idx, err := context.b.BTCCheckpointIndex(context.ctx, hash)
-	context.fail(err)
+func (c *ChainContext) BTCCheckpointIndex(hash common.Hash) uint64 {
+	idx, err := c.b.BTCCheckpointIndex(c.ctx, hash)
+	c.fail(err)
 	if err != nil {
 		return 0
 	}
 	return idx
 }
-func (context *ChainContext) ReadBTCCheckpointLastIndex() uint64 {
-	idx, err := context.b.ReadBTCCheckpointLastIndex(context.ctx)
-	context.fail(err)
+func (c *ChainContext) ReadBTCCheckpointLastIndex() uint64 {
+	idx, err := c.b.ReadBTCCheckpointLastIndex(c.ctx)
+	c.fail(err)
 	if err != nil {
 		return 0
 	}
 	return idx
 }
-func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
-	hashBytes, err := context.b.ReadBTCCheckpointHashByIndex(context.ctx, idx)
-	context.fail(err)
+func (c *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
+	hashBytes, err := c.b.ReadBTCCheckpointHashByIndex(c.ctx, idx)
+	c.fail(err)
 	if err != nil {
 		return nil
 	}
@@ -831,25 +831,25 @@ func (c *ChainContext) ReadProofHashAt(header *types.Header, hash common.Hash) [
 	return data
 }
 
-func (context *ChainContext) ReadDataHash(hash common.Hash) []byte {
-	dataHash, err := context.b.ReadDataHash(context.ctx, hash)
-	context.fail(err)
+func (c *ChainContext) ReadDataHash(hash common.Hash) []byte {
+	dataHash, err := c.b.ReadDataHash(c.ctx, hash)
+	c.fail(err)
 	if err != nil {
 		return nil
 	}
 	return dataHash
 }
-func (context *ChainContext) GetNEVMAddress(address common.Address) []byte {
-	collateralHeight, err := context.b.GetNEVMAddress(context.ctx, address)
-	context.fail(err)
+func (c *ChainContext) GetNEVMAddress(address common.Address) []byte {
+	collateralHeight, err := c.b.GetNEVMAddress(c.ctx, address)
+	c.fail(err)
 	if err != nil {
 		return nil
 	}
 	return collateralHeight
 }
 
-func (context *ChainContext) Config() *params.ChainConfig {
-	return context.b.ChainConfig()
+func (c *ChainContext) Config() *params.ChainConfig {
+	return c.b.ChainConfig()
 }
 
 func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {

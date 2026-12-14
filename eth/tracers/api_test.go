@@ -213,6 +213,7 @@ func (b *failingTraceBackend) ReadDataHash(context.Context, common.Hash) ([]byte
 	return nil, b.err
 }
 
+// SYSCOIN: A failed local PoDA read must never produce a successful trace.
 func TestTraceCallRejectsLocalMetadataReadError(t *testing.T) {
 	config := *params.AllEthashProtocolChanges
 	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
@@ -222,7 +223,7 @@ func TestTraceCallRejectsLocalMetadataReadError(t *testing.T) {
 		Config: &config, GasLimit: 5_000_000, BaseFee: big.NewInt(params.InitialBaseFee),
 		Alloc: types.GenesisAlloc{
 			account.addr: {Balance: big.NewInt(params.Ether)},
-			contract: {Code: common.FromHex("6112346000526020600060206000606361fffffa5060206000f3")},
+			contract:     {Code: common.FromHex("6112346000526020600060206000606361fffffa5060206000f3")},
 		},
 	}
 	backend := newTestBackend(t, 0, genesis, nil)
