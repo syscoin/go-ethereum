@@ -15,8 +15,8 @@ on:
 jobs:
   lint:
     name: Lint
-    # SYSCOIN: Allow an explicit qualification run when self-hosted runners are unavailable.
-    runs-on: ${{ inputs.hosted_runner && 'ubuntu-24.04' || 'self-hosted' }}
+    # SYSCOIN: The fork has no dedicated pool. Keep the manual runner choice.
+    runs-on: ${{ (github.event_name != 'workflow_dispatch' || inputs.hosted_runner) && 'ubuntu-24.04' || 'self-hosted' }}
     steps:
     - uses: actions/checkout@v4
 
@@ -40,8 +40,8 @@ jobs:
         go run build/ci.go check_baddeps
 
   build:
-    # SYSCOIN: Allow an explicit qualification run when self-hosted runners are unavailable.
-    runs-on: ${{ inputs.hosted_runner && 'ubuntu-24.04' || 'self-hosted' }}
+    # SYSCOIN: The fork has no dedicated pool. Keep the manual runner choice.
+    runs-on: ${{ (github.event_name != 'workflow_dispatch' || inputs.hosted_runner) && 'ubuntu-24.04' || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v4
       - name: Set up Go
