@@ -360,11 +360,20 @@ type BlockChain struct {
 	// Readers don't need to take it, they can just read the database.
 	chainmu *syncx.ClosableMutex
 
+	// SYSCOIN: fence metadata commits through in-memory head publication. RPCs
+	// validate this generation after execution instead of blocking chain imports.
+	syscoinMetadataMu         sync.RWMutex
+	syscoinMetadataGeneration uint64
+	// SYSCOIN: last successful state/metadata checkpoint, protected by chainmu.
+	syscoinCheckpoint *types.Header
+
 	currentBlock      atomic.Pointer[types.Header] // Current head of the chain
 	currentSnapBlock  atomic.Pointer[types.Header] // Current head of snap-sync
 	currentFinalBlock atomic.Pointer[types.Header] // Latest (consensus) finalized block
 	currentSafeBlock  atomic.Pointer[types.Header] // Latest (consensus) safe block
-	historyPrunePoint atomic.Pointer[history.PrunePoint]
+	// SYSCOIN: RPC finality is replayed by Core; never restore generic engine markers into it.
+	currentSyscoinFinalBlock atomic.Pointer[types.Header]
+	historyPrunePoint        atomic.Pointer[history.PrunePoint]
 
 	bodyCache     *lru.Cache[common.Hash, *types.Body]
 	bodyRLPCache  *lru.Cache[common.Hash, rlp.RawValue]
@@ -404,6 +413,16 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 		return nil, err
 	}
 	triedb := triedb.NewDatabase(db, cfg.triedbConfig(enablePBT))
+	// SYSCOIN: every failed startup must release the constructor-owned trie
+	// database, including its state-history lock, so startup can be retried.
+	initialized := false
+	defer func() {
+		if !initialized {
+			if err := triedb.Close(); err != nil {
+				log.Error("Failed to close trie database after failed startup", "err", err)
+			}
+		}
+	}()
 
 	// Write the supplied genesis to the database if it has not been initialized
 	// yet. The corresponding chain config will be returned, either from the
@@ -415,6 +434,12 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	}
 	if chainConfig.PBTTime != nil && !enablePBT {
 		return nil, errors.New("binary tree activation after genesis is not supported")
+	}
+	// SYSCOIN: recover the last durable paired state before reading the head.
+	if chainConfig.SyscoinBlock != nil {
+		if err := triedb.ResumeCheckpoint(); err != nil {
+			return nil, err
+		}
 	}
 	log.Info("")
 	log.Info(strings.Repeat("-", 153))
@@ -481,6 +506,18 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 	if err := bc.loadLastState(); err != nil {
 		return nil, err
 	}
+	// SYSCOIN: an older partial repair may already have separated these markers.
+	// Its address history cannot be inferred from the lower execution head.
+	if chainConfig.SyscoinBlock != nil && (bc.CurrentHeader().Hash() != bc.CurrentBlock().Hash() || bc.CurrentSnapBlock().Hash() != bc.CurrentBlock().Hash()) {
+		return nil, errors.New("inconsistent Syscoin head markers; rebuild Geth state explicitly")
+	}
+	// SYSCOIN: migrate DA membership only after loading a verified executed
+	// head. HeaderChain's genesis fallback cannot establish the migration head.
+	if chainConfig.SyscoinBlock != nil {
+		if err := rawdb.EnsureDataHashIndex(db, bc.CurrentBlock().Number.Uint64()); err != nil {
+			return nil, fmt.Errorf("initialize data-hash index: %w", err)
+		}
+	}
 	// Make sure the state associated with the block is available, or log out
 	// if there is no available state, waiting for state sync.
 	head := bc.CurrentBlock()
@@ -500,7 +537,9 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 			// Note it's unnecessary in path mode which always keep trie data and
 			// state data consistent.
 			var diskRoot common.Hash
-			if bc.cfg.SnapshotLimit > 0 && bc.cfg.StateScheme == rawdb.HashScheme {
+			// SYSCOIN: retain the highest usable paired trie state. Rebuild an
+			// older snapshot instead of rewinding below a durable checkpoint.
+			if chainConfig.SyscoinBlock == nil && bc.cfg.SnapshotLimit > 0 && bc.cfg.StateScheme == rawdb.HashScheme {
 				diskRoot = rawdb.ReadSnapshotRoot(bc.db)
 			}
 			if diskRoot != (common.Hash{}) {
@@ -573,23 +612,32 @@ func NewBlockChain(db ethdb.Database, genesis *Genesis, engine consensus.Engine,
 			bc.logger.OnGenesisBlock(bc.genesisBlock, alloc)
 		}
 	}
-	bc.setupSnapshot()
 
+	// SYSCOIN: finish fallible startup checks before starting snapshot workers,
+	// so a refused rewind can safely close the trie database without workers.
 	// Rewind the chain in case of an incompatible config upgrade.
 	if compatErr != nil {
 		log.Warn("Rewinding chain to upgrade configuration", "err", compatErr)
+		// SYSCOIN: a refused metadata rewind must not install the new config.
+		var rewindErr error
 		if compatErr.RewindToTime > 0 {
-			bc.SetHeadWithTimestamp(compatErr.RewindToTime)
+			rewindErr = bc.SetHeadWithTimestamp(compatErr.RewindToTime)
 		} else {
-			bc.SetHead(compatErr.RewindToBlock)
+			rewindErr = bc.SetHead(compatErr.RewindToBlock)
+		}
+		if rewindErr != nil {
+			return nil, rewindErr
 		}
 		rawdb.WriteChainConfig(db, genesisHash, chainConfig)
 	}
+
+	bc.setupSnapshot()
 
 	// Start tx indexer if it's enabled.
 	if bc.cfg.TxLookupLimit >= 0 {
 		bc.txIndexer = newTxIndexer(uint64(bc.cfg.TxLookupLimit), bc)
 	}
+	initialized = true // SYSCOIN: the returned chain now owns the trie database.
 	return bc, nil
 }
 
@@ -607,9 +655,12 @@ func (bc *BlockChain) setupSnapshot() {
 		// head mismatch.
 		var recover bool
 		head := bc.CurrentBlock()
-		if layer := rawdb.ReadSnapshotRecoveryNumber(bc.db); layer != nil && *layer >= head.Number.Uint64() {
-			log.Warn("Enabling snapshot recovery", "chainhead", head.Number, "diskbase", *layer)
-			recover = true
+		// SYSCOIN: rebuild from the paired trie, ignoring stale snapshot recovery hints.
+		if bc.chainConfig.SyscoinBlock == nil {
+			if layer := rawdb.ReadSnapshotRecoveryNumber(bc.db); layer != nil && *layer >= head.Number.Uint64() {
+				log.Warn("Enabling snapshot recovery", "chainhead", head.Number, "diskbase", *layer)
+				recover = true
+			}
 		}
 		snapconfig := snapshot.Config{
 			CacheSize:  bc.cfg.SnapshotLimit,
@@ -639,7 +690,17 @@ func (bc *BlockChain) empty() bool {
 // assumes that the chain manager mutex is held.
 func (bc *BlockChain) loadLastState() error {
 	// Restore the last known head block
-	head := rawdb.ReadHeadBlockHash(bc.db)
+	syscoin := bc.chainConfig.SyscoinBlock != nil
+	var head common.Hash
+	if syscoin {
+		var err error
+		head, err = rawdb.ReadSyscoinHeadHash(bc.db)
+		if err != nil {
+			return err
+		}
+	} else {
+		head = rawdb.ReadHeadBlockHash(bc.db)
+	}
 	if head == (common.Hash{}) {
 		// Corrupt or empty database, init from scratch
 		log.Warn("Empty database, resetting chain")
@@ -647,6 +708,9 @@ func (bc *BlockChain) loadLastState() error {
 	}
 	headHeader := bc.GetHeaderByHash(head)
 	if headHeader == nil {
+		if syscoin {
+			return fmt.Errorf("cannot load Syscoin executed head header %s", head)
+		}
 		// Corrupt or empty database, init from scratch
 		log.Warn("Head header missing, resetting chain", "hash", head)
 		return bc.Reset()
@@ -663,18 +727,36 @@ func (bc *BlockChain) loadLastState() error {
 		headBlock = bc.genesisBlock
 	}
 	if headBlock == nil {
+		if syscoin {
+			return fmt.Errorf("cannot load Syscoin executed head block %s", head)
+		}
 		// Corrupt or empty database, init from scratch
 		log.Warn("Head block missing, resetting chain", "hash", head)
 		return bc.Reset()
+	}
+	if syscoin {
+		if headHeader.Hash() != head || headBlock.Hash() != head || !headHeader.Number.IsUint64() {
+			return fmt.Errorf("inconsistent Syscoin executed head %s", head)
+		}
+		canonical, err := rawdb.ReadCanonicalHashWithError(bc.db, headHeader.Number.Uint64())
+		if err != nil {
+			return fmt.Errorf("read Syscoin executed head canonical hash: %w", err)
+		}
+		if canonical != head {
+			return fmt.Errorf("noncanonical Syscoin executed head %s", head)
+		}
 	}
 	// Everything seems to be fine, set as the head block
 	bc.currentBlock.Store(headHeader)
 	headBlockGauge.Update(int64(headBlock.NumberU64()))
 
 	// Restore the last known head header
-	if head := rawdb.ReadHeadHeaderHash(bc.db); head != (common.Hash{}) {
-		if header := bc.GetHeaderByHash(head); header != nil {
-			headHeader = header
+	// Syscoin already checked that all persisted markers identify this block.
+	if !syscoin {
+		if head := rawdb.ReadHeadHeaderHash(bc.db); head != (common.Hash{}) {
+			if header := bc.GetHeaderByHash(head); header != nil {
+				headHeader = header
+			}
 		}
 	}
 	bc.hc.SetCurrentHeader(headHeader)
@@ -689,16 +771,18 @@ func (bc *BlockChain) loadLastState() error {
 	bc.currentSnapBlock.Store(headBlock.Header())
 	headFastBlockGauge.Update(int64(headBlock.NumberU64()))
 
-	if head := rawdb.ReadHeadFastBlockHash(bc.db); head != (common.Hash{}) {
-		if block := bc.GetBlockByHash(head); block != nil {
-			bc.currentSnapBlock.Store(block.Header())
-			headFastBlockGauge.Update(int64(block.NumberU64()))
-		} else if header := bc.GetHeaderByHash(head); header != nil {
-			// Blocks before the history cutoff have no body: while snap sync
-			// inserts the headers before the cutoff, the head snap block is one.
-			if cutoff, _ := bc.HistoryPruningCutoff(); header.Number.Uint64() < cutoff {
-				bc.currentSnapBlock.Store(header)
-				headFastBlockGauge.Update(header.Number.Int64())
+	if !syscoin {
+		if head := rawdb.ReadHeadFastBlockHash(bc.db); head != (common.Hash{}) {
+			if block := bc.GetBlockByHash(head); block != nil {
+				bc.currentSnapBlock.Store(block.Header())
+				headFastBlockGauge.Update(int64(block.NumberU64()))
+			} else if header := bc.GetHeaderByHash(head); header != nil {
+				// Blocks before the history cutoff have no body: while snap sync
+				// inserts the headers before the cutoff, the head snap block is one.
+				if cutoff, _ := bc.HistoryPruningCutoff(); header.Number.Uint64() < cutoff {
+					bc.currentSnapBlock.Store(header)
+					headFastBlockGauge.Update(header.Number.Int64())
+				}
 			}
 		}
 	}
@@ -1073,6 +1157,11 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 		return 0, errChainStopped
 	}
 	defer bc.chainmu.Unlock()
+	// SYSCOIN: generic marker-first repair cannot restore Core-derived state.
+	// Use local, bounded undo and commit metadata with all head markers instead.
+	if bc.chainConfig.SyscoinBlock != nil {
+		return bc.rewindSyscoinHead(head, time, root, repair)
+	}
 
 	var (
 		// Track the block number of the requested root hash
@@ -1219,6 +1308,10 @@ func (bc *BlockChain) setHeadBeyondRoot(head uint64, time uint64, root common.Ha
 // optional state snapshot) to prevent potential concurrent mutations between
 // snap sync and other chain operations.
 func (bc *BlockChain) SnapSyncStart() error {
+	// SYSCOIN: A snap pivot cannot publish the paired Core/NEVM head.
+	if bc.chainConfig.SyscoinBlock != nil {
+		return ErrSyscoinUnpairedHistory
+	}
 	if !bc.chainmu.TryLock() {
 		return errChainStopped
 	}
@@ -1247,6 +1340,10 @@ func (bc *BlockChain) SnapSyncStart() error {
 // invoked once snap sync completes and assumes that SnapSyncStart was called
 // previously.
 func (bc *BlockChain) SnapSyncComplete(hash common.Hash, isSnapV2 bool) error {
+	// SYSCOIN: A snap pivot cannot publish the paired Core/NEVM head.
+	if bc.chainConfig.SyscoinBlock != nil {
+		return ErrSyscoinUnpairedHistory
+	}
 	// Make sure that both the block as well at its state trie exists
 	block := bc.GetBlockByHash(hash)
 	if block == nil {
@@ -1379,18 +1476,47 @@ func (bc *BlockChain) writeHeadBlock(block *types.Block) {
 	// Add the block to the canonical chain number scheme and mark as the head
 	batch := bc.db.NewBatch()
 	defer batch.Close()
-
-	rawdb.WriteHeadHeaderHash(batch, block.Hash())
-	rawdb.WriteHeadFastBlockHash(batch, block.Hash())
-	rawdb.WriteCanonicalHash(batch, block.Hash(), block.NumberU64())
-	rawdb.WriteTxLookupEntriesByBlock(batch, block)
-	rawdb.WriteHeadBlockHash(batch, block.Hash())
+	bc.writeHeadBlockMarkers(batch, block)
+	// SYSCOIN: also fence the generic genesis-reset head publication.
+	if bc.chainConfig.SyscoinBlock != nil {
+		unlockMetadata := bc.lockSyscoinMetadataPublication()
+		defer unlockMetadata()
+	}
 
 	// Flush the whole batch into the disk, exit the node if failed
 	if err := batch.Write(); err != nil {
 		log.Crit("Failed to update chain indexes and markers", "err", err)
 	}
-	// Update all in-memory chain markers in the last step
+	bc.publishHeadBlock(block)
+}
+
+// SYSCOIN: writeHeadBlockMarkers lets a paired connect/disconnect commit metadata
+// and canonical head markers in one database batch.
+func (bc *BlockChain) writeHeadBlockMarkers(batch ethdb.KeyValueWriter, block *types.Block) {
+	rawdb.WriteHeadHeaderHash(batch, block.Hash())
+	rawdb.WriteHeadFastBlockHash(batch, block.Hash())
+	rawdb.WriteCanonicalHash(batch, block.Hash(), block.NumberU64())
+	rawdb.WriteTxLookupEntriesByBlock(batch, block)
+	rawdb.WriteHeadBlockHash(batch, block.Hash())
+}
+
+// SYSCOIN: publishHeadBlock updates in-memory head markers after their database
+// batch is durable. The caller must hold chainmu.
+func (bc *BlockChain) publishHeadBlock(block *types.Block) {
+	// SYSCOIN: a rewind/replacement invalidates the checkpoint cadence. The next
+	// import must establish a baseline on the selected branch before pruning undo.
+	if bc.chainConfig.SyscoinBlock != nil {
+		if previous := bc.CurrentBlock(); previous == nil || block.ParentHash() != previous.Hash() {
+			bc.syscoinCheckpoint = nil
+		}
+	}
+	// SYSCOIN: recovery may remove a projected boundary. Await Core replay;
+	// never invent a lower finalized head or constrain Core's rollback here.
+	if final := bc.currentSyscoinFinalBlock.Load(); final != nil &&
+		(final.Number.Uint64() > block.NumberU64() ||
+			(final.Number.Uint64() == block.NumberU64() && final.Hash() != block.Hash())) {
+		bc.currentSyscoinFinalBlock.Store(nil)
+	}
 	bc.hc.SetCurrentHeader(block.Header())
 
 	bc.currentSnapBlock.Store(block.Header())
@@ -1524,12 +1650,17 @@ const (
 
 // InsertReceiptChain inserts a batch of blocks along with their receipts into
 // the database. Unlike InsertChain, this function does not verify the state root
-// in the blocks. It is used exclusively for snap sync. All the inserted blocks
+// in the blocks. It is used for snap sync and offline receipt-only history
+// imports. All the inserted blocks
 // will be regarded as canonical, chain reorg is not supported.
 //
 // The optional ancientLimit can also be specified and chain segment before that
 // will be directly stored in the ancient, getting rid of the chain migration.
 func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain []rlp.RawValue, ancientLimit uint64) (int, error) {
+	// SYSCOIN: Receipt-only history omits execution and paired metadata.
+	if bc.chainConfig.SyscoinBlock != nil {
+		return 0, ErrSyscoinUnpairedHistory
+	}
 	// Verify the supplied headers before insertion without lock
 	var headers []*types.Header
 	for _, block := range blockChain {
@@ -1715,30 +1846,60 @@ func (bc *BlockChain) writeBlockWithoutState(block *types.Block) (err error) {
 	return nil
 }
 
-// writeKnownBlock updates the head block flag with a known block
-// and introduces chain reorg if necessary.
-func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
+// SYSCOIN: writeCanonicalBlock commits paired metadata with the canonical head.
+// For other chains it retains the standard head update and reorg behavior.
+func (bc *BlockChain) writeCanonicalBlock(block *types.Block) error {
+	if err := bc.validateNEVMData(block); err != nil {
+		return err
+	}
+	// SYSCOIN: known blocks also advance metadata and prune undo without state execution.
+	if err := bc.maybeCheckpointSyscoinHead(); err != nil {
+		return err
+	}
 	current := bc.CurrentBlock()
 	if block.ParentHash() != current.Hash() {
 		if err := bc.reorg(current, block.Header()); err != nil {
 			return err
 		}
 	}
-	bc.writeHeadBlock(block)
-	// SYSCOIN: a known block may still have pairing metadata to persist.
-	if block.NevmBlockConnect != nil {
+	if bc.chainConfig.SyscoinBlock != nil {
+		// SYSCOIN: canonical head markers and transient Core metadata must become
+		// durable together. Publishing the in-memory head is deferred until then.
 		batch := bc.hc.newSyscoinCacheBatch(bc.db.NewBatch())
-		defer batch.Close()
+		if err := bc.writeNEVMAddressUndo(batch, block); err != nil {
+			return err
+		}
 		if err := bc.writeNEVMData(batch, block); err != nil {
 			return err
 		}
-		return batch.Write()
+		bc.writeHeadBlockMarkers(batch, block)
+		unlockMetadata := bc.lockSyscoinMetadataPublication()
+		defer unlockMetadata()
+		if err := batch.Write(); err != nil {
+			return fmt.Errorf("write paired Syscoin canonical block: %w", err)
+		}
+		bc.publishHeadBlock(block)
+		return nil
+	}
+	bc.writeHeadBlock(block)
+	return nil
+}
+
+// SYSCOIN: validate transient Core metadata before any canonical-head mutation.
+func (bc *BlockChain) validateNEVMData(block *types.Block) error {
+	if pair := block.NevmBlockConnect; pair != nil && len(pair.ProofHashes) > 0 && !bc.Config().IsProofReceipt(block.Number()) {
+		return errors.New("proof receipts before activation")
+	}
+	if bc.Config().IsSyscoin(block.Number()) && block.NevmBlockConnect == nil {
+		return errors.New("missing NEVM connect metadata for Syscoin block")
 	}
 	return nil
 }
 
-// SYSCOIN
 func (bc *BlockChain) writeNEVMData(blockBatch ethdb.KeyValueWriter, block *types.Block) error {
+	if err := bc.validateNEVMData(block); err != nil {
+		return err
+	}
 	nevmBlockConnect := block.NevmBlockConnect
 	if nevmBlockConnect != nil {
 		if nevmBlockConnect.HasDiff() {
@@ -1758,15 +1919,19 @@ func (bc *BlockChain) writeNEVMData(blockBatch ethdb.KeyValueWriter, block *type
 			}
 		}
 		proposedBlockNumber := nevmBlockConnect.Block.NumberU64()
-		bc.WriteDataHashes(blockBatch, proposedBlockNumber, nevmBlockConnect.VersionHashes)
+		if err := bc.WriteDataHashes(blockBatch, proposedBlockNumber, nevmBlockConnect.VersionHashes, nevmBlockConnect.ProofHashes...); err != nil {
+			return err
+		}
 		bc.WriteSYSHash(blockBatch, nevmBlockConnect.Sysblockhash, proposedBlockNumber)
 		// BTC checkpoint metadata is only present on checkpoint carrier blocks.
 		if nevmBlockConnect.BTCPrevHash != (common.Hash{}) {
-			bc.WriteBTCCheckpoint(blockBatch, proposedBlockNumber, nevmBlockConnect.BTCPrevHash)
+			if err := bc.WriteBTCCheckpoint(blockBatch, proposedBlockNumber, nevmBlockConnect.BTCPrevHash); err != nil {
+				return err
+			}
 		}
 	} else if bc.Config().SyscoinBlock != nil {
-		log.Debug("Skipping NEVM data; no connect info for block",
-			"number", block.NumberU64(), "hash", block.Hash())
+		// Keep the index head aligned before a nonzero Syscoin activation height.
+		return bc.WriteDataHashes(blockBatch, block.NumberU64(), nil)
 	}
 	return nil
 }
@@ -1787,6 +1952,15 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 			stats.DatabaseCommit = statedb.DatabaseCommits
 		}()
 	}
+	// SYSCOIN: validate transient Core metadata before persisting any portion of
+	// the block. Canonical metadata is committed with the head after state commit.
+	if err := bc.validateNEVMData(block); err != nil {
+		return err
+	}
+	// SYSCOIN: fail a due checkpoint before persisting any part of the next block.
+	if err := bc.maybeCheckpointSyscoinHead(); err != nil {
+		return err
+	}
 	// Irrelevant of the canonical status, write the block itself to the database.
 	//
 	// Note all the components of block(hash->number map, header, body, receipts)
@@ -1796,21 +1970,13 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		preimages  = statedb.Preimages()
 		blockWrite = make(chan struct{})
 	)
-	// SYSCOIN: include the pairing and checkpoint caches in the same
-	// commit as the corresponding block and receipts.
-	if block.NevmBlockConnect != nil {
-		batch = bc.hc.newSyscoinCacheBatch(batch)
-	}
 	defer batch.Close()
-	writeBlock := func() {
+
+	go func() {
 		start := time.Now()
 		rawdb.WriteBlock(batch, block)
 		rawdb.WriteReceipts(batch, block.Hash(), block.NumberU64(), receipts)
 		rawdb.WritePreimages(batch, preimages)
-		// SYSCOIN
-		if err := bc.writeNEVMData(batch, block); err != nil {
-			log.Crit("Failed to write NEVM metadata", "err", err)
-		}
 		if err := batch.Write(); err != nil {
 			log.Crit("Failed to write block into disk", "err", err)
 		}
@@ -1818,13 +1984,7 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		log.Debug("Committed block data", "size", common.StorageSize(batch.ValueSize()), "elapsed", common.PrettyDuration(elapsed))
 		blockWriteTimer.Update(elapsed)
 		close(blockWrite)
-	}
-	// SYSCOIN: retain Core's metadata publication order before committing state.
-	if bc.Config().SyscoinBlock != nil || block.NevmBlockConnect != nil {
-		writeBlock()
-	} else {
-		go writeBlock()
-	}
+	}()
 	defer func() { <-blockWrite }()
 
 	var (
@@ -1917,17 +2077,9 @@ func (bc *BlockChain) writeBlockAndSetHead(block *types.Block, receipts []*types
 	if err := bc.writeBlockWithState(block, receipts, state, stats); err != nil {
 		return NonStatTy, err
 	}
-	currentBlock := bc.CurrentBlock()
-
-	// Reorganise the chain if the parent is not the head block
-	if block.ParentHash() != currentBlock.Hash() {
-		if err := bc.reorg(currentBlock, block.Header()); err != nil {
-			return NonStatTy, err
-		}
+	if err := bc.writeCanonicalBlock(block); err != nil {
+		return NonStatTy, err
 	}
-
-	// Set new head.
-	bc.writeHeadBlock(block)
 
 	bc.chainFeed.Send(ChainEvent{
 		Header:       block.Header(),
@@ -1998,6 +2150,27 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 	if bc.insertStopped() {
 		return nil, 0, nil
 	}
+	// SYSCOIN: Core chooses the canonical pairing. Candidate/side execution
+	// cannot publish its height-keyed metadata; reorgs require paired disconnects
+	// followed by contiguous Core connects, including for already-stored blocks.
+	if bc.chainConfig.SyscoinBlock != nil {
+		current := bc.CurrentBlock()
+		if !setHead || chain[0].NumberU64() != current.Number.Uint64()+1 || chain[0].ParentHash() != current.Hash() {
+			return nil, 0, errors.New("Syscoin imports require a paired canonical extension")
+		}
+		// SYSCOIN: admission may buffer across a rewind. Bind the first guarded
+		// pair to the applied predecessor under chainmu before executing the batch.
+		// Later pairs have their immutable in-batch predecessors.
+		if pair := chain[0].NevmBlockConnect; pair != nil && pair.Position != nil {
+			var parentSYS []byte
+			if current.Number.Sign() > 0 {
+				parentSYS = bc.ReadSYSHash(current.Number.Uint64())
+			}
+			if pair.Position.Number != chain[0].NumberU64() || !pair.Position.MatchesParent(parentSYS) {
+				return nil, 0, errors.New("Core Syscoin predecessor does not match applied NEVM tip")
+			}
+		}
+	}
 
 	if atomic.AddInt32(&bc.blockProcCounter, 1) == 1 {
 		bc.blockProcFeed.Send(true)
@@ -2060,7 +2233,7 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 		// head full block(new pivot point).
 		for block != nil && bc.skipBlock(err, it) {
 			log.Debug("Writing previously known block", "number", block.Number(), "hash", block.Hash())
-			if err := bc.writeKnownBlock(block); err != nil {
+			if err := bc.writeCanonicalBlock(block); err != nil {
 				return nil, it.index, err
 			}
 			lastCanon = block
@@ -2092,7 +2265,6 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 	}
 	// Track the singleton witness from this chain insertion (if any)
 	var witness *stateless.Witness
-
 	for ; block != nil && err == nil || errors.Is(err, ErrKnownBlock); block, err = it.next() {
 		// If the chain is terminating, stop processing blocks
 		if bc.insertStopped() {
@@ -2128,7 +2300,7 @@ func (bc *BlockChain) insertChain(ctx context.Context, chain types.Blocks, setHe
 				log.Error("Please file an issue, skip known block execution without receipt",
 					"hash", block.Hash(), "number", block.NumberU64())
 			}
-			if err := bc.writeKnownBlock(block); err != nil {
+			if err := bc.writeCanonicalBlock(block); err != nil {
 				return nil, it.index, err
 			}
 			stats.processed++
@@ -2814,15 +2986,12 @@ func (bc *BlockChain) reorg(oldHead *types.Header, newHead *types.Header) error 
 		blockReorgAddMeter.Mark(int64(len(newChain)))
 	} else {
 		// len(newChain) == 0 && len(oldChain) > 0
-		// SYSCOIN: Core can deliberately shorten the NEVM chain.
-		if bc.Config().SyscoinBlock == nil {
-			// Rewind the canonical chain to a lower point. In EPBs we can reorg to
-			// a parent of the head within 32 blocks.
-			if len(oldChain) > 32 {
-				log.Error("Impossible reorg, please file an issue", "oldnum", oldHead.Number, "oldhash", oldHead.Hash(), "oldblocks", len(oldChain))
-			} else {
-				log.Info("Shorten chain", "del", len(oldChain), "number", oldHead.Number, "hash", oldHead.Hash())
-			}
+		// Rewind the canonical chain to a lower point. In EPBs we can reorg to
+		// a parent of the head within 32 blocks.
+		if bc.Config().SyscoinBlock == nil && len(oldChain) > 32 {
+			log.Error("Impossible reorg, please file an issue", "oldnum", oldHead.Number, "oldhash", oldHead.Hash(), "oldblocks", len(oldChain))
+		} else {
+			log.Info("Shorten chain", "del", len(oldChain), "number", oldHead.Number, "hash", oldHead.Hash())
 		}
 	}
 	// Acquire the tx-lookup lock before mutation. This step is essential
@@ -2960,6 +3129,16 @@ func (bc *BlockChain) SetCanonical(head *types.Block) (common.Hash, error) {
 		return common.Hash{}, errChainStopped
 	}
 	defer bc.chainmu.Unlock()
+	// SYSCOIN: this API does not install Core metadata. Paired canonical
+	// disconnects must use DisconnectSyscoinBlock so head and metadata commit
+	// together; only an idempotent current-head request is valid here.
+	if bc.chainConfig.SyscoinBlock != nil {
+		current := bc.CurrentBlock()
+		if head.Hash() == current.Hash() {
+			return head.Hash(), nil
+		}
+		return common.Hash{}, errors.New("Syscoin canonicalization requires paired Core connect/disconnect")
+	}
 
 	// Re-execute the reorged chain in case the head state is missing.
 	if !bc.HasState(head.Root()) {
@@ -3047,11 +3226,31 @@ func (bc *BlockChain) skipBlock(err error, it *insertIterator) bool {
 
 // reportBadBlock logs a bad block error.
 func (bc *BlockChain) reportBadBlock(block *types.Block, res *ProcessResult, err error) {
+	// SYSCOIN: a local execution read can be retried with the same block.
+	var storageErr *executionStorageError
+	if errors.As(err, &storageErr) {
+		log.Warn("Block execution storage unavailable", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
+		return
+	}
+	// SYSCOIN: A premature block or a missing parent can be retried unchanged.
+	if errors.Is(err, consensus.ErrFutureBlock) || errors.Is(err, consensus.ErrUnknownAncestor) {
+		log.Debug("Block import deferred", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
+		return
+	}
+	// For paired imports, persist only an invalidity established by validation.
+	// A replaceable body can have the same header hash as the correct body.
+	var invalid *consensus.InvalidBlockError
+	if block.NevmBlockConnect != nil && !errors.As(err, &invalid) {
+		log.Warn("NEVM block import failed", "number", block.NumberU64(), "hash", block.Hash(), "err", err)
+		return
+	}
 	var receipts types.Receipts
 	if res != nil {
 		receipts = res.Receipts
 	}
-	rawdb.WriteBadBlock(bc.db, block)
+	if writeErr := rawdb.WriteBadBlock(bc.db, block); writeErr != nil {
+		log.Warn("Failed to record bad block", "hash", block.Hash(), "err", writeErr)
+	}
 	log.Error(summarizeBadBlock(block, receipts, bc.Config(), err))
 }
 

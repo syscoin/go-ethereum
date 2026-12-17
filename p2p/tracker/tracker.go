@@ -53,6 +53,7 @@ var (
 type Request struct {
 	ID       uint64 // Request ID
 	Size     int    // Number/size of requested items
+	MaxItems int    // SYSCOIN: cap list count independently when Size is a byte budget; zero disables it.
 	ReqCode  uint64 // Protocol message code of the request
 	RespCode uint64 // Protocol message code of the expected response
 
@@ -64,6 +65,7 @@ type Response struct {
 	ID      uint64 // Request ID of the response
 	MsgCode uint64 // Protocol message code
 	Size    int    // number/size of items in response
+	Items   int    // SYSCOIN: corresponding list count for MaxItems.
 }
 
 // Tracker is a pending network request tracker to measure how much time it takes
@@ -222,7 +224,7 @@ func (t *Tracker) Fulfil(resp Response) error {
 		)
 		return ErrCodeMismatch
 	}
-	if resp.Size > req.Size {
+	if resp.Size > req.Size || (req.MaxItems > 0 && resp.Items > req.MaxItems) {
 		return ErrTooManyItems
 	}
 

@@ -23,6 +23,7 @@ import (
 	"math"
 	"math/big"
 	"slices"
+	"sort" // SYSCOIN: stable ordering of same-sender nonce replacements.
 	"sync"
 	"sync/atomic"
 	"time"
@@ -564,16 +565,29 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 // validateTx checks whether a transaction is valid according to the consensus
 // rules and adheres to some heuristic limits of the local node (price and size).
 func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
+	// SYSCOIN BEGIN: Include queued-prefix costs in upstream stateful validation.
+	// Charge the queued prefix through the candidate nonce. Higher-nonce
+	// transactions can be pruned after a successful insertion, allowing a
+	// lower nonce to fill a gap without trusting a prior batch boundary.
 	opts := &txpool.ValidationOptionsWithState{
 		State: pool.currentState,
 
 		FirstNonceGap:    nil, // Pool allows arbitrary arrival order, don't invalidate nonce gaps
 		UsedAndLeftSlots: nil, // Pool has own mechanism to limit the number of transactions
 		ExistingExpenditure: func(addr common.Address) *big.Int {
+			spent := new(big.Int)
 			if list := pool.pending[addr]; list != nil {
-				return list.totalcost.ToBig()
+				spent.Add(spent, list.totalcost)
 			}
-			return new(big.Int)
+			if list, ok := pool.queue.get(addr); ok {
+				for _, existing := range list.Flatten() {
+					if existing.Nonce() > tx.Nonce() {
+						break
+					}
+					spent.Add(spent, existing.Cost())
+				}
+			}
+			return spent
 		},
 		ExistingCost: func(addr common.Address, nonce uint64) *big.Int {
 			if list := pool.pending[addr]; list != nil {
@@ -581,9 +595,15 @@ func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 					return tx.Cost()
 				}
 			}
+			if list, ok := pool.queue.get(addr); ok {
+				if existing := list.txs.Get(nonce); existing != nil {
+					return existing.Cost()
+				}
+			}
 			return nil
 		},
 	}
+	// SYSCOIN END: Include queued-prefix costs in upstream stateful validation.
 	if err := txpool.ValidateTransactionWithState(tx, pool.signer, opts); err != nil {
 		return err
 	}
@@ -654,6 +674,47 @@ func (pool *LegacyPool) validateAuth(tx *types.Transaction) error {
 	return nil
 }
 
+// unaffordableQueueAfter identifies existing future transactions that would no
+// longer fit after inserting tx. Lower nonces have priority, but a costly
+// future transaction cannot reserve the balance ahead of a cheaper one after
+// it. This lets gap fills retain useful later transactions.
+// SYSCOIN BEGIN: Determine the affordable queued suffix before mutating the pool.
+func (pool *LegacyPool) unaffordableQueueAfter(addr common.Address, tx *types.Transaction) types.Transactions {
+	remaining := pool.currentState.GetBalance(addr).ToBig()
+	pendingReplacement := false
+	if pending := pool.pending[addr]; pending != nil {
+		remaining.Sub(remaining, pending.totalcost)
+		if old := pending.txs.Get(tx.Nonce()); old != nil {
+			remaining.Add(remaining, old.Cost())
+			remaining.Sub(remaining, tx.Cost())
+			pendingReplacement = true
+		}
+	}
+	var drops types.Transactions
+	inserted := pendingReplacement
+	if queue, ok := pool.queue.get(addr); ok {
+		for _, existing := range queue.Flatten() {
+			if !inserted && tx.Nonce() < existing.Nonce() {
+				remaining.Sub(remaining, tx.Cost())
+				inserted = true
+			}
+			if !inserted && tx.Nonce() == existing.Nonce() {
+				remaining.Sub(remaining, tx.Cost())
+				inserted = true
+				continue // The old transaction will be replaced.
+			}
+			if remaining.Cmp(existing.Cost()) < 0 {
+				drops = append(drops, existing)
+			} else {
+				remaining.Sub(remaining, existing.Cost())
+			}
+		}
+	}
+	return drops
+}
+
+// SYSCOIN END: Determine the affordable queued suffix before mutating the pool.
+
 // add validates a transaction and inserts it into the non-executable queue for later
 // pending promotion and execution. If the transaction is a replacement for an already
 // pending or queued one, it overwrites the previous transaction if its price is higher.
@@ -674,6 +735,32 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 	}
 	// already validated by this point
 	from, _ := types.Sender(pool.signer, tx)
+	// SYSCOIN BEGIN: Validate replacement pricing and account for its own removable slots.
+	// Check replacement pricing before making room for the transaction. A
+	// rejected replacement must not evict transactions from other accounts.
+	var old *types.Transaction
+	if pending := pool.pending[from]; pending != nil {
+		old = pending.txs.Get(tx.Nonce())
+		if old != nil && !isPriceBumped(old, tx, pool.config.PriceBump) {
+			pendingDiscardMeter.Mark(1)
+			return false, txpool.ErrReplaceUnderpriced
+		}
+	}
+	if old == nil {
+		if queue, ok := pool.queue.get(from); ok {
+			old = queue.txs.Get(tx.Nonce())
+			if old != nil && !isPriceBumped(old, tx, pool.config.PriceBump) {
+				queuedDiscardMeter.Mark(1)
+				return false, txpool.ErrReplaceUnderpriced
+			}
+		}
+	}
+	queueDrops := pool.unaffordableQueueAfter(from, tx)
+	var dropSlots int
+	for _, old := range queueDrops {
+		dropSlots += numSlots(old)
+	}
+	// SYSCOIN END: Validate replacement pricing and account for its own removable slots.
 
 	// If the address is not yet known, request exclusivity to track the account
 	// only by this subpool until all transactions are evicted
@@ -698,7 +785,22 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 		}()
 	}
 	// If the transaction pool is full, discard underpriced transactions
-	if uint64(pool.all.Slots()+numSlots(tx)) > pool.config.GlobalSlots+pool.config.GlobalQueue {
+	// SYSCOIN BEGIN: Credit the displaced transaction when calculating required pool capacity.
+	projectedSlots := pool.all.Slots() + numSlots(tx) - dropSlots
+	if old != nil {
+		// A successful replacement removes its predecessor, so only its net
+		// slot growth needs to evict another transaction.
+		projectedSlots -= numSlots(old)
+	}
+	// SYSCOIN END: Credit the displaced transaction when calculating required pool capacity.
+	if uint64(projectedSlots) > pool.config.GlobalSlots+pool.config.GlobalQueue {
+		// SYSCOIN BEGIN: Keep self-pruning admissions from evicting other accounts first.
+		if len(queueDrops) != 0 {
+			// A transaction that needs self-pruning must not evict another
+			// account's priced transactions before its own suffix is removed.
+			return false, ErrTxPoolOverflow
+		}
+		// SYSCOIN END: Keep self-pruning admissions from evicting other accounts first.
 		// If the new transaction is underpriced, don't accept it
 		if pool.priced.Underpriced(tx) {
 			log.Trace("Discarding underpriced transaction", "hash", hash, "gasTipCap", tx.GasTipCap(), "gasFeeCap", tx.GasFeeCap())
@@ -717,7 +819,8 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 
 		// New transaction is better than our worse ones, make room for it.
 		// If we can't make enough room for new one, abort the operation.
-		drop, success := pool.priced.Discard(pool.all.Slots() - int(pool.config.GlobalSlots+pool.config.GlobalQueue) + numSlots(tx))
+		// SYSCOIN: Exclude the credited predecessor from further capacity eviction.
+		drop, success := pool.priced.Discard(projectedSlots-int(pool.config.GlobalSlots+pool.config.GlobalQueue), old)
 
 		// Special case, we still can't make the room for the new remote one.
 		if !success {
@@ -779,6 +882,12 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 
 		// Successful replacement. If needed, bump the heartbeat giving more time to queued txs.
 		pool.queue.bump(from)
+		// SYSCOIN BEGIN: Prune the unaffordable suffix only after replacement succeeds.
+		for _, old := range queueDrops {
+			pool.removeTx(old.Hash(), true, false)
+			queuedNofundsMeter.Mark(1)
+		}
+		// SYSCOIN END: Prune the unaffordable suffix only after replacement succeeds.
 		return old != nil, nil
 	}
 	// New transaction isn't replacing a pending one, push into queue
@@ -786,6 +895,12 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	// SYSCOIN BEGIN: Prune the unaffordable suffix only after insertion succeeds.
+	for _, old := range queueDrops {
+		pool.removeTx(old.Hash(), true, false)
+		queuedNofundsMeter.Mark(1)
+	}
+	// SYSCOIN END: Prune the unaffordable suffix only after insertion succeeds.
 
 	log.Trace("Pooled new future transaction", "hash", hash, "from", from, "to", tx.To())
 	return replaced, nil
@@ -956,7 +1071,9 @@ func (pool *LegacyPool) addTxsLocked(txs []*types.Transaction, errs []error) *ac
 		dirty = newAccountSet(pool.signer)
 		valid int64
 	)
-	for i, tx := range txs {
+	// SYSCOIN: preserve result indices while admitting each account in nonce order.
+	for _, i := range pool.nonceOrder(txs, errs) {
+		tx := txs[i]
 		if errs[i] != nil {
 			continue
 		}
@@ -972,6 +1089,45 @@ func (pool *LegacyPool) addTxsLocked(txs []*types.Transaction, errs []error) *ac
 	validTxMeter.Mark(valid)
 	return dirty
 }
+
+// nonceOrder preserves each sender's replacement order while admitting lower
+// nonces first. Results remain indexed to the original input order.
+// SYSCOIN BEGIN: Order per-sender admissions without reordering replacement attempts.
+func (pool *LegacyPool) nonceOrder(txs []*types.Transaction, errs []error) []int {
+	order := make([]int, len(txs))
+	senders := make([]common.Address, len(txs))
+	valid := make([]bool, len(txs))
+	indices := make(map[common.Address][]int)
+	for i, tx := range txs {
+		order[i] = i
+		if errs[i] != nil {
+			continue
+		}
+		if from, err := types.Sender(pool.signer, tx); err == nil {
+			senders[i] = from
+			valid[i] = true
+			indices[from] = append(indices[from], i)
+		}
+	}
+	for _, group := range indices {
+		sort.SliceStable(group, func(i, j int) bool {
+			return txs[group[i]].Nonce() < txs[group[j]].Nonce()
+		})
+	}
+	next := make(map[common.Address]int)
+	for i, from := range senders {
+		if !valid[i] {
+			continue
+		}
+		if group := indices[from]; next[from] < len(group) {
+			order[i] = group[next[from]]
+			next[from]++
+		}
+	}
+	return order
+}
+
+// SYSCOIN END: Order per-sender admissions without reordering replacement attempts.
 
 // Status returns the status (unknown/pending/queued) of a batch of transactions
 // identified by their hashes.
@@ -1402,7 +1558,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 // invalidated transactions (low nonce, low balance) are deleted.
 func (pool *LegacyPool) promoteExecutables(accounts []common.Address) []*types.Transaction {
 	gasLimit := pool.currentHead.Load().GasLimit
-	promotable, dropped, removedAddresses := pool.queue.promoteExecutables(accounts, gasLimit, pool.currentState, pool.pendingNonces)
+	promotable, dropped, removedAddresses := pool.queue.promoteExecutables(accounts, gasLimit, pool.currentState, pool.pendingNonces, pool.pending) // SYSCOIN: charge the pending prefix.
 
 	// promote all promotable transactions
 	promoted := make([]*types.Transaction, 0, len(promotable))
@@ -1551,6 +1707,21 @@ func (pool *LegacyPool) demoteUnexecutables() {
 		}
 		// Drop all transactions that are too costly (low balance or out of gas), and queue any invalids back for later
 		drops, invalids := list.Filter(pool.currentState.GetBalance(addr), gasLimit)
+		// SYSCOIN BEGIN: Demote a pending suffix that exceeds the cumulative account balance.
+		// A balance change can make a sequence unaffordable even when each
+		// transaction still fits individually. Keep only its affordable prefix.
+		spent := new(big.Int)
+		balance := pool.currentState.GetBalance(addr).ToBig()
+		for _, tx := range list.Flatten() {
+			spent.Add(spent, tx.Cost())
+			if spent.Cmp(balance) > 0 {
+				_, suffix := list.Remove(tx)
+				drops = append(drops, tx)
+				invalids = append(invalids, suffix...)
+				break
+			}
+		}
+		// SYSCOIN END: Demote a pending suffix that exceeds the cumulative account balance.
 		for _, tx := range drops {
 			hash := tx.Hash()
 			pool.all.Remove(hash)

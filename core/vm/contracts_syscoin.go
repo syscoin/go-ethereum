@@ -36,14 +36,17 @@ func (p *syscoinPrecompile) Run(input []byte) ([]byte, error) {
 	return p.run(input, p.ctx)
 }
 
-// Nexus enables KZG/BLS without activating Prague execution or Osaka ModExp pricing.
+// The inherited precompile schedules match #51 exactly. In particular, Nexus
+// enables KZG/BLS but does not activate Prague execution or Osaka ModExp pricing.
 var (
-	PrecompiledContractsRollux = maps.Clone(PrecompiledContractsBerlin)
-	PrecompiledContractsNexus  = maps.Clone(PrecompiledContractsPrague)
+	PrecompiledContractsRollux       = maps.Clone(PrecompiledContractsBerlin)
+	PrecompiledContractsNexus        = maps.Clone(PrecompiledContractsPrague)
+	precompiledContractsProofReceipt PrecompiledContracts
 
-	PrecompiledAddressesSyscoin []common.Address
-	PrecompiledAddressesRollux  []common.Address
-	PrecompiledAddressesNexus   []common.Address
+	PrecompiledAddressesSyscoin      []common.Address
+	PrecompiledAddressesRollux       []common.Address
+	PrecompiledAddressesNexus        []common.Address
+	precompiledAddressesProofReceipt []common.Address
 )
 
 func init() {
@@ -55,9 +58,12 @@ func init() {
 	PrecompiledContractsNexus[common.BytesToAddress([]byte{0x64})] = &syscoinPrecompile{syscoinNative: &btccheckpointindex{}, name: "BTCCHECKPOINTINDEX"}
 	PrecompiledContractsNexus[common.BytesToAddress([]byte{0x65})] = &syscoinPrecompile{syscoinNative: &btclastcheckpointindex{}, name: "BTCLASTCHECKPOINTINDEX"}
 	PrecompiledContractsNexus[common.BytesToAddress([]byte{0x66})] = &syscoinPrecompile{syscoinNative: &btccheckpointhashbyindex{}, name: "BTCCHECKPOINTHASHBYINDEX"}
+	precompiledContractsProofReceipt = maps.Clone(PrecompiledContractsNexus)
+	precompiledContractsProofReceipt[common.BytesToAddress([]byte{0x67})] = &syscoinPrecompile{syscoinNative: &proofReceipt{}, name: "PROOFRECEIPT"}
 
 	PrecompiledAddressesRollux = slices.Collect(maps.Keys(PrecompiledContractsRollux))
 	PrecompiledAddressesNexus = slices.Collect(maps.Keys(PrecompiledContractsNexus))
+	precompiledAddressesProofReceipt = slices.Collect(maps.Keys(precompiledContractsProofReceipt))
 }
 
 var (
@@ -86,6 +92,26 @@ func (c *datahash) run(input []byte, ctx *BlockContext) ([]byte, error) {
 		return nil, errors.New("data index unavailable")
 	}
 	return ctx.ReadDataHash(common.BytesToHash(input)), nil
+}
+
+// receipt(bytes32) echoes the digest only for a Core-verified proof. An
+// ordinary DA commitment with identical bytes has a distinct database key.
+type proofReceipt struct{}
+
+func (*proofReceipt) RequiredGas([]byte) uint64 { return params.SYSDataHashGas }
+
+func (*proofReceipt) run(input []byte, ctx *BlockContext) ([]byte, error) {
+	if len(input) != 4+common.HashLength || binary.BigEndian.Uint32(input) != 0x198a27aa {
+		return nil, errors.New("invalid receipt(bytes32) call")
+	}
+	if ctx.ReadProofHash == nil {
+		return nil, errors.New("proof index unavailable")
+	}
+	hash := ctx.ReadProofHash(common.Hash(input[4:]))
+	if len(hash) == 0 {
+		return make([]byte, common.HashLength), nil
+	}
+	return hash, nil
 }
 
 type sysblockhash struct{}

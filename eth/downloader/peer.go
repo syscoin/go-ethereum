@@ -43,8 +43,6 @@ const (
 )
 
 var (
-	// SYSCOIN
-	errPeerSetClosed     = errors.New("peerset closed")
 	errAlreadyRegistered = errors.New("peer is already registered")
 	errNotRegistered     = errors.New("peer is not registered")
 )
@@ -262,8 +260,6 @@ type peerSet struct {
 	events event.Feed        // Feed to publish peer lifecycle events on
 
 	lock sync.RWMutex
-	// SYSCOIN
-	closed bool
 }
 
 // newPeerSet creates a new peer set top track the active download sources.
@@ -304,11 +300,6 @@ func (ps *peerSet) Reset() {
 func (ps *peerSet) Register(p *peerConnection) error {
 	// Register the new peer with some meaningful defaults
 	ps.lock.Lock()
-	// SYSCOIN
-	if ps.closed {
-		ps.lock.Unlock()
-		return errPeerSetClosed
-	}
 	if _, ok := ps.peers[p.id]; ok {
 		ps.lock.Unlock()
 		return errAlreadyRegistered

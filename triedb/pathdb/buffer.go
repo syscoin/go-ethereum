@@ -727,7 +727,7 @@ func (b *buffer) flatten() (*nodeSet, *stateSet) {
 
 // flush persists the in-memory dirty trie node into the disk if the configured
 // memory threshold is reached. Note, all data must be written atomically.
-func (b *buffer) flush(root common.Hash, db ethdb.KeyValueStore, syncHistory func() error, progress []byte, nodesCache, statesCache *fastcache.Cache, id uint64, postFlush func()) {
+func (b *buffer) flush(root common.Hash, db ethdb.KeyValueStore, syncHistory func() error, progress []byte, nodesCache, statesCache *fastcache.Cache, id uint64, journal *liveJournal, postFlush func()) {
 	if b.done != nil {
 		panic("duplicated flush operation")
 	}
@@ -737,7 +737,9 @@ func (b *buffer) flush(root common.Hash, db ethdb.KeyValueStore, syncHistory fun
 	// take a few seconds.
 	go func() {
 		defer func() {
-			if postFlush != nil {
+			// SYSCOIN: do not resume generation against a paired root
+			// that failed to reach disk.
+			if postFlush != nil && (journal == nil || b.flushErr == nil) {
 				postFlush()
 			}
 			close(b.done)
@@ -782,6 +784,13 @@ func (b *buffer) flush(root common.Hash, db ethdb.KeyValueStore, syncHistory fun
 		accounts, slots := states.write(batch, progress, statesCache)
 		rawdb.WritePersistentStateID(batch, id)
 		rawdb.WriteSnapshotRoot(batch, root)
+
+		// SYSCOIN: the disk root and its rebased journal must move together.
+		if err := journal.write(batch, root, id); err != nil {
+			batch.Close()
+			b.flushErr = err
+			return
+		}
 
 		// Flush all mutations in a single batch
 		size := batch.ValueSize()

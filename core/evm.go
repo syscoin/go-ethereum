@@ -37,7 +37,7 @@ type ChainContext interface {
 
 	// Engine retrieves the chain's consensus engine.
 	Engine() consensus.Engine
-	// SYSCOIN: expose the NEVM lookups used by the historical opcode and precompiles.
+	// SYSCOIN
 	ReadSYSHash(uint64) []byte
 	ReadDataHash(common.Hash) []byte
 	GetNEVMAddress(common.Address) []byte
@@ -51,7 +51,41 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		blobBaseFee *big.Int
 		random      *common.Hash
 		slotNum     uint64
+		readAddress = GetNEVMAddressFn(chain)
+		readData    = ReadDataHashFn(chain)
+		readProof   vm.ReadDataHashFunc
 	)
+	metadata, _ := chain.(interface{ Error() error })
+	if reader, ok := chain.(interface {
+		NEVMAddressChanges(*types.Header) map[common.Address][]byte
+	}); ok && chain.Config().SyscoinBlock != nil {
+		// Only 0x62 needs the undo walk. Share its result across all calls in this
+		// execution, never across requests or canonical generations.
+		changes := sync.OnceValue(func() map[common.Address][]byte { return reader.NEVMAddressChanges(header) })
+		readAddress = func(addr common.Address) []byte {
+			if previous, changed := changes()[addr]; changed {
+				return previous
+			}
+			if metadata != nil && metadata.Error() != nil {
+				return nil
+			}
+			return chain.GetNEVMAddress(addr)
+		}
+	}
+	switch reader := chain.(type) {
+	case interface {
+		ReadDataHashAt(*types.Header, common.Hash) []byte
+		ReadProofHashAt(*types.Header, common.Hash) []byte
+	}:
+		readData = func(hash common.Hash) []byte {
+			return reader.ReadDataHashAt(header, hash)
+		}
+		readProof = func(hash common.Hash) []byte {
+			return reader.ReadProofHashAt(header, hash)
+		}
+	case interface{ ReadProofHash(common.Hash) []byte }:
+		readProof = reader.ReadProofHash
+	}
 
 	// If we don't have an explicit author (i.e. not mining), extract from the header
 	if author == nil {
@@ -86,10 +120,12 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		Random:           random,
 		SlotNum:          slotNum,
 		CostPerStateByte: params.CostPerStateByte,
-		// SYSCOIN: pass the selected chain callbacks to NEVM execution.
+		// SYSCOIN
 		ReadSYSHash:    ReadSYSHashFn(chain),
-		ReadDataHash:   ReadDataHashFn(chain),
-		GetNEVMAddress: GetNEVMAddressFn(chain),
+		ReadDataHash:   readData,
+		ReadProofHash:  readProof,
+		GetNEVMAddress: readAddress,
+		MetadataReader: metadata,
 	}
 	bindBTCCheckpoints(&ctx, header, chain)
 	return ctx
@@ -144,7 +180,7 @@ func GetHashFn(ref *types.Header, chain ChainContext) func(n uint64) common.Hash
 	}
 }
 
-// SYSCOIN: SYSBLOCKHASH reads the paired Core block by height.
+// SYSCOIN returns if there is an NEVM mapping from this blockhash for canonical SYS chain detection
 func ReadSYSHashFn(chain ChainContext) func(n uint64) []byte {
 	return func(n uint64) []byte {
 		return chain.ReadSYSHash(n)
@@ -182,14 +218,11 @@ func bindBTCCheckpoints(ctx *vm.BlockContext, header *types.Header, chain ChainC
 	}
 }
 
-// SYSCOIN: the DA lookup must use this EVM instance's chain context.
 func ReadDataHashFn(chain ChainContext) func(hash common.Hash) []byte {
 	return func(hash common.Hash) []byte {
 		return chain.ReadDataHash(hash)
 	}
 }
-
-// SYSCOIN: resolve addresses with the same chain context as the block.
 func GetNEVMAddressFn(chain ChainContext) func(address common.Address) []byte {
 	return func(address common.Address) []byte {
 		return chain.GetNEVMAddress(address)

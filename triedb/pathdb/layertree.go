@@ -30,10 +30,11 @@ import (
 // thread-safe to use. However, callers need to ensure the thread-safety
 // of the referenced layer by themselves.
 type layerTree struct {
-	base   *diskLayer
-	layers map[common.Hash]layer
-	index  *layerIndex // Index locating the diff layers holding an entry
-	lock   sync.RWMutex
+	checkpoint bool // SYSCOIN: rebase the selected branch with physical flushes.
+	base       *diskLayer
+	layers     map[common.Hash]layer
+	index      *layerIndex // Index locating the diff layers holding an entry
+	lock       sync.RWMutex
 }
 
 // newLayerTree constructs the layerTree with the given head layer.
@@ -158,9 +159,16 @@ func (tree *layerTree) cap(root common.Hash, layers int) error {
 	tree.lock.Lock()
 	defer tree.lock.Unlock()
 
+	// SYSCOIN: retain the selected branch before recursive persistence changes
+	// the parent links. Ordinary shutdown journals never opt into this work.
+	var journal *liveJournal
+	if tree.checkpoint {
+		journal = newLiveJournal(diff)
+	}
+
 	// If full commit was requested, flatten the diffs and merge onto disk
 	if layers == 0 {
-		base, err := diff.persist(true)
+		base, err := diff.persist(true, journal)
 		if err != nil {
 			return err
 		}
@@ -213,7 +221,7 @@ func (tree *layerTree) cap(root common.Hash, layers int) error {
 		//		        ->C2'->C3'->C4'
 		// The original C3 is replaced by the new base (with root C3)
 		// Dangling layers in (b) will be removed later
-		newBase, err = parent.persist(false)
+		newBase, err = parent.persist(false, journal)
 		if err != nil {
 			diff.lock.Unlock()
 			return err

@@ -473,7 +473,7 @@ func (dl *diskLayer) write(diff *diffLayer) (bool, error) {
 // commit merges the given bottom-most diff layer into the node buffer
 // and returns a newly constructed disk layer. Note the current disk
 // layer must be tagged as stale first to prevent re-access.
-func (dl *diskLayer) commit(bottom *diffLayer, force bool) (*diskLayer, error) {
+func (dl *diskLayer) commit(bottom *diffLayer, force bool, journal *liveJournal) (*diskLayer, error) {
 	dl.lock.Lock()
 	defer dl.lock.Unlock()
 
@@ -527,7 +527,7 @@ func (dl *diskLayer) commit(bottom *diffLayer, force bool) (*diskLayer, error) {
 
 		// Freeze the live buffer and schedule background flushing
 		dl.frozen = combined
-		dl.frozen.flush(bottom.root, dl.db.diskdb, dl.db.persistHistory, progress, dl.nodes, dl.states, bottom.stateID(), func() {
+		dl.frozen.flush(bottom.root, dl.db.diskdb, dl.db.persistHistory, progress, dl.nodes, dl.states, bottom.stateID(), journal, func() {
 			// Resume the background generation if it's not completed yet.
 			// The generator is assumed to be available if the progress is
 			// not nil.
@@ -541,7 +541,9 @@ func (dl *diskLayer) commit(bottom *diffLayer, force bool) (*diskLayer, error) {
 		})
 		// Block until the frozen buffer is fully flushed out if the async flushing
 		// is not allowed.
-		if dl.db.config.NoAsyncFlush {
+		// SYSCOIN: a failed paired write must be reported to this import.
+		// Do not release the branch or admit a newer checkpoint first.
+		if dl.db.config.NoAsyncFlush || journal != nil {
 			if err := dl.frozen.waitFlush(); err != nil {
 				return nil, err
 			}

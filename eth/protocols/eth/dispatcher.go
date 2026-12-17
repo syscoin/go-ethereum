@@ -190,6 +190,12 @@ func (p *Peer) dispatchResponse(res *Response, metadata func() interface{}) erro
 		if err := <-resOp.fail; err != nil {
 			return nil
 		}
+		// SYSCOIN: Skip metadata hashing when the requester already left.
+		select {
+		case <-res.Req.cancel:
+			return nil
+		default:
+		}
 		// Request was accepted, run any postprocessing step to generate metadata
 		// on the receiver thread, not the sink thread
 		if metadata != nil {

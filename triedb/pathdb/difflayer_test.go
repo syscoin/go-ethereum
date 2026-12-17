@@ -27,6 +27,8 @@ import (
 	"github.com/ethereum/go-ethereum/trie/trienode"
 )
 
+// SYSCOIN: preserve the paired journal across diff persistence.
+
 func emptyLayer() *diskLayer {
 	return &diskLayer{
 		db:     New(rawdb.NewMemoryDatabase(), nil),
@@ -133,7 +135,7 @@ func BenchmarkPersist(b *testing.B) {
 		if !ok {
 			break
 		}
-		dl.persist(false)
+		dl.persist(false, nil)
 	}
 }
 

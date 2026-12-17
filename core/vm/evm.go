@@ -90,7 +90,17 @@ type BlockContext struct {
 	BTCCheckpointLastIndex   BTCCheckpointLastIndexFunc
 	BTCCheckpointHashByIndex BTCCheckpointHashByIndexFunc
 	ReadDataHash             ReadDataHashFunc
+	ReadProofHash            ReadDataHashFunc
 	GetNEVMAddress           GetNEVMAddressFunc
+	MetadataReader           interface{ Error() error }
+}
+
+// SYSCOIN: metadata I/O failures must propagate separately from EVM reverts.
+func (ctx *BlockContext) MetadataReadError() error {
+	if ctx.MetadataReader == nil {
+		return nil
+	}
+	return ctx.MetadataReader.Error()
 }
 
 // TxContext provides the EVM with information about a transaction.

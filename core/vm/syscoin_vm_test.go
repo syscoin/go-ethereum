@@ -64,7 +64,6 @@ func TestSyscoinHistoricalOpcodes(t *testing.T) {
 			ReadSYSHash: func(n uint64) []byte { return common.BigToHash(new(big.Int).SetUint64(n)).Bytes() },
 		}
 		evm := NewEVM(ctx, nil, cfg, Config{})
-		t.Cleanup(evm.Release)
 		for _, n := range []uint64{height.Uint64() - 50001, height.Uint64() - 50000, height.Uint64() - 1, height.Uint64()} {
 			code := binary.BigEndian.AppendUint64([]byte{byte(PUSH8)}, n)
 			code = append(code, byte(SYSBLOCKHASH), byte(PUSH0), byte(MSTORE),
@@ -85,37 +84,46 @@ func TestSyscoinHistoricalOpcodes(t *testing.T) {
 }
 
 func TestSyscoinMetadataIsBlockLocal(t *testing.T) {
-	rules := params.Rules{IsSyscoin: true, IsNexus: true}
+	rules := params.Rules{IsSyscoin: true, IsNexus: true, IsProofReceipt: true}
 	cache := NewPrecompileCache()
 	key := common.HexToHash("0x1234")
-	addr := common.HexToAddress("0x63")
-	lookup := func(read ReadDataHashFunc) PrecompiledContract {
+	da, proof := common.HexToAddress("0x63"), common.HexToAddress("0x67")
+	receipt := append([]byte{0x19, 0x8a, 0x27, 0xaa}, key[:]...)
+	lookup := func(readProof ReadDataHashFunc, addr common.Address) PrecompiledContract {
 		evm := &EVM{
-			Context:     BlockContext{ReadDataHash: read},
+			Context: BlockContext{
+				ReadDataHash:  func(h common.Hash) []byte { return h.Bytes() },
+				ReadProofHash: readProof,
+			},
 			precompiles: *activePrecompiledContracts(rules),
 		}
 		p, ok := evm.precompile(addr)
 		require.True(t, ok)
-		_, cacheable := precompileCacheKey(p, key[:])
+		_, cacheable := precompileCacheKey(p, receipt)
 		require.False(t, cacheable)
 		return p
 	}
-	present := lookup(func(h common.Hash) []byte { return h.Bytes() })
-	absent := lookup(func(common.Hash) []byte { return nil })
+	present := lookup(func(h common.Hash) []byte { return h.Bytes() }, proof)
+	absent := lookup(func(common.Hash) []byte { return nil }, proof)
 	for _, tc := range []struct {
-		p    PrecompiledContract
-		want []byte
+		p     PrecompiledContract
+		addr  common.Address
+		input []byte
+		want  common.Hash
 	}{
-		{present, key[:]}, {absent, nil}, {present, key[:]},
+		{lookup(nil, da), da, key[:], key},
+		{present, proof, receipt, key},
+		{absent, proof, receipt, common.Hash{}},
+		{present, proof, receipt, key},
 	} {
 		gas := NewGasBudget(params.SYSDataHashGas, 0)
-		got, left, err := RunPrecompiledContract(nil, tc.p, addr, key[:], gas, nil, rules, cache)
+		got, left, err := RunPrecompiledContract(nil, tc.p, tc.addr, tc.input, gas, nil, rules, cache)
 		require.NoError(t, err)
-		require.Equal(t, tc.want, got)
+		require.Equal(t, tc.want.Bytes(), got)
 		require.Equal(t, params.SYSDataHashGas, left.Used(gas))
 	}
-	_, err := lookup(nil).Run(key[:])
+	_, err := lookup(nil, proof).Run(receipt)
 	require.Error(t, err)
-	_, err = present.Run(key[:31])
+	_, err = present.Run(key[:])
 	require.Error(t, err)
 }

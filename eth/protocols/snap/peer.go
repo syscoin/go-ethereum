@@ -26,6 +26,9 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
+// SYSCOIN: The soft range limit permits one last account or slot with RLP framing.
+const rangeResponseSlack = 1024
+
 // Peer is a collection of relevant information we have about a `snap` peer.
 type Peer struct {
 	id string // Unique ID for the peer, cached
@@ -94,7 +97,7 @@ func (p *Peer) RequestAccountRange(id uint64, root common.Hash, origin, limit co
 		ReqCode:  GetAccountRangeMsg,
 		RespCode: AccountRangeMsg,
 		ID:       id,
-		Size:     2 * bytes,
+		Size:     2*min(bytes, softResponseLimit) + rangeResponseSlack,
 	})
 	if err != nil {
 		return err
@@ -112,18 +115,27 @@ func (p *Peer) RequestAccountRange(id uint64, root common.Hash, origin, limit co
 // accounts. If slots from only one account is requested, an origin marker may also
 // be used to retrieve from there.
 func (p *Peer) RequestStorageRanges(id uint64, root common.Hash, accounts []common.Hash, origin, limit []byte, bytes int) error {
+	// SYSCOIN: A zero count would disable the independent list-count bound.
+	if len(accounts) == 0 {
+		return errBadRequest
+	}
 	if len(accounts) == 1 && origin != nil {
 		p.logger.Trace("Fetching range of large storage slots", "reqid", id, "root", root, "account", accounts[0], "origin", common.BytesToHash(origin), "limit", common.BytesToHash(limit), "bytes", common.StorageSize(bytes))
 	} else {
 		p.logger.Trace("Fetching ranges of small storage slots", "reqid", id, "root", root, "accounts", len(accounts), "first", accounts[0], "bytes", common.StorageSize(bytes))
 	}
 
-	p.tracker.Track(tracker.Request{
+	// SYSCOIN: Only send if the request has a matching response budget.
+	err := p.tracker.Track(tracker.Request{
 		ReqCode:  GetStorageRangesMsg,
 		RespCode: StorageRangesMsg,
+		MaxItems: len(accounts),
 		ID:       id,
-		Size:     2 * bytes,
+		Size:     2*min(bytes, softResponseLimit) + rangeResponseSlack,
 	})
+	if err != nil {
+		return err
+	}
 	return p2p.Send(p.rw, GetStorageRangesMsg, &GetStorageRangesPacket{
 		ID:       id,
 		Root:     root,

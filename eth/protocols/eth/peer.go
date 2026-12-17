@@ -76,6 +76,7 @@ type Peer struct {
 	txAnnounce  chan []common.Hash // Channel used to queue transaction announcement requests
 
 	tracker     *tracker.Tracker
+	skipWarning sync.Once      // SYSCOIN: report a bad header skip at most once per connection.
 	reqDispatch chan *request  // Dispatch channel to send requests and track then until fulfillment
 	reqCancel   chan *cancel   // Dispatch channel to cancel pending requests and untrack them
 	reqResend   chan *resend   // Dispatch channel to send follow-ups for still-pending requests

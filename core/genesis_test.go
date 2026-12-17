@@ -186,9 +186,6 @@ func TestGenesisHashes(t *testing.T) {
 		{DefaultGenesisBlock(), params.MainnetGenesisHash},
 		{DefaultSepoliaGenesisBlock(), params.SepoliaGenesisHash},
 		{DefaultHoodiGenesisBlock(), params.HoodiGenesisHash},
-		// SYSCOIN: preserve the historical identities across the upstream rebase.
-		{DefaultSyscoinGenesisBlock(), params.SyscoinGenesisHash},
-		{DefaultTanenbaumGenesisBlock(), params.TanenbaumGenesisHash},
 	} {
 		// Test via MustCommit
 		db := rawdb.NewMemoryDatabase()

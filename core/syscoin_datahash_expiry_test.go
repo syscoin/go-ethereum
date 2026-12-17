@@ -21,6 +21,9 @@ import (
 // version hashes. DATAHASH must see the same membership after a restart.
 func TestHeaderChainSyscoinDataHashExpiry(t *testing.T) {
 	genesis, engine := DefaultSyscoinGenesisBlock(), ethash.NewFaker()
+	config := *genesis.Config
+	config.RolluxBlock, config.NexusBlock = big.NewInt(0), big.NewInt(1)
+	genesis.Config = &config
 	db, _, _ := GenerateChainWithGenesis(genesis, engine, 0, nil)
 	defer db.Close()
 	open := func() *HeaderChain {
@@ -53,17 +56,34 @@ func TestHeaderChainSyscoinDataHashExpiry(t *testing.T) {
 	}
 
 	batch := hc.newSyscoinCacheBatch(db.NewBatch())
-	hc.WriteDataHashes(batch, start, []*common.Hash{&first})
-	hc.WriteDataHashes(batch, start+1, []*common.Hash{&second})
+	if err := rawdb.EnsureDataHashIndex(db, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := hc.WriteDataHashes(batch, start, []*common.Hash{&first}); err != nil {
+		t.Fatal(err)
+	}
+
 	check("uncommitted", hc, start, first, nil)
 	if err := batch.Write(); err != nil {
 		t.Fatal(err)
 	}
-	hc.WriteDataHashes(db, expiry-1, nil)
+
+	if err := hc.WriteDataHashes(db, start+1, []*common.Hash{&second}); err != nil {
+		t.Fatal(err)
+	}
+	for n := start + 2; n < expiry; n++ {
+		if err := hc.WriteDataHashes(db, n, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	check("last retained", hc, expiry, first, first[:])
 
 	batch.Reset()
-	hc.WriteDataHashes(batch, expiry, nil)
+
+	if err := hc.WriteDataHashes(batch, expiry, nil); err != nil {
+		t.Fatal(err)
+	}
 	check("prune pending", hc, expiry, first, first[:])
 	if err := batch.Write(); err != nil {
 		t.Fatal(err)
@@ -72,8 +92,30 @@ func TestHeaderChainSyscoinDataHashExpiry(t *testing.T) {
 	check("empty block restarted", open(), expiry+1, first, nil)
 	check("next retained", hc, expiry+1, second, second[:])
 
+	// SYSCOIN: the replacement executes against the restored parent window.
 	batch.Reset()
-	hc.WriteDataHashes(batch, expiry+1, []*common.Hash{&fresh})
+	if err := hc.TryDeleteDataHashes(batch, expiry); err != nil {
+		t.Fatal(err)
+	}
+	check("disconnect pending", hc, expiry+1, first, nil)
+	if err := batch.Write(); err != nil {
+		t.Fatal(err)
+	}
+	check("before replacement", hc, expiry, first, first[:])
+	if err := rawdb.EnsureDataHashIndex(db, expiry-1); err != nil {
+		t.Fatal(err)
+	}
+	check("rewound restart", open(), expiry, first, first[:])
+	if err := hc.WriteDataHashes(db, expiry, nil); err != nil {
+		t.Fatal(err)
+	}
+	check("replacement committed", hc, expiry+1, first, nil)
+
+	batch.Reset()
+
+	if err := hc.WriteDataHashes(batch, expiry+1, []*common.Hash{&fresh}); err != nil {
+		t.Fatal(err)
+	}
 	check("replacement pending", hc, expiry+1, fresh, nil)
 	if err := batch.Write(); err != nil {
 		t.Fatal(err)

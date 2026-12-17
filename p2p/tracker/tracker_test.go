@@ -81,3 +81,20 @@ func TestMetricsOnStop(t *testing.T) {
 		t.Fatalf("gauge2 value after stop: got %d, want 0", gauge2.Snapshot().Value())
 	}
 }
+
+// SYSCOIN: a storage response has independent encoded-byte and account limits.
+func TestSyscoinDualLimits(t *testing.T) {
+	tr := New(p2p.Cap{Name: "snap", Version: 1}, "test", time.Minute)
+	defer tr.Stop()
+	if err := tr.Track(Request{ID: 1, RespCode: 1, Size: 128, MaxItems: 2}); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []Response{{ID: 1, MsgCode: 1, Size: 1, Items: 3}, {ID: 1, MsgCode: 1, Size: 129, Items: 1}} {
+		if err := tr.Fulfil(r); err != ErrTooManyItems {
+			t.Fatalf("oversize %+v: %v", r, err)
+		}
+	}
+	if err := tr.Fulfil(Response{ID: 1, MsgCode: 1, Size: 128, Items: 2}); err != nil {
+		t.Fatal(err)
+	}
+}

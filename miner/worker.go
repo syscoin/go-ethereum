@@ -70,6 +70,7 @@ type environment struct {
 	gasPool  *core.GasPool  // available gas used to pack transactions
 	coinbase common.Address
 	evm      *vm.EVM
+	reads    *core.BlockBuildChainContext // SYSCOIN
 
 	header   *types.Header
 	txs      []*types.Transaction
@@ -148,7 +149,7 @@ type generateParams struct {
 }
 
 // SYSCOIN generates a sealing block based on the given parameters.
-func (miner *Miner) GenerateWorkSyscoin(coinbase common.Address, random common.Hash) *types.Block {
+func (miner *Miner) GenerateWorkSyscoin(coinbase common.Address, random common.Hash) (*types.Block, error) {
 	result := miner.generateWork(context.Background(), &generateParams{
 		timestamp:   uint64(time.Now().Unix()),
 		forceTime:   true,
@@ -158,7 +159,7 @@ func (miner *Miner) GenerateWorkSyscoin(coinbase common.Address, random common.H
 		beaconRoot:  nil,
 		noTxs:       false,
 	}, false)
-	return result.block
+	return result.block, result.err
 }
 
 // generateWork generates a sealing block based on the given parameters.
@@ -215,6 +216,8 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 			err := miner.fillTransactions(ctx, interrupt, work)
 			if errors.Is(err, errBlockInterruptedByTimeout) {
 				log.Warn("Block building is interrupted", "allowance", common.PrettyDuration(miner.config.Recommit))
+			} else if err != nil { // SYSCOIN: propagate metadata errors.
+				return &newPayloadResult{err: err}
 			}
 		}
 	}
@@ -237,6 +240,9 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 		if body.Withdrawals == nil {
 			body.Withdrawals = make([]*types.Withdrawal, 0)
 		}
+	}
+	if err := work.executionError(); err != nil { // SYSCOIN
+		return &newPayloadResult{err: err}
 	}
 
 	allLogs := make([]*types.Log, 0)
@@ -265,8 +271,8 @@ func (miner *Miner) generateWork(ctx context.Context, genParam *generateParams, 
 
 	// Check for db errors. If anything happened during the mining or IntermediateRoot, such as a
 	// weird flush or a trie node missing, we need to bail out and not create a block.
-	if dbErr := work.state.Error(); dbErr != nil {
-		return &newPayloadResult{err: fmt.Errorf("%w: %v", errStateReadFailure, dbErr)}
+	if err := work.executionError(); err != nil { // SYSCOIN
+		return &newPayloadResult{err: err}
 	}
 	// The receipts were made before the block hash was known (see applyTransaction).
 	hash := block.Hash()
@@ -408,8 +414,15 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 			return nil, err
 		}
 	}
+	// SYSCOIN: retain metadata failures across transaction reverts.
+	var chainContext core.ChainContext = miner.chain
+	var reads *core.BlockBuildChainContext
+	if miner.chainConfig.IsSyscoin(header.Number) {
+		reads = core.NewBlockBuildChainContext(miner.chain)
+		chainContext = reads
+	}
 	state.StartPrefetcher("miner", bundle)
-	evm := vm.NewEVM(core.NewEVMBlockContext(header, miner.chain, &coinbase), state, miner.chainConfig, vm.Config{})
+	evm := vm.NewEVM(core.NewEVMBlockContext(header, chainContext, &coinbase), state, miner.chainConfig, vm.Config{})
 	evm.SetJumpDestCache(miner.chain.JumpDestCache())
 	evm.SetPrecompileCache(miner.chain.PrecompileCache())
 
@@ -423,8 +436,20 @@ func (miner *Miner) makeEnv(parent *types.Header, header *types.Header, coinbase
 		header:   header,
 		bal:      bal.NewConstructionBlockAccessList(),
 		witness:  state.Witness(),
+		reads:    reads, // SYSCOIN
 		evm:      evm,
 	}, nil
+}
+
+// SYSCOIN: a local metadata read failure invalidates the whole template.
+func (env *environment) executionError() error {
+	if env.reads != nil && env.reads.Error() != nil {
+		return env.reads.Error()
+	}
+	if dbErr := env.state.Error(); dbErr != nil {
+		return fmt.Errorf("%w: %v", errStateReadFailure, dbErr)
+	}
+	return nil
 }
 
 func (miner *Miner) commitTransaction(ctx context.Context, env *environment, tx *types.Transaction) (err error) {
@@ -500,6 +525,10 @@ func (miner *Miner) applyTransaction(ctx context.Context, env *environment, tx *
 		env.revertedTxs = append(env.revertedTxs, tx.WithoutBlobTxSidecar())
 		env.revertedIdx = append(env.revertedIdx, uint32(env.tcount))
 		return nil, nil, err
+	}
+	// SYSCOIN: abort before committing a receipt derived from a failed read.
+	if failure := env.executionError(); failure != nil {
+		return nil, nil, failure
 	}
 	env.header.GasUsed = env.gasPool.Used()
 	return receipt, accessList, nil
@@ -608,6 +637,10 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 		env.state.SetTxContext(tx.Hash(), env.tcount, uint32(env.tcount+1))
 
 		err := miner.commitTransaction(ctx, env, tx)
+		// SYSCOIN: a reverted transaction can still encounter a read failure.
+		if failure := env.executionError(); failure != nil {
+			return failure
+		}
 		switch {
 		case errors.Is(err, core.ErrNonceTooLow):
 			// New head notification data race between the transaction pool and miner, shift
