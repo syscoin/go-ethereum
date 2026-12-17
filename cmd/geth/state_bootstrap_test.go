@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/cmd/utils"
@@ -539,7 +540,12 @@ func TestMaybeBootstrapStateRemovesDownloadedArchive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hash source archive: %v", err)
 	}
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			_, _ = w.Write([]byte("outdated snapshot"))
+			return
+		}
 		_, _ = w.Write(payload)
 	}))
 	defer server.Close()
@@ -573,10 +579,37 @@ func TestMaybeBootstrapStateRemovesDownloadedArchive(t *testing.T) {
 	}
 
 	ctx := cli.NewContext(cli.NewApp(), flagset, nil)
+	// SYSCOIN: a pre-existing archive belongs to the operator even on verification failure.
+	if err := os.WriteFile(downloadPath, []byte("local copy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := maybeBootstrapState(ctx, stack); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("local archive: %v", err)
+	}
+	if b, err := os.ReadFile(downloadPath); err != nil || string(b) != "local copy" || requests.Load() != 0 {
+		t.Fatalf("local copy changed or download attempted: %v", err)
+	}
+	if err := os.Remove(downloadPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// A stale mirror response must not shadow a repaired mirror on the next start.
+	if err := maybeBootstrapState(ctx, stack); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("stale response: %v", err)
+	}
+	if _, err := os.Stat(stack.ResolvePath("chaindata")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected state after bad response: %v", err)
+	}
+	if _, err := os.Stat(downloadPath); !os.IsNotExist(err) {
+		t.Errorf("unverified download retained across starts: %v", err)
+	}
 	if err := maybeBootstrapState(ctx, stack); err != nil {
 		t.Fatalf("maybeBootstrapState error: %v", err)
 	}
 
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("bootstrap fetched %d times, want 2", got)
+	}
 	if _, err := os.Stat(downloadPath); !os.IsNotExist(err) {
 		t.Fatalf("expected downloaded archive to be removed after install, stat err=%v", err)
 	}

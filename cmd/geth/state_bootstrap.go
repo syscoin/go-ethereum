@@ -131,6 +131,9 @@ func maybeBootstrapState(ctx *cli.Context, stack *node.Node) error {
 	if effectiveSHA256 != "" {
 		writeStateBootstrapStatus(statusPath, "verifying")
 		if err := verifyArchiveSHA256(archivePath, effectiveSHA256); err != nil {
+			// SYSCOIN: a rejected download would mask a corrected mirror on restart.
+			// Preserve files that were already present when this attempt started.
+			cleanupDownloadedBootstrapArchive(archivePath, downloadedArchive)
 			return err
 		}
 	}
@@ -355,7 +358,7 @@ func cleanupDownloadedBootstrapArchive(archivePath string, downloaded bool) {
 		}
 		return
 	}
-	log.Info("Removed downloaded state bootstrap archive after install", "archive", archivePath)
+	log.Info("Removed downloaded state bootstrap archive", "archive", archivePath)
 }
 
 func verifyArchiveSHA256(archivePath, expected string) error {
