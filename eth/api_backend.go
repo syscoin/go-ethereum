@@ -94,6 +94,12 @@ func (b *EthAPIBackend) ReadSYSHash(ctx context.Context, number rpc.BlockNumber)
 func (b *EthAPIBackend) BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error) {
 	return b.eth.blockchain.BTCCheckpointIndex(hash), nil
 }
+
+// SYSCOIN: reject a stale selection rather than reading a different branch.
+func (b *EthAPIBackend) ReadBTCCheckpointLastIndexAt(ctx context.Context, number uint64, block common.Hash) (uint64, error) {
+	return b.eth.blockchain.BTCCheckpointLimit(ctx, number, block)
+}
+
 func (b *EthAPIBackend) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error) {
 	return b.eth.blockchain.ReadBTCCheckpointLastIndex(), nil
 }
@@ -352,7 +358,7 @@ func (b *EthAPIBackend) GetEVM(ctx context.Context, state *state.StateDB, header
 	if blockCtx != nil {
 		context = *blockCtx
 	} else {
-		context = core.NewEVMBlockContext(header, b.eth.BlockChain(), nil)
+		context = core.NewEVMBlockContext(header, ethapi.NewChainContext(ctx, b), nil)
 	}
 	return vm.NewEVM(context, state, b.ChainConfig(), *vmConfig)
 }

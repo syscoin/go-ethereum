@@ -277,6 +277,7 @@ func (b *gasBudget) consume(amount uint64) error {
 // simulator is a stateful object that simulates a series of blocks.
 // it is not safe for concurrent use.
 type simulator struct {
+	selector       rpc.BlockNumberOrHash // SYSCOIN: pending base state precedes its Core pairing.
 	b              Backend
 	state          *state.StateDB
 	base           *types.Header
@@ -703,11 +704,12 @@ func (sim *simulator) makeHeaders(blocks []simBlock) ([]*types.Header, error) {
 }
 
 func (sim *simulator) newSimulatedChainContext(ctx context.Context, headers []*types.Header) *ChainContext {
-	return NewChainContext(ctx, &simBackend{
+	// SYSCOIN: every synthetic block sees the same checkpoints as the selected base.
+	return callChainContext(ctx, &simBackend{
 		base:    sim.base,
 		b:       sim.b,
 		headers: headers,
-	})
+	}, sim.selector, sim.base)
 }
 
 type simBackend struct {
@@ -749,6 +751,9 @@ func (b *simBackend) BTCCheckpointIndex(ctx context.Context, hash common.Hash) (
 }
 func (b *simBackend) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error) {
 	return b.b.ReadBTCCheckpointLastIndex(ctx)
+}
+func (b *simBackend) ReadBTCCheckpointLastIndexAt(ctx context.Context, number uint64, block common.Hash) (uint64, error) {
+	return readBTCCheckpointLastIndexAt(ctx, b.b, number, block)
 }
 func (b *simBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error) {
 	return b.b.ReadBTCCheckpointHashByIndex(ctx, idx)

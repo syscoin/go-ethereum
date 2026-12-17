@@ -74,7 +74,7 @@ type HeaderChain struct {
 	SYSHashCache            *lru.Cache[uint64, []byte]      // Cache for SYS hash
 	BTCCheckpointIndexCache *lru.Cache[common.Hash, uint64] // Cache for BTC hash -> checkpoint index
 	BTCCheckpointLastIndex  atomic.Uint64
-	DataHashCache           *lru.Cache[common.Hash, []byte] // Cache for Data availability
+	btcHistory              btcCheckpointHistory
 	NEVMAddressCache        *lru.Cache[common.Address, []byte]
 
 	procInterrupt func() bool
@@ -139,7 +139,6 @@ func NewHeaderChain(chainDb ethdb.Database, config *params.ChainConfig, engine c
 		// SYSCOIN
 		SYSHashCache:            lru.NewCache[uint64, []byte](SYSBlockCacheLimit),
 		BTCCheckpointIndexCache: lru.NewCache[common.Hash, uint64](SYSBlockCacheLimit),
-		DataHashCache:           lru.NewCache[common.Hash, []byte](SYSBlockCacheLimit),
 		NEVMAddressCache:        lru.NewCache[common.Address, []byte](NEVMAddressCacheLimit),
 		procInterrupt:           procInterrupt,
 		engine:                  engine,
@@ -682,17 +681,9 @@ func (hc *HeaderChain) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
 	return rawdb.ReadBTCCheckpointHashByIndex(hc.chainDb, idx)
 }
 func (hc *HeaderChain) ReadDataHash(hash common.Hash) []byte {
-	// Should exist in cache because we store in LRU upon creating block and delete upon disconnecting we should only store latest 50k blocks (limits to querying in opcode)
-	if hc.DataHashCache.Contains(hash) {
-		return hash.Bytes()
-	}
-	// sanity in case it doesn't exist in LRU cache
-	dataHash := rawdb.ReadDataHash(hc.chainDb, hash)
-	if len(dataHash) == 0 {
-		return []byte{}
-	}
-	hc.DataHashCache.Add(hash, []byte{0})
-	return hash.Bytes()
+	// SYSCOIN: DATAHASH must follow committed membership. A cached hit can
+	// outlive pruning even on a block that adds no new hashes.
+	return rawdb.ReadDataHash(hc.chainDb, hash)
 }
 
 func (hc *HeaderChain) WriteSYSHash(db ethdb.KeyValueWriter, sysBlockhash string, n uint64) {
@@ -735,6 +726,7 @@ func (hc *HeaderChain) WriteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64, btc
 		rawdb.WriteBTCCheckpointHashByIndex(batch, idx, btcHash)
 		rawdb.WriteBTCCheckpointIndexByHash(batch, btcHash, idx)
 		rawdb.WriteBTCCheckpointIndexByBlockNumber(batch, n, idx)
+		hc.btcHistory.publish(batch, n, idx)
 		batch.pendingIndexByHash[btcHash] = idx
 		return
 	}
@@ -750,43 +742,15 @@ func (hc *HeaderChain) WriteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64, btc
 	rawdb.WriteBTCCheckpointHashByIndex(db, idx, btcHash)
 	rawdb.WriteBTCCheckpointIndexByHash(db, btcHash, idx)
 	rawdb.WriteBTCCheckpointIndexByBlockNumber(db, n, idx)
+	hc.btcHistory.publish(db, n, idx)
 	hc.BTCCheckpointIndexCache.Add(btcHash, idx)
 }
 func (hc *HeaderChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash) {
+	// SYSCOIN: rawdb also expires the oldest retained block on empty writes.
 	rawdb.WriteDataHashes(db, hc.chainDb, n, dataHashes)
-	if batch, ok := db.(*syscoinCacheBatch); ok {
-		hashes := make([]common.Hash, 0, len(dataHashes))
-		for _, dataHash := range dataHashes {
-			hashes = append(hashes, *dataHash)
-		}
-		batch.addPostCommit(func() {
-			for _, dataHash := range hashes {
-				hc.DataHashCache.Add(dataHash, []byte{0})
-			}
-		})
-		return
-	}
-	for _, dataHash := range dataHashes {
-		hc.DataHashCache.Add(*dataHash, []byte{0})
-	}
 }
 func (hc *HeaderChain) DeleteDataHashes(db ethdb.KeyValueWriter, n uint64) {
-	dataHashes := rawdb.DeleteDataHashes(db, hc.chainDb, n)
-	if batch, ok := db.(*syscoinCacheBatch); ok {
-		hashes := make([]common.Hash, 0, len(dataHashes))
-		for _, dataHash := range dataHashes {
-			hashes = append(hashes, *dataHash)
-		}
-		batch.addPostCommit(func() {
-			for _, dataHash := range hashes {
-				hc.DataHashCache.Remove(dataHash)
-			}
-		})
-		return
-	}
-	for _, dataHash := range dataHashes {
-		hc.DataHashCache.Remove(*dataHash)
-	}
+	rawdb.DeleteDataHashes(db, hc.chainDb, n)
 }
 func (hc *HeaderChain) DeleteSYSHash(db ethdb.KeyValueWriter, n uint64) {
 	rawdb.DeleteSYSHash(db, n)
@@ -810,6 +774,7 @@ func (hc *HeaderChain) DeleteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64) {
 	// b2i exists only for carrier blocks that wrote checkpoint metadata, so
 	// mapping cleanup below applies only to those blocks.
 	rawdb.DeleteBTCCheckpointIndexByBlockNumber(db, n)
+	hc.btcHistory.publish(db, n, 0)
 	hashBytes := rawdb.ReadBTCCheckpointHashByIndex(hc.chainDb, idx)
 	btcHash := common.BytesToHash(hashBytes)
 	rawdb.DeleteBTCCheckpointHashByIndex(db, idx)
@@ -1003,7 +968,6 @@ func (hc *HeaderChain) setHead(headBlock uint64, headTime uint64, updateFn Updat
 	// SYSCOIN
 	hc.SYSHashCache.Purge()
 	hc.BTCCheckpointIndexCache.Purge()
-	hc.DataHashCache.Purge()
 }
 
 // SetGenesis sets a new genesis block header for the chain

@@ -3,9 +3,8 @@ name: i386 linux tests
 on:
   push:
     branches: [ master ]
+  # SYSCOIN: dependent PRs also need checks before they target master.
   pull_request:
-    # SYSCOIN: Check both the upstream port and its dependent NEVM changes.
-    branches: [ master, codex/upstream-geth-v1.17.11, codex/nevm-port-v1.17.11 ]
   workflow_dispatch:
     inputs:
       hosted_runner:
@@ -61,7 +60,8 @@ jobs:
           go-version: 1.27.4
           cache: false
       - name: Run tests
-        run: go test -short ./...
+        # SYSCOIN: pure-Go cell proof generation can exceed ten minutes on 386.
+        run: go test -short -timeout=30m ./...
         env:
           GOOS: linux
           GOARCH: 386

@@ -109,7 +109,7 @@ func NewAPI(backend Backend) *API {
 // chainContext constructs the context reader which is used by the evm for reading
 // the necessary chain context.
 func (api *API) chainContext(ctx context.Context) core.ChainContext {
-	return ethapi.NewChainContext(ctx, api.backend)
+	return ethapi.NewReplayChainContext(ctx, api.backend)
 }
 
 // SYSCOIN
@@ -966,7 +966,15 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 	defer release()
 
 	h := block.Header()
-	blockContext := core.NewEVMBlockContext(h, api.chainContext(ctx), nil)
+	// SYSCOIN: a plain trace call uses post-block state. A transaction
+	// prefix runs before the block publishes its BTC checkpoint.
+	var chain core.ChainContext
+	if config == nil || config.TxIndex == nil {
+		chain = ethapi.NewChainContext(ctx, api.backend)
+	} else {
+		chain = api.chainContext(ctx)
+	}
+	blockContext := core.NewEVMBlockContext(h, chain, nil)
 
 	// Apply the customization rules if required.
 	if config != nil {
@@ -978,8 +986,11 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 			// --
 			// Modify the parent hash and number so that downstream, blockContext's
 			// GetHash function can correctly return n.
-			h.ParentHash = h.Hash()
-			h.Number.Add(h.Number, big.NewInt(1))
+			// SYSCOIN: only BLOCKHASH should see the synthetic child.
+			child := block.Header()
+			child.ParentHash = h.Hash()
+			child.Number.Add(child.Number, big.NewInt(1))
+			blockContext.GetHash = core.GetHashFn(child, chain)
 		}
 		if err := config.BlockOverrides.Apply(&blockContext); err != nil {
 			return nil, err

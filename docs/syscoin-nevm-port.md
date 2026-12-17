@@ -32,17 +32,15 @@ process memory.
 
 ## Checking an independent replay
 
-On a fresh test directory, pass both options through Core.
+To replay without downloading a bootstrap archive, start Core with a fresh
+test directory and pass `-gethcommandline=--syscoin.statebootstrap.disable`.
 
-```text
--gethcommandline=--syscoin.statebootstrap.disable
--gethcommandline=--syncmode=full
-```
-
-The first option bypasses the state download. The second selects execution
-from the paired block stream. Neither changes Core pruning policy. Default
-state retention is sufficient for recent checkpoints. A bootstrap snapshot
-does not require retaining every historical EVM state.
+Sysgeth defaults to `--syncmode=snap` on an empty database. Both this mode
+and the optional `-gethcommandline=--syncmode=full` use Core for NEVM block
+delivery. Sysgeth disables independent block downloads from Ethereum peers.
+Once the database has an executed head and its state, the downloader can
+select full mode on restart. Neither option changes Core pruning. Default
+state retention is sufficient for recent checkpoints.
 
 After sync, check that Core reports the engine online. Compare its NEVM
 height and block hash with the managed engine over IPC. The first NEVM block
