@@ -29,7 +29,7 @@ Available commands are:
 	check_baddeps  -- verifies that certain dependencies are avoided
 
 	install    [ -arch architecture ] [ -cc compiler ] [ packages... ] -- builds packages and executables
-	test       [ -coverage ] [ packages... ]                           -- runs the tests
+	test       [ -coverage ] [ -eest ] [ packages... ]                 -- runs the tests
 
 	keeper     [ -dlgo ]
 	keeper-archive [ -signer key-envvar ] [ -signify key-envvar ] [ -upload dest ]
@@ -422,6 +422,8 @@ func doTest(cmdline []string) {
 		verbose  = flag.Bool("v", false, "Whether to log verbosely")
 		race     = flag.Bool("race", false, "Execute the race detector")
 		short    = flag.Bool("short", false, "Pass the 'short'-flag to go test")
+		// SYSCOIN: Keep Ethereum execution fixtures opt-in on the NEVM fork.
+		eest     = flag.Bool("eest", false, "Download and run execution-spec-tests fixtures (EEST)")
 		cachedir = flag.String("cachedir", "./build/cache", "directory for caching downloads")
 		threads  = flag.Int("p", 1, "Number of CPU threads to use for testing")
 	)
@@ -430,8 +432,10 @@ func doTest(cmdline []string) {
 	// Load checksums file (needed for both spec tests and dlgo)
 	csdb := download.MustLoadChecksums("build/checksums.txt")
 
-	// Get test fixtures.
-	if !*short {
+	// SYSCOIN: The extra precompiles and consensus rules differ from the
+	// Ethereum fixture suite. Only fetch it when the caller opts in.
+	enableEEST := *eest || os.Getenv("GETH_EEST") == "1"
+	if enableEEST {
 		downloadSpecTestFixtures(csdb, *cachedir)
 	}
 
@@ -446,11 +450,8 @@ func doTest(cmdline []string) {
 	// CI needs a bit more time for the statetests (default 45m).
 	gotest.Args = append(gotest.Args, "-timeout=45m")
 
-	// Enable CKZG backend in CI.
-	gotest.Args = append(gotest.Args, "-tags=ckzg")
-
-	// Enable integration-tests
-	gotest.Args = append(gotest.Args, "-tags=integrationtests")
+	// SYSCOIN: Repeating -tags would drop the CKZG backend from integration tests.
+	gotest.Args = append(gotest.Args, "-tags=ckzg,integrationtests")
 
 	// Test a single package at a time. CI builders are slow
 	// and some tests run into timeouts under load.
@@ -466,6 +467,10 @@ func doTest(cmdline []string) {
 	}
 	if *short {
 		gotest.Args = append(gotest.Args, "-short")
+	}
+	// SYSCOIN: Match the fixture gate used by the test packages.
+	if enableEEST {
+		gotest.Env = append(gotest.Env, "GETH_EEST=1")
 	}
 
 	packages := flag.CommandLine.Args()

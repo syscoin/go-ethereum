@@ -87,6 +87,26 @@ func (b *EthAPIBackend) SetHead(number uint64) error {
 	return b.eth.blockchain.SetHead(number)
 }
 
+// SYSCOIN
+func (b *EthAPIBackend) ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error) {
+	return b.eth.blockchain.ReadSYSHash(uint64(number)), nil
+}
+func (b *EthAPIBackend) BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error) {
+	return b.eth.blockchain.BTCCheckpointIndex(hash), nil
+}
+func (b *EthAPIBackend) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error) {
+	return b.eth.blockchain.ReadBTCCheckpointLastIndex(), nil
+}
+func (b *EthAPIBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error) {
+	return b.eth.blockchain.ReadBTCCheckpointHashByIndex(idx), nil
+}
+func (b *EthAPIBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
+	return b.eth.blockchain.ReadDataHash(hash), nil
+}
+func (b *EthAPIBackend) GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error) {
+	return b.eth.blockchain.GetNEVMAddress(address), nil
+}
+
 func (b *EthAPIBackend) HeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {
 	// Pending block is only known by the miner
 	if number == rpc.PendingBlockNumber {
@@ -457,11 +477,44 @@ func (b *EthAPIBackend) SyncProgress(ctx context.Context) ethereum.SyncProgress 
 }
 
 func (b *EthAPIBackend) SuggestGasTipCap(ctx context.Context) (*big.Int, error) {
-	return b.gpo.SuggestTipCap(ctx)
+	// SYSCOIN: keep RPC fee suggestions aligned with the local NEVM miner policy.
+	tip, err := b.gpo.SuggestTipCap(ctx)
+	if err != nil {
+		return nil, err
+	}
+	minTip := b.MinerGasTipFloor()
+	if tip.Cmp(minTip) < 0 {
+		return minTip, nil
+	}
+	return tip, nil
+}
+
+func (b *EthAPIBackend) MinerGasTipFloor() *big.Int {
+	// SYSCOIN: this is the local NEVM miner tip floor used by tx selection.
+	b.eth.lock.RLock()
+	defer b.eth.lock.RUnlock()
+	return new(big.Int).Set(b.eth.gasPrice)
 }
 
 func (b *EthAPIBackend) FeeHistory(ctx context.Context, blockCount uint64, lastBlock rpc.BlockNumber, rewardPercentiles []float64) (firstBlock *big.Int, reward [][]*big.Int, baseFee []*big.Int, gasUsedRatio []float64, baseFeePerBlobGas []*big.Int, blobGasUsedRatio []float64, err error) {
-	return b.gpo.FeeHistory(ctx, blockCount, lastBlock, rewardPercentiles)
+	// SYSCOIN: keep feeHistory rewards aligned with the local NEVM miner policy.
+	firstBlock, reward, baseFee, gasUsedRatio, baseFeePerBlobGas, blobGasUsedRatio, err = b.gpo.FeeHistory(ctx, blockCount, lastBlock, rewardPercentiles)
+	if err != nil || reward == nil {
+		return firstBlock, reward, baseFee, gasUsedRatio, baseFeePerBlobGas, blobGasUsedRatio, err
+	}
+	minTip := b.MinerGasTipFloor()
+	flooredReward := make([][]*big.Int, len(reward))
+	for i, tips := range reward {
+		flooredReward[i] = make([]*big.Int, len(tips))
+		for j, tip := range tips {
+			if tip == nil || tip.Cmp(minTip) < 0 {
+				flooredReward[i][j] = new(big.Int).Set(minTip)
+			} else {
+				flooredReward[i][j] = new(big.Int).Set(tip)
+			}
+		}
+	}
+	return firstBlock, flooredReward, baseFee, gasUsedRatio, baseFeePerBlobGas, blobGasUsedRatio, nil
 }
 
 func (b *EthAPIBackend) BaseFee(ctx context.Context) *big.Int {

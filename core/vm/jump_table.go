@@ -70,6 +70,41 @@ var (
 	bogotaInstructionSet           = newBogotaInstructionSet()
 )
 
+// SYSCOIN: keep NEVM-only operations out of the shared Ethereum tables.
+var (
+	syscoinShanghaiInstructionSet = newSyscoinShanghaiInstructionSet()
+	libertyInstructionSet         = newLibertyInstructionSet()
+)
+
+func withSYSBlockhash(table JumpTable) JumpTable {
+	table[SYSBLOCKHASH] = &operation{
+		execute:     opSYSBlockhash,
+		constantGas: GasExtStep,
+		minStack:    minStack(1, 1),
+		maxStack:    maxStack(1, 1),
+	}
+	return table
+}
+
+// SYSCOIN: NEVM Shanghai preserves London's DIFFICULTY at 0x44.
+func newSyscoinShanghaiInstructionSet() JumpTable {
+	instructionSet := withSYSBlockhash(newLondonInstructionSet())
+	enable3855(&instructionSet) // PUSH0 instruction
+	enable3860(&instructionSet) // Limit and meter initcode
+
+	return validate(instructionSet)
+}
+
+func newLibertyInstructionSet() JumpTable {
+	// SYSCOIN: enable MCOPY and transient storage opcodes at Liberty without
+	// enabling the full Cancun instruction set (e.g. blob opcodes/signer paths).
+	instructionSet := newSyscoinShanghaiInstructionSet()
+	enable1153(&instructionSet) // EIP-1153 "Transient Storage"
+	enable5656(&instructionSet) // EIP-5656 (MCOPY opcode)
+	enable6780(&instructionSet) // EIP-6780 SELFDESTRUCT only in same transaction
+	return validate(instructionSet)
+}
+
 // JumpTable contains the EVM opcodes supported at a given fork.
 type JumpTable [256]*operation
 

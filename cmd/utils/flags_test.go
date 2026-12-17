@@ -22,7 +22,11 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/eth"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
+	"github.com/ethereum/go-ethereum/node"
 	"github.com/urfave/cli/v2"
 )
 
@@ -79,6 +83,10 @@ func TestIsNetworkPresetUsesFlagValue(t *testing.T) {
 		args []string
 		want bool
 	}{
+		// SYSCOIN: Explicit false must not select a network preset.
+		{name: "syscoin", args: []string{"--syscoin"}, want: true},
+		{name: "tanenbaum", args: []string{"--tanenbaum"}, want: true},
+		{name: "not tanenbaum", args: []string{"--tanenbaum=false"}, want: false},
 		{
 			name: "unset",
 			want: false,
@@ -168,4 +176,65 @@ func newTestContext(t *testing.T, args []string, flags ...cli.Flag) *cli.Context
 		t.Fatal(err)
 	}
 	return cli.NewContext(nil, set, nil)
+}
+
+// SYSCOIN: Core requests real templates separately from pending RPC previews.
+func TestSyscoinMinerFeeRecipientFlags(t *testing.T) {
+	producer, preview := common.HexToAddress("0x1234"), common.HexToAddress("0xabcd")
+	var zero common.Address
+	for _, tc := range []struct {
+		name              string
+		args              []string
+		template, pending common.Address
+	}{
+		{"defaults", nil, zero, zero},
+		{"etherbase", []string{"--miner.etherbase", producer.Hex()}, producer, zero},
+		{"pending", []string{"--miner.pending.feeRecipient", preview.Hex()}, zero, preview},
+		{"forwarded", []string{"--miner.pendingfeerecipient=" + preview.Hex()}, zero, preview},
+		{"pending-first", []string{"--miner.pending.feeRecipient", preview.Hex(), "--miner.etherbase=" + producer.Hex()}, producer, preview},
+		{"etherbase-first", []string{"--miner.etherbase", producer.Hex(), "--miner.pendingfeerecipient", preview.Hex()}, producer, preview},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := ethconfig.Defaults
+			app := cli.NewApp()
+			app.Flags = []cli.Flag{MinerEtherbaseFlag, MinerPendingFeeRecipientFlag}
+			app.Action = func(ctx *cli.Context) error {
+				setEtherbase(ctx, &cfg)
+				return nil
+			}
+			if err := app.Run(append([]string{"geth"}, tc.args...)); err != nil {
+				t.Fatal(err)
+			}
+			stack, err := node.New(&node.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stack.Close()
+			cfg.Genesis, cfg.SyncMode = core.DefaultSyscoinGenesisBlock(), ethconfig.FullSync
+			cfg.TxPool.NoLocals, cfg.LogNoHistory = true, true
+			cfg.TxPool.Journal, cfg.BlobPool.Datadir = "", ""
+			cfg.NEVMPubEP = "inproc://" + tc.name
+			backend, err := eth.New(stack, &cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := stack.Start(); err != nil {
+				t.Fatal(err)
+			}
+			block := backend.CreateBlock()
+			if block == nil {
+				t.Fatal("no NEVM block template")
+			}
+			if block.Coinbase() != tc.template {
+				t.Errorf("template coinbase = %s, want %s", block.Coinbase(), tc.template)
+			}
+			pending, _, _ := backend.Miner().Pending()
+			if pending == nil {
+				t.Fatal("no pending block")
+			}
+			if pending.Coinbase() != tc.pending {
+				t.Errorf("pending coinbase = %s, want %s", pending.Coinbase(), tc.pending)
+			}
+		})
+	}
 }

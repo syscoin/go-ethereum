@@ -21,6 +21,9 @@ import (
 	"bytes"
 	"encoding/binary"
 
+	// SYSCOIN
+	"math/big"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/metrics"
@@ -120,6 +123,15 @@ var (
 	SnapshotStoragePrefix = []byte("o") // SnapshotStoragePrefix + account hash + storage hash -> storage trie value
 	CodePrefix            = []byte("c") // CodePrefix + code hash -> account code
 	skeletonHeaderPrefix  = []byte("S") // skeletonHeaderPrefix + num (uint64 big endian) -> header
+
+	// SYSCOIN
+	blockNumToSysKeyPrefix             = []byte("z")           // blockNumToSysKeyPrefix + block number -> SYS block hash
+	btcCheckpointLastKey               = []byte("btcchk-last") // stores last BTC checkpoint index (uint64 big endian)
+	btcCheckpointH2IPrefix             = []byte("btcchk-h2i-") // btcCheckpointH2IPrefix + 32B btc hash -> checkpoint index (uint64 big endian)
+	btcCheckpointI2HPrefix             = []byte("btcchk-i2h-") // btcCheckpointI2HPrefix + decimal index -> 32B btc hash
+	blockNumToBtcCheckpointIndexPrefix = []byte("btcchk-b2i-") // blockNumToBtcCheckpointIndexPrefix + decimal block number -> checkpoint index (uint64 big endian)
+	dataHashesKeyPrefix                = []byte("y")           // dataHashesKeyPrefix + block number -> versioned hashes
+	dataHashKeyPrefix                  = []byte("w")           // dataHashKeyPrefix + versioned hash -> versioned hash
 
 	// Path-based storage scheme of merkle patricia trie.
 	TrieNodeAccountPrefix = []byte("A") // TrieNodeAccountPrefix + hexPath -> trie node
@@ -354,6 +366,34 @@ func ResolveStorageTrieNode(key []byte) (bool, common.Hash, []byte) {
 func IsStorageTrieNode(key []byte) bool {
 	ok, _, _ := ResolveStorageTrieNode(key)
 	return ok
+}
+
+// SYSCOIN
+// blockNumToSysKey = blockNumToSysKeyPrefix + blocknumber
+func blockNumToSysKey(n uint64) []byte {
+	return append(blockNumToSysKeyPrefix, []byte(new(big.Int).SetUint64(n).String())...)
+}
+
+// SYSCOIN
+func btcCheckpointH2IKey(btcHash common.Hash) []byte {
+	return append(btcCheckpointH2IPrefix, btcHash.Bytes()...)
+}
+func btcCheckpointI2HKey(idx uint64) []byte {
+	return append(btcCheckpointI2HPrefix, []byte(new(big.Int).SetUint64(idx).String())...)
+}
+func blockNumToBtcCheckpointIndexKey(n uint64) []byte {
+	return append(blockNumToBtcCheckpointIndexPrefix, []byte(new(big.Int).SetUint64(n).String())...)
+}
+
+// nevmAddressKey generates the key for storing NEVM addresses
+func nevmAddressKey(addr common.Address) []byte {
+	return append([]byte("nevm-address-"), addr.Bytes()...)
+}
+func dataHashesKey(n uint64) []byte {
+	return append(dataHashesKeyPrefix, []byte(new(big.Int).SetUint64(n).String())...)
+}
+func dataHashKey(hash common.Hash) []byte {
+	return append(dataHashKeyPrefix, hash.Bytes()...)
 }
 
 // filterMapRowKey = filterMapRowPrefix + mapRowIndex (uint64 big endian)

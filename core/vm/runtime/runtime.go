@@ -52,6 +52,11 @@ type Config struct {
 
 	State     *state.StateDB
 	GetHashFn func(n uint64) common.Hash
+
+	// SYSCOIN: allow runtime callers to supply Core-specific metadata.
+	ReadSYSHashFn    func(n uint64) []byte
+	ReadDataHashFn   func(hash common.Hash) []byte
+	GetNEVMAddressFn func(address common.Address) []byte
 }
 
 // sets defaults on the config
@@ -101,6 +106,22 @@ func setDefaults(cfg *Config) {
 	if cfg.GetHashFn == nil {
 		cfg.GetHashFn = func(n uint64) common.Hash {
 			return common.BytesToHash(crypto.Keccak256([]byte(new(big.Int).SetUint64(n).String())))
+		}
+	}
+	// SYSCOIN: use deterministic local stand-ins when run outside a chain.
+	if cfg.ReadSYSHashFn == nil {
+		cfg.ReadSYSHashFn = func(n uint64) []byte {
+			return []byte(new(big.Int).SetUint64(n).String())
+		}
+	}
+	if cfg.ReadDataHashFn == nil {
+		cfg.ReadDataHashFn = func(hash common.Hash) []byte {
+			return hash.Bytes()
+		}
+	}
+	if cfg.GetNEVMAddressFn == nil {
+		cfg.GetNEVMAddressFn = func(address common.Address) []byte {
+			return address.Bytes()
 		}
 	}
 	if cfg.BaseFee == nil {

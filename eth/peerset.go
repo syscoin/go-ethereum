@@ -234,3 +234,21 @@ func (ps *peerSet) close() {
 	}
 	ps.closed = true
 }
+
+// SYSCOIN
+func (ps *peerSet) SetOpen() {
+	ps.lock.Lock()
+	defer ps.lock.Unlock()
+
+	ps.closed = false
+}
+func (ps *peerSet) SetClosed() {
+	ps.lock.Lock()
+	defer ps.lock.Unlock()
+
+	for _, p := range ps.peers {
+		p.Disconnect(p2p.DiscQuitting)
+	}
+
+	ps.closed = true
+}

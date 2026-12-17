@@ -68,7 +68,8 @@ func (p *StateProcessor) chainConfig() *params.ChainConfig {
 // transactions failed to execute due to insufficient gas it will return an error.
 func (p *StateProcessor) Process(ctx context.Context, block *types.Block, statedb *state.StateDB, jumpDestCache vm.JumpDestCache, precompileCache *vm.PrecompileCache, cfg vm.Config, execIndex *atomic.Int64, stats *ProcessStats) (*ProcessResult, error) {
 	reason := sequentialExecutionReason(block, p.chainConfig(), statedb.Witness() != nil, cfg.Tracer != nil, cfg.DisableParallelExecution)
-	if reason == nil {
+	// SYSCOIN: NEVM fork mutations run on canonical state before processing transactions.
+	if reason == nil && !p.chainConfig().IsSyscoin(block.Number()) {
 		log.Debug("Executing block", "number", block.NumberU64(), "hash", block.Hash(), "path", "parallel")
 		return p.processParallel(ctx, block, statedb, jumpDestCache, precompileCache, cfg, stats)
 	}
@@ -114,6 +115,10 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	}
 	if precompileCache != nil {
 		evm.SetPrecompileCache(precompileCache)
+	}
+	// SYSCOIN: apply Nexus and the vault cutover once, including on empty blocks.
+	if config.IsSyscoin(blockNumber) {
+		misc.ApplyBlockHardForks(config, blockNumber, statedb)
 	}
 	// Run the pre-execution system calls
 	blockAccessList.Merge(PreExecution(ctx, block.BeaconRoot(), parent, config, evm, block.Number(), block.Time()))
@@ -175,6 +180,10 @@ func PreExecution(ctx context.Context, beaconRoot *common.Hash, parent *types.He
 	_, _, spanEnd := telemetry.StartSpan(ctx, "core.preExecution")
 	defer spanEnd(nil)
 
+	// SYSCOIN: NEVM has no beacon roots or Ethereum system calls.
+	if config.IsSyscoin(number) {
+		return nil
+	}
 	var blockAccessList *bal.ConstructionBlockAccessList
 	if config.IsAmsterdam(number, time) {
 		blockAccessList = bal.NewConstructionBlockAccessList()
@@ -201,6 +210,10 @@ func PostExecution(ctx context.Context, config *params.ChainConfig, number *big.
 	_, _, spanEnd := telemetry.StartSpan(ctx, "core.postExecution")
 	defer spanEnd(&err)
 
+	// SYSCOIN: NEVM has no withdrawals or Prague request commitments.
+	if config.IsSyscoin(number) {
+		return nil, nil, nil
+	}
 	if config.IsAmsterdam(number, time) {
 		blockAccessList = bal.NewConstructionBlockAccessList()
 	}

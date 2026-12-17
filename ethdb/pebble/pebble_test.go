@@ -232,3 +232,26 @@ func TestPebbleLogDataV2(t *testing.T) {
 		t.Fatal("Unknown database entry")
 	}
 }
+
+// SYSCOIN: The NEVM network fixture inherits the 2048 MiB database default.
+// Its byte count is one larger than the largest signed 32-bit integer.
+func TestNEVMDefaultCache(t *testing.T) {
+	t.Run("v1", func(t *testing.T) {
+		db, err := NewV1(t.TempDir(), 2048, 16, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("v2", func(t *testing.T) {
+		db, err := New(t.TempDir(), 2048, 16, "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

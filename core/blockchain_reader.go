@@ -17,6 +17,7 @@
 package core
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/big"
@@ -29,6 +30,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -47,6 +49,30 @@ func (bc *BlockChain) CurrentBlock() *types.Header {
 	return bc.currentBlock.Load()
 }
 
+// SYSCOIN: CurrentSyscoinPair returns one chain-mutex-consistent NEVM
+// height/Syscoin hash pair. Reading these separately can combine equal-height
+// reorg branches.
+func (bc *BlockChain) CurrentSyscoinPair() (uint64, []byte, bool) {
+	if !bc.chainmu.TryLock() {
+		return 0, nil, false
+	}
+	defer bc.chainmu.Unlock()
+
+	head := bc.currentBlock.Load()
+	if head == nil {
+		return 0, nil, false
+	}
+	number := head.Number.Uint64()
+	if number == 0 {
+		return 0, nil, true
+	}
+	sysHash := bc.hc.ReadSYSHash(number)
+	if len(sysHash) != common.HashLength {
+		return number, nil, false
+	}
+	return number, bytes.Clone(sysHash), true
+}
+
 // CurrentSnapBlock retrieves the current snap-sync head block of the canonical
 // chain. The block is retrieved from the blockchain's internal cache.
 func (bc *BlockChain) CurrentSnapBlock() *types.Header {
@@ -56,12 +82,38 @@ func (bc *BlockChain) CurrentSnapBlock() *types.Header {
 // CurrentFinalBlock retrieves the current finalized block of the canonical
 // chain. The block is retrieved from the blockchain's internal cache.
 func (bc *BlockChain) CurrentFinalBlock() *types.Header {
+	// SYSCOIN
+	if bc.Config().SyscoinBlock != nil {
+		// chainlock
+		header := bc.currentBlock.Load()
+		blockNum := header.Number.Uint64()
+		// safe should be the last chainlock (every 5 blocks)
+		lookback := blockNum - (blockNum % 5) - 5
+		if lookback < 5 {
+			lookback = 5
+		}
+		// finalized should be previous chainlock
+		lookback -= 5
+		return bc.GetHeaderByNumber(lookback)
+	}
 	return bc.currentFinalBlock.Load()
 }
 
 // CurrentSafeBlock retrieves the current safe block of the canonical
 // chain. The block is retrieved from the blockchain's internal cache.
 func (bc *BlockChain) CurrentSafeBlock() *types.Header {
+	// SYSCOIN
+	if bc.Config().SyscoinBlock != nil {
+		// chainlock
+		header := bc.currentBlock.Load()
+		blockNum := header.Number.Uint64()
+		// safe should be the last chainlock (every 5 blocks)
+		lookback := blockNum - (blockNum % 5) - 5
+		if lookback < 5 {
+			lookback = 5
+		}
+		return bc.GetHeaderByNumber(lookback)
+	}
 	return bc.currentSafeBlock.Load()
 }
 
@@ -571,4 +623,61 @@ func (bc *BlockChain) SubscribeNewPayloadEvent(ch chan<- NewPayloadEvent) event.
 // SendNewPayloadEvent sends a NewPayloadEvent to subscribers.
 func (bc *BlockChain) SendNewPayloadEvent(ev NewPayloadEvent) {
 	bc.newPayloadFeed.Send(ev)
+}
+
+// SYSCOIN
+func (bc *BlockChain) ReadSYSHash(n uint64) []byte {
+	return bc.hc.ReadSYSHash(n)
+}
+
+// SYSCOIN
+func (bc *BlockChain) BTCCheckpointIndex(btcHash common.Hash) uint64 {
+	return bc.hc.BTCCheckpointIndex(btcHash)
+}
+
+// SYSCOIN
+func (bc *BlockChain) ReadBTCCheckpointLastIndex() uint64 {
+	return bc.hc.ReadBTCCheckpointLastIndex()
+}
+
+// SYSCOIN
+func (bc *BlockChain) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
+	return bc.hc.ReadBTCCheckpointHashByIndex(idx)
+}
+
+func (bc *BlockChain) GetNEVMAddress(address common.Address) []byte {
+	return bc.hc.GetNEVMAddress(address)
+}
+func (bc *BlockChain) StoreNEVMAddress(db ethdb.KeyValueWriter, address common.Address, height uint32) {
+	bc.hc.StoreNEVMAddress(db, address, height)
+}
+
+func (bc *BlockChain) RemoveNEVMAddress(db ethdb.KeyValueWriter, address common.Address) {
+	bc.hc.RemoveNEVMAddress(db, address)
+}
+
+func (bc *BlockChain) ReadDataHash(hash common.Hash) []byte {
+	return bc.hc.ReadDataHash(hash)
+}
+func (bc *BlockChain) WriteSYSHash(db ethdb.KeyValueWriter, sysBlockhash string, n uint64) {
+	bc.hc.WriteSYSHash(db, sysBlockhash, n)
+}
+
+// SYSCOIN
+func (bc *BlockChain) WriteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64, btcHash common.Hash) {
+	bc.hc.WriteBTCCheckpoint(db, n, btcHash)
+}
+func (bc *BlockChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash) {
+	bc.hc.WriteDataHashes(db, n, dataHashes)
+}
+func (bc *BlockChain) DeleteDataHashes(db ethdb.KeyValueWriter, n uint64) {
+	bc.hc.DeleteDataHashes(db, n)
+}
+func (bc *BlockChain) DeleteSYSHash(db ethdb.KeyValueWriter, n uint64) {
+	bc.hc.DeleteSYSHash(db, n)
+}
+
+// SYSCOIN
+func (bc *BlockChain) DeleteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64) {
+	bc.hc.DeleteBTCCheckpoint(db, n)
 }

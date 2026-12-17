@@ -20,11 +20,76 @@ import (
 	"math"
 	"math/big"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCheckConfigForkOrderVaultMigration(t *testing.T) {
+	validV2 := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	cfg := func(v2 common.Address) *ChainConfig {
+		return &ChainConfig{
+			NexusBlock:          big.NewInt(1),
+			VaultMigrationBlock: big.NewInt(2),
+			VaultManagerV2:      v2,
+		}
+	}
+	if err := cfg(validV2).CheckConfigForkOrder(); err != nil {
+		t.Fatalf("valid vaultManagerV2 rejected: %v", err)
+	}
+	if err := cfg(VaultManager).CheckConfigForkOrder(); err == nil {
+		t.Fatal("expected reject when vaultManagerV2 equals VaultManager")
+	} else if !strings.Contains(err.Error(), "equals current VaultManager") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := cfg(VaultManagerV2).CheckConfigForkOrder(); err == nil {
+		t.Fatal("expected reject stub vaultManagerV2")
+	}
+}
+
+func TestTanenbaumVaultMigrationConfig(t *testing.T) {
+	const expectedMigrationBlock int64 = 947000
+	expectedVault := common.HexToAddress("0x28bD37C0926575f2568ea8f297c0745EF16174Ab")
+
+	if TanenbaumChainConfig.VaultMigrationBlock == nil ||
+		TanenbaumChainConfig.VaultMigrationBlock.Cmp(big.NewInt(expectedMigrationBlock)) != 0 {
+		t.Fatalf("VaultMigrationBlock=%v want %d",
+			TanenbaumChainConfig.VaultMigrationBlock, expectedMigrationBlock)
+	}
+	if TanenbaumChainConfig.VaultManagerV2 != expectedVault {
+		t.Fatalf("VaultManagerV2=%s want %s",
+			TanenbaumChainConfig.VaultManagerV2, expectedVault)
+	}
+	if err := TanenbaumChainConfig.CheckConfigForkOrder(); err != nil {
+		t.Fatalf("Tanenbaum bridge V2 config rejected: %v", err)
+	}
+}
+
+func TestMainnetVaultMigrationConfig(t *testing.T) {
+	const expectedMigrationBlock int64 = 975316
+	expectedVault := common.HexToAddress("0x28bD37C0926575f2568ea8f297c0745EF16174Ab")
+
+	if SyscoinChainConfig.LibertyBlock == nil ||
+		SyscoinChainConfig.LibertyBlock.Cmp(big.NewInt(expectedMigrationBlock)) != 0 {
+		t.Fatalf("LibertyBlock=%v want %d",
+			SyscoinChainConfig.LibertyBlock, expectedMigrationBlock)
+	}
+	if SyscoinChainConfig.VaultMigrationBlock == nil ||
+		SyscoinChainConfig.VaultMigrationBlock.Cmp(big.NewInt(expectedMigrationBlock)) != 0 {
+		t.Fatalf("VaultMigrationBlock=%v want %d",
+			SyscoinChainConfig.VaultMigrationBlock, expectedMigrationBlock)
+	}
+	if SyscoinChainConfig.VaultManagerV2 != expectedVault {
+		t.Fatalf("VaultManagerV2=%s want %s",
+			SyscoinChainConfig.VaultManagerV2, expectedVault)
+	}
+	if err := SyscoinChainConfig.CheckConfigForkOrder(); err != nil {
+		t.Fatalf("mainnet bridge V2 config rejected: %v", err)
+	}
+}
 
 func TestCheckCompatible(t *testing.T) {
 	type test struct {
@@ -130,6 +195,24 @@ func TestCheckCompatible(t *testing.T) {
 				RewindToBlock: 9,
 			},
 		},
+		// SYSCOIN
+		{
+			stored:    &ChainConfig{LibertyBlock: big.NewInt(100)},
+			new:       &ChainConfig{LibertyBlock: big.NewInt(200)},
+			headBlock: 99,
+			wantErr:   nil,
+		},
+		{
+			stored:    &ChainConfig{LibertyBlock: big.NewInt(100)},
+			new:       &ChainConfig{LibertyBlock: big.NewInt(200)},
+			headBlock: 150,
+			wantErr: &ConfigCompatError{
+				What:          "Liberty fork block",
+				StoredBlock:   big.NewInt(100),
+				NewBlock:      big.NewInt(200),
+				RewindToBlock: 99,
+			},
+		},
 	}
 
 	for _, test := range tests {
@@ -156,6 +239,18 @@ func TestConfigRules(t *testing.T) {
 	stamp = math.MaxInt64
 	if r := c.Rules(big.NewInt(0), true, stamp); !r.IsShanghai {
 		t.Errorf("expected %v to be shanghai", stamp)
+	}
+
+	// SYSCOIN
+	c = &ChainConfig{
+		NexusBlock:   big.NewInt(10),
+		LibertyBlock: big.NewInt(20),
+	}
+	if r := c.Rules(big.NewInt(15), true, 0); !r.IsNexus || r.IsLiberty {
+		t.Errorf("expected block 15 to be nexus-only")
+	}
+	if r := c.Rules(big.NewInt(20), true, 0); !r.IsNexus || !r.IsLiberty {
+		t.Errorf("expected block 20 to be liberty")
 	}
 }
 

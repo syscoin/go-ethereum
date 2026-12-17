@@ -39,10 +39,24 @@ type (
 	// GetHashFunc returns the n'th block hash in the blockchain
 	// and is used by the BLOCKHASH EVM op code.
 	GetHashFunc func(uint64) common.Hash
+
+	// SYSCOIN: NEVM reads the Core metadata paired with this block.
+	ReadSYSHashFunc              func(uint64) []byte
+	BTCCheckpointIndexFunc       func(common.Hash) uint64
+	BTCCheckpointLastIndexFunc   func() uint64
+	BTCCheckpointHashByIndexFunc func(uint64) []byte
+	ReadDataHashFunc             func(common.Hash) []byte
+	GetNEVMAddressFunc           func(common.Address) []byte
 )
 
 func (evm *EVM) precompile(addr common.Address) (PrecompiledContract, bool) {
 	p, ok := evm.precompiles[addr]
+	// SYSCOIN: bind only the per-call copy. The fork tables are shared by all EVMs.
+	if native, isNative := p.(*syscoinPrecompile); isNative {
+		bound := *native
+		bound.ctx = &evm.Context
+		return &bound, true
+	}
 	return p, ok
 }
 
@@ -69,6 +83,14 @@ type BlockContext struct {
 	SlotNum     uint64         // Provides information for SLOTNUM
 
 	CostPerStateByte uint64 // CostPerByte for new state after EIP-8037
+
+	// SYSCOIN: these callbacks are specific to the paired Core branch.
+	ReadSYSHash              ReadSYSHashFunc
+	BTCCheckpointIndex       BTCCheckpointIndexFunc
+	BTCCheckpointLastIndex   BTCCheckpointLastIndexFunc
+	BTCCheckpointHashByIndex BTCCheckpointHashByIndexFunc
+	ReadDataHash             ReadDataHashFunc
+	GetNEVMAddress           GetNEVMAddressFunc
 }
 
 // TxContext provides the EVM with information about a transaction.
@@ -189,6 +211,17 @@ func NewEVM(blockCtx BlockContext, statedb StateDB, chainConfig *params.ChainCon
 		evm.table = &homesteadInstructionSet
 	default:
 		evm.table = &frontierInstructionSet
+	}
+	// SYSCOIN: preserve the historical pre-Shanghai fork choice and isolate
+	// Liberty's partial Cancun instruction set from the Ethereum forks.
+	switch {
+	case evm.chainRules.IsLiberty:
+		evm.table = &libertyInstructionSet
+	case evm.chainRules.IsSyscoin && evm.chainRules.IsShanghai:
+		evm.table = &syscoinShanghaiInstructionSet
+	case evm.chainRules.IsSyscoin:
+		table := withSYSBlockhash(*evm.table)
+		evm.table = &table
 	}
 	var extraEips []int
 	if len(evm.Config.ExtraEips) > 0 {

@@ -1725,6 +1725,49 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
 		}
 	}
 	bc.writeHeadBlock(block)
+	// SYSCOIN: a known block may still have pairing metadata to persist.
+	if block.NevmBlockConnect != nil {
+		batch := bc.hc.newSyscoinCacheBatch(bc.db.NewBatch())
+		defer batch.Close()
+		if err := bc.writeNEVMData(batch, block); err != nil {
+			return err
+		}
+		return batch.Write()
+	}
+	return nil
+}
+
+// SYSCOIN
+func (bc *BlockChain) writeNEVMData(blockBatch ethdb.KeyValueWriter, block *types.Block) error {
+	nevmBlockConnect := block.NevmBlockConnect
+	if nevmBlockConnect != nil {
+		if nevmBlockConnect.HasDiff() {
+			for _, entry := range nevmBlockConnect.Diff.AddedMNNEVM {
+				addr := common.BytesToAddress(entry.Address)
+				bc.StoreNEVMAddress(blockBatch, addr, entry.CollateralHeight)
+			}
+			for _, entry := range nevmBlockConnect.Diff.UpdatedMNNEVM {
+				oldAddr := common.BytesToAddress(entry.OldAddress)
+				newAddr := common.BytesToAddress(entry.NewAddress)
+				bc.RemoveNEVMAddress(blockBatch, oldAddr)
+				bc.StoreNEVMAddress(blockBatch, newAddr, entry.CollateralHeight)
+			}
+			for _, entry := range nevmBlockConnect.Diff.RemovedMNNEVM {
+				addr := common.BytesToAddress(entry.Address)
+				bc.RemoveNEVMAddress(blockBatch, addr)
+			}
+		}
+		proposedBlockNumber := nevmBlockConnect.Block.NumberU64()
+		bc.WriteDataHashes(blockBatch, proposedBlockNumber, nevmBlockConnect.VersionHashes)
+		bc.WriteSYSHash(blockBatch, nevmBlockConnect.Sysblockhash, proposedBlockNumber)
+		// BTC checkpoint metadata is only present on checkpoint carrier blocks.
+		if nevmBlockConnect.BTCPrevHash != (common.Hash{}) {
+			bc.WriteBTCCheckpoint(blockBatch, proposedBlockNumber, nevmBlockConnect.BTCPrevHash)
+		}
+	} else if bc.Config().SyscoinBlock != nil {
+		log.Debug("Skipping NEVM data; no connect info for block",
+			"number", block.NumberU64(), "hash", block.Hash())
+	}
 	return nil
 }
 
@@ -1753,13 +1796,21 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		preimages  = statedb.Preimages()
 		blockWrite = make(chan struct{})
 	)
+	// SYSCOIN: include the pairing and checkpoint caches in the same
+	// commit as the corresponding block and receipts.
+	if block.NevmBlockConnect != nil {
+		batch = bc.hc.newSyscoinCacheBatch(batch)
+	}
 	defer batch.Close()
-
-	go func() {
+	writeBlock := func() {
 		start := time.Now()
 		rawdb.WriteBlock(batch, block)
 		rawdb.WriteReceipts(batch, block.Hash(), block.NumberU64(), receipts)
 		rawdb.WritePreimages(batch, preimages)
+		// SYSCOIN
+		if err := bc.writeNEVMData(batch, block); err != nil {
+			log.Crit("Failed to write NEVM metadata", "err", err)
+		}
 		if err := batch.Write(); err != nil {
 			log.Crit("Failed to write block into disk", "err", err)
 		}
@@ -1767,7 +1818,13 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		log.Debug("Committed block data", "size", common.StorageSize(batch.ValueSize()), "elapsed", common.PrettyDuration(elapsed))
 		blockWriteTimer.Update(elapsed)
 		close(blockWrite)
-	}()
+	}
+	// SYSCOIN: retain Core's metadata publication order before committing state.
+	if bc.Config().SyscoinBlock != nil || block.NevmBlockConnect != nil {
+		writeBlock()
+	} else {
+		go writeBlock()
+	}
 	defer func() { <-blockWrite }()
 
 	var (
@@ -2757,12 +2814,15 @@ func (bc *BlockChain) reorg(oldHead *types.Header, newHead *types.Header) error 
 		blockReorgAddMeter.Mark(int64(len(newChain)))
 	} else {
 		// len(newChain) == 0 && len(oldChain) > 0
-		// Rewind the canonical chain to a lower point. In EPBs we can reorg to
-		// a parent of the head within 32 blocks.
-		if len(oldChain) > 32 {
-			log.Error("Impossible reorg, please file an issue", "oldnum", oldHead.Number, "oldhash", oldHead.Hash(), "oldblocks", len(oldChain))
-		} else {
-			log.Info("Shorten chain", "del", len(oldChain), "number", oldHead.Number, "hash", oldHead.Hash())
+		// SYSCOIN: Core can deliberately shorten the NEVM chain.
+		if bc.Config().SyscoinBlock == nil {
+			// Rewind the canonical chain to a lower point. In EPBs we can reorg to
+			// a parent of the head within 32 blocks.
+			if len(oldChain) > 32 {
+				log.Error("Impossible reorg, please file an issue", "oldnum", oldHead.Number, "oldhash", oldHead.Hash(), "oldblocks", len(oldChain))
+			} else {
+				log.Info("Shorten chain", "del", len(oldChain), "number", oldHead.Number, "hash", oldHead.Hash())
+			}
 		}
 	}
 	// Acquire the tx-lookup lock before mutation. This step is essential

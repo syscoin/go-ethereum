@@ -54,8 +54,9 @@ type Config struct {
 
 // DefaultConfig contains default settings for miner.
 var DefaultConfig = Config{
-	GasCeil:  60_000_000,
-	GasPrice: big.NewInt(params.GWei / 1000),
+	// SYSCOIN
+	GasCeil:  16_000_000,
+	GasPrice: big.NewInt(10000 * params.Wei),
 
 	// The default recommit time is chosen as two seconds since
 	// consensus-layer usually will wait a half slot of time(6s)
@@ -161,7 +162,8 @@ func (miner *Miner) getPending() *newPayloadResult {
 	if header.Time >= timestamp {
 		timestamp = header.Time + 1
 	}
-	if miner.chainConfig.IsShanghai(childNumber, timestamp) {
+	// SYSCOIN: NEVM has no consensus-layer withdrawals.
+	if !miner.chainConfig.IsSyscoin(childNumber) && miner.chainConfig.IsShanghai(childNumber, timestamp) {
 		withdrawal = []*types.Withdrawal{}
 	}
 	// Post-Amsterdam, prepareWork requires a slot number (EIP-7843). The pending

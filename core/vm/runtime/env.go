@@ -42,6 +42,10 @@ func NewEnv(cfg *Config) *vm.EVM {
 		BlobBaseFee:      cfg.BlobBaseFee,
 		Random:           cfg.Random,
 		CostPerStateByte: params.CostPerStateByte,
+		// SYSCOIN: use this runtime's NEVM metadata source.
+		ReadSYSHash:    cfg.ReadSYSHashFn,
+		ReadDataHash:   cfg.ReadDataHashFn,
+		GetNEVMAddress: cfg.GetNEVMAddressFn,
 	}
 
 	evm := vm.NewEVM(blockContext, cfg.State, cfg.ChainConfig, cfg.EVMConfig)

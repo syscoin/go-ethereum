@@ -30,7 +30,6 @@
 /geth*.zip.sig
 /geth*.zip.asc
 
-
 # travis
 profile.tmp
 profile.cov

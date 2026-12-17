@@ -339,7 +339,8 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 		context.Random = &rnd
 		context.Difficulty = big.NewInt(0)
 	}
-	if config.IsCancun(new(big.Int), block.Time()) && t.json.Env.ExcessBlobGas != nil {
+	// SYSCOIN
+	if !config.IsSyscoin(new(big.Int)) && config.IsCancun(new(big.Int), block.Time()) && t.json.Env.ExcessBlobGas != nil {
 		header := &types.Header{
 			Time:          block.Time(),
 			ExcessBlobGas: t.json.Env.ExcessBlobGas,
@@ -605,3 +606,14 @@ func (d *dummyChain) Config() *params.ChainConfig                     { return d
 func (d *dummyChain) CurrentHeader() *types.Header                    { return nil }
 func (d *dummyChain) GetHeaderByNumber(n uint64) *types.Header        { return nil }
 func (d *dummyChain) GetHeaderByHash(h common.Hash) *types.Header     { return nil }
+
+// SYSCOIN
+func (d *dummyChain) ReadSYSHash(uint64) []byte {
+	return []byte{}
+}
+func (d *dummyChain) ReadDataHash(common.Hash) []byte {
+	return []byte{}
+}
+func (d *dummyChain) GetNEVMAddress(common.Address) []byte {
+	return []byte{}
+}

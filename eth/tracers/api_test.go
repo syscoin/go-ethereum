@@ -197,6 +197,26 @@ func (b *testBackend) StateAtTransaction(ctx context.Context, block *types.Block
 	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
 }
 
+// SYSCOIN
+func (b *testBackend) ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error) {
+	return []byte{}, nil
+}
+func (b *testBackend) BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error) {
+	return 0, nil
+}
+func (b *testBackend) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error) {
+	return 0, nil
+}
+func (b *testBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error) {
+	return []byte{}, nil
+}
+func (b *testBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
+	return []byte{}, nil
+}
+func (b *testBackend) GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error) {
+	return []byte{}, nil
+}
+
 type stateTracer struct {
 	Balance map[common.Address]*hexutil.Big
 	Nonce   map[common.Address]hexutil.Uint64
@@ -2088,5 +2108,31 @@ func TestTraceCallDefaultsToLatest(t *testing.T) {
 	}
 	if !bytes.Equal(omitted, latest) {
 		t.Errorf("omitted-block result %s != latest result %s", omitted, latest)
+	}
+}
+
+// SYSCOIN: a vault override applies only to this trace.
+func TestOverrideConfigVaultMigration(t *testing.T) {
+	original := &params.ChainConfig{
+		NexusBlock:          big.NewInt(10),
+		VaultMigrationBlock: nil,
+	}
+	v2 := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	over := &params.ChainConfig{
+		VaultMigrationBlock: big.NewInt(42),
+		VaultManagerV2:      v2,
+	}
+	cfg, canon := overrideConfig(original, over)
+	if canon {
+		t.Fatal("expected non-canonical after vault override")
+	}
+	if cfg.VaultMigrationBlock == nil || cfg.VaultMigrationBlock.Cmp(big.NewInt(42)) != 0 {
+		t.Fatalf("VaultMigrationBlock=%v want 42", cfg.VaultMigrationBlock)
+	}
+	if cfg.VaultManagerV2 != v2 {
+		t.Fatalf("VaultManagerV2=%s want %s", cfg.VaultManagerV2, v2)
+	}
+	if original.VaultMigrationBlock != nil {
+		t.Fatal("override mutated original config")
 	}
 }

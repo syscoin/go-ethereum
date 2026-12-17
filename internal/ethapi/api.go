@@ -81,9 +81,29 @@ func (api *EthereumAPI) GasPrice(ctx context.Context) (*hexutil.Big, error) {
 		return nil, err
 	}
 	if head := api.b.CurrentHeader(); head.BaseFee != nil {
-		tipcap.Add(tipcap, head.BaseFee)
+		tipcap = legacyGasPriceWithSyscoinFloorHeadroom(api.b.ChainConfig(), head, tipcap, api.b.MinerGasTipFloor())
 	}
 	return (*hexutil.Big)(tipcap), err
+}
+
+func legacyGasPriceWithSyscoinFloorHeadroom(config *params.ChainConfig, head *types.Header, tipcap, minTip *big.Int) *big.Int {
+	baseFee := head.BaseFee
+	if config.IsSyscoin(head.Number) && tipcap.Cmp(minTip) == 0 && baseFee.Cmp(minTip) < 0 {
+		// SYSCOIN: legacy eth_gasPrice callers such as Foundry --legacy need
+		// low-base-fee headroom. Treat the miner tip floor as the base-fee floor
+		// for this suggestion, so large same-price batches do not flip below the
+		// miner floor as base fee walks up from tiny testnet values.
+		baseFee = syscoinNextBaseFeeFromFloor(config, minTip)
+	}
+	return new(big.Int).Add(tipcap, baseFee)
+}
+
+func syscoinNextBaseFeeFromFloor(config *params.ChainConfig, floor *big.Int) *big.Int {
+	change := new(big.Int).Div(floor, new(big.Int).SetUint64(config.BaseFeeChangeDenominator()))
+	if change.Cmp(common.Big1) < 0 {
+		change = common.Big1
+	}
+	return new(big.Int).Add(floor, change)
 }
 
 // MaxPriorityFeePerGas returns a suggestion for a gas tip cap for dynamic fee transactions.
@@ -704,6 +724,13 @@ func (api *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash rp
 // ChainContextBackend provides methods required to implement ChainContext.
 type ChainContextBackend interface {
 	Engine() consensus.Engine
+	// SYSCOIN
+	ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error)
+	BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error)
+	ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error)
+	ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error)
+	ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error)
+	GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error)
 	HeaderByNumber(context.Context, rpc.BlockNumber) (*types.Header, error)
 	HeaderByHash(context.Context, common.Hash) (*types.Header, error)
 	CurrentHeader() *types.Header
@@ -734,6 +761,50 @@ func (context *ChainContext) GetHeader(hash common.Hash, number uint64) *types.H
 		return nil
 	}
 	return header
+}
+
+// SYSCOIN
+func (context *ChainContext) ReadSYSHash(n uint64) []byte {
+	sysBlockHash, err := context.b.ReadSYSHash(context.ctx, rpc.BlockNumber(n))
+	if err != nil {
+		return nil
+	}
+	return sysBlockHash
+}
+func (context *ChainContext) BTCCheckpointIndex(hash common.Hash) uint64 {
+	idx, err := context.b.BTCCheckpointIndex(context.ctx, hash)
+	if err != nil {
+		return 0
+	}
+	return idx
+}
+func (context *ChainContext) ReadBTCCheckpointLastIndex() uint64 {
+	idx, err := context.b.ReadBTCCheckpointLastIndex(context.ctx)
+	if err != nil {
+		return 0
+	}
+	return idx
+}
+func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
+	hashBytes, err := context.b.ReadBTCCheckpointHashByIndex(context.ctx, idx)
+	if err != nil {
+		return nil
+	}
+	return hashBytes
+}
+func (context *ChainContext) ReadDataHash(hash common.Hash) []byte {
+	dataHash, err := context.b.ReadDataHash(context.ctx, hash)
+	if err != nil {
+		return nil
+	}
+	return dataHash
+}
+func (context *ChainContext) GetNEVMAddress(address common.Address) []byte {
+	collateralHeight, err := context.b.GetNEVMAddress(context.ctx, address)
+	if err != nil {
+		return nil
+	}
+	return collateralHeight
 }
 
 func (context *ChainContext) Config() *params.ChainConfig {

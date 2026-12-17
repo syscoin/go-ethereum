@@ -36,6 +36,10 @@ type ChainContext interface {
 
 	// Engine retrieves the chain's consensus engine.
 	Engine() consensus.Engine
+	// SYSCOIN: expose the NEVM lookups used by the historical opcode and precompiles.
+	ReadSYSHash(uint64) []byte
+	ReadDataHash(common.Hash) []byte
+	GetNEVMAddress(common.Address) []byte
 }
 
 // NewEVMBlockContext creates a new context for use in the EVM.
@@ -81,6 +85,13 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		Random:           random,
 		SlotNum:          slotNum,
 		CostPerStateByte: params.CostPerStateByte,
+		// SYSCOIN: pass the selected chain callbacks to NEVM execution.
+		ReadSYSHash:              ReadSYSHashFn(chain),
+		BTCCheckpointIndex:       BTCCheckpointIndexFn(chain),
+		BTCCheckpointLastIndex:   BTCCheckpointLastIndexFn(chain),
+		BTCCheckpointHashByIndex: BTCCheckpointHashByIndexFn(chain),
+		ReadDataHash:             ReadDataHashFn(chain),
+		GetNEVMAddress:           GetNEVMAddressFn(chain),
 	}
 }
 
@@ -130,6 +141,60 @@ func GetHashFn(ref *types.Header, chain ChainContext) func(n uint64) common.Hash
 			}
 		}
 		return common.Hash{}
+	}
+}
+
+// SYSCOIN: SYSBLOCKHASH reads the paired Core block by height.
+func ReadSYSHashFn(chain ChainContext) func(n uint64) []byte {
+	return func(n uint64) []byte {
+		return chain.ReadSYSHash(n)
+	}
+}
+
+// SYSCOIN: optional checkpoint readers return zero for missing mappings.
+func BTCCheckpointIndexFn(chain ChainContext) func(hash common.Hash) uint64 {
+	type btcCheckpointIndexReader interface {
+		BTCCheckpointIndex(common.Hash) uint64
+	}
+	if r, ok := any(chain).(btcCheckpointIndexReader); ok {
+		return func(hash common.Hash) uint64 { return r.BTCCheckpointIndex(hash) }
+	}
+	return func(common.Hash) uint64 { return 0 }
+}
+
+// SYSCOIN: a chain without a checkpoint index reports height zero.
+func BTCCheckpointLastIndexFn(chain ChainContext) func() uint64 {
+	type btcCheckpointLastIndexReader interface {
+		ReadBTCCheckpointLastIndex() uint64
+	}
+	if r, ok := any(chain).(btcCheckpointLastIndexReader); ok {
+		return func() uint64 { return r.ReadBTCCheckpointLastIndex() }
+	}
+	return func() uint64 { return 0 }
+}
+
+// SYSCOIN: missing checkpoint hashes use the empty response.
+func BTCCheckpointHashByIndexFn(chain ChainContext) func(idx uint64) []byte {
+	type btcCheckpointHashByIndexReader interface {
+		ReadBTCCheckpointHashByIndex(uint64) []byte
+	}
+	if r, ok := any(chain).(btcCheckpointHashByIndexReader); ok {
+		return func(idx uint64) []byte { return r.ReadBTCCheckpointHashByIndex(idx) }
+	}
+	return func(uint64) []byte { return []byte{} }
+}
+
+// SYSCOIN: the DA lookup must use this EVM instance's chain context.
+func ReadDataHashFn(chain ChainContext) func(hash common.Hash) []byte {
+	return func(hash common.Hash) []byte {
+		return chain.ReadDataHash(hash)
+	}
+}
+
+// SYSCOIN: resolve addresses with the same chain context as the block.
+func GetNEVMAddressFn(chain ChainContext) func(address common.Address) []byte {
+	return func(address common.Address) []byte {
+		return chain.GetNEVMAddress(address)
 	}
 }
 

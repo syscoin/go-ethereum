@@ -20,6 +20,7 @@ package eth
 import (
 	"context"
 	"encoding/json"
+	"errors" // SYSCOIN: reject mismatched NEVM pairs.
 	"fmt"
 	"math"
 	"math/big"
@@ -63,6 +64,9 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
+
+	// SYSCOIN: preserve the historical template seed.
+	"github.com/ethereum/go-ethereum/crypto"
 	gethversion "github.com/ethereum/go-ethereum/version"
 )
 
@@ -133,7 +137,20 @@ type Ethereum struct {
 	lock sync.RWMutex // Protects the variadic fields (e.g. gas price and etherbase)
 
 	shutdownTracker *shutdowncheck.ShutdownTracker // Tracks if and when the node has shutdown ungracefully
+	// SYSCOIN: the listener and delayed peer startup share the service lifetime.
+	wg                    sync.WaitGroup
+	zmqRep                *ZMQRep
+	timeLastBlock         int64
+	stack                 *node.Node
+	closeHandler          chan struct{}
+	closeHandlerOnce      sync.Once
+	blockConnectBuffer    []*types.NEVMBlockConnect
+	bufferLock            sync.Mutex
+	networkStartRequested bool // SYSCOIN: guarded by bufferLock during the transition out of IBD.
 }
+
+// SYSCOIN: amortize Core imports before peer startup.
+var batchSize = 100
 
 // New creates a new Ethereum object (including the initialisation of the common Ethereum object),
 // whose lifecycle will be managed by the provided node.
@@ -211,6 +228,10 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 		shutdownTracker: shutdowncheck.NewShutdownTracker(chainDb),
 		fmHeadEventCh:   make(chan core.ChainEvent, 10),
 		fmBlockProcCh:   make(chan bool, 10),
+		// SYSCOIN: prepare the IBD buffer before accepting Core commands.
+		closeHandler:       make(chan struct{}),
+		stack:              stack,
+		blockConnectBuffer: make([]*types.NEVMBlockConnect, 0, batchSize),
 	}
 	bcVersion := rawdb.ReadDatabaseVersion(chainDb)
 	var dbVer = "<nil>"
@@ -385,7 +406,15 @@ func New(stack *node.Node, config *ethconfig.Config) (*Ethereum, error) {
 
 	// Successful startup; push a marker and check previous unclean shutdowns.
 	eth.shutdownTracker.MarkStartup()
-
+	// SYSCOIN: subscribe before the listener can receive Core authorization.
+	if eth.blockchain.Config().SyscoinBlock != nil {
+		stack.DeferP2PStart()
+		eth.zmqRep = NewZMQRep(stack, eth, config.NEVMPubEP)
+		start := make(chan downloader.StartNetworkEvent, 1)
+		sub := eth.Downloader().SubscribeStartNetworkEvents(start)
+		eth.wg.Add(1)
+		go eth.networkingLoop(start, sub)
+	}
 	return eth, nil
 }
 
@@ -404,6 +433,331 @@ func makeExtraData(extra []byte) []byte {
 		extra = nil
 	}
 	return extra
+}
+
+// SYSCOIN: assemble templates only on the fully imported Core prefix.
+func (s *Ethereum) CreateBlock() *types.Block {
+	if err := s.flushBufferedBlocks(); err != nil {
+		log.Crit("Failed flushing buffer before createBlock", "err", err)
+		return nil
+	}
+
+	return s.miner.GenerateWorkSyscoin(
+		s.config.Miner.Etherbase,
+		crypto.Keccak256Hash([]byte{123}),
+	)
+}
+
+func (s *Ethereum) AddBlock(nevmBlockConnectIn *types.NEVMBlockConnect) error {
+	if nevmBlockConnectIn == nil || nevmBlockConnectIn.Block == nil {
+		return errors.New("addBlock: Empty block")
+	}
+
+	incomingBlockNumber := nevmBlockConnectIn.Block.NumberU64()
+	incomingBlockHash := nevmBlockConnectIn.Block.Hash()
+	incomingParentHash := nevmBlockConnectIn.Block.ParentHash()
+	incomingSysHash := common.BytesToHash([]byte(nevmBlockConnectIn.Sysblockhash))
+
+	s.bufferLock.Lock()
+	bufferLen := len(s.blockConnectBuffer)
+	var lastBlockNumber uint64
+	var lastBlockHash common.Hash
+	var lastSysHash common.Hash
+	if bufferLen == 0 {
+		currentHead := s.blockchain.CurrentBlock()
+		lastBlockNumber = currentHead.Number.Uint64()
+		lastBlockHash = currentHead.Hash()
+		lastSysHash = common.BytesToHash(s.blockchain.ReadSYSHash(lastBlockNumber))
+	} else {
+		lastInBatch := s.blockConnectBuffer[bufferLen-1]
+		lastBlockNumber = lastInBatch.Block.NumberU64()
+		lastBlockHash = lastInBatch.Block.Hash()
+		lastSysHash = common.BytesToHash([]byte(lastInBatch.Sysblockhash))
+	}
+
+	// Exact idempotent retry of the current tip/buffer pair only.
+	// Zero SYS hash is never an exact retry (including zero==zero on unpaired tips);
+	// it is only for next-candidate validation below.
+	if incomingBlockNumber == lastBlockNumber && incomingBlockHash == lastBlockHash {
+		if incomingSysHash == (common.Hash{}) || lastSysHash == (common.Hash{}) || incomingSysHash != lastSysHash {
+			s.bufferLock.Unlock()
+			return errors.New("NEVM block already paired with a different Syscoin block")
+		}
+		s.bufferLock.Unlock()
+		log.Trace("Exact NEVM/Syscoin pair retry, skipping insert", "number", incomingBlockNumber, "hash", incomingBlockHash)
+		return nil
+	}
+	s.bufferLock.Unlock()
+
+	if incomingBlockNumber != lastBlockNumber+1 || incomingParentHash != lastBlockHash {
+		// Includes replaying an older canonical NEVM block: must not return success.
+		log.Error("Non contiguous block insert",
+			"number", incomingBlockNumber,
+			"hash", incomingBlockHash,
+			"parent", incomingParentHash,
+			"prevnumber", lastBlockNumber,
+			"prevhash", lastBlockHash,
+		)
+		return fmt.Errorf("non contiguous insert: last block #%d [%x..], new block #%d [%x..] (parent [%x..])",
+			lastBlockNumber, lastBlockHash.Bytes()[:4],
+			incomingBlockNumber, incomingBlockHash.Bytes()[:4],
+			incomingParentHash.Bytes()[:4],
+		)
+	}
+
+	// Zero SYS hash: validate next candidate only; never pair or treat as retry.
+	if incomingSysHash == (common.Hash{}) {
+		if err := s.engine.VerifyHeader(s.blockchain, nevmBlockConnectIn.Block.Header()); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	// Add to buffer
+	s.bufferLock.Lock()
+	s.blockConnectBuffer = append(s.blockConnectBuffer, nevmBlockConnectIn)
+	bufferLen = len(s.blockConnectBuffer)
+	immediate := s.networkStartRequested
+	s.bufferLock.Unlock()
+
+	// Update timestamp
+	s.lock.Lock()
+	s.timeLastBlock = time.Now().Unix()
+	s.lock.Unlock()
+
+	s.handler.peers.lock.RLock()
+	buffering := s.handler.peers.closed
+	s.handler.peers.lock.RUnlock()
+	if buffering && !immediate && bufferLen < batchSize {
+		return nil
+	}
+
+	return s.flushBufferedBlocks()
+}
+
+func (s *Ethereum) flushBufferedBlocks() error {
+	s.bufferLock.Lock()
+	defer s.bufferLock.Unlock()
+
+	return s.flushBufferedBlocksLocked()
+}
+
+// SYSCOIN: the legacy command can arrive partway through an import batch.
+// Drain it before acknowledging Core and keep importing during the quiet period.
+func (s *Ethereum) startNEVMNetwork() error {
+	s.bufferLock.Lock()
+	defer s.bufferLock.Unlock()
+	if s.networkStartRequested {
+		return nil
+	}
+	if err := s.flushBufferedBlocksLocked(); err != nil {
+		return err
+	}
+	if err := s.Downloader().StartNetworkEvent(); err != nil {
+		return err
+	}
+	s.networkStartRequested = true
+	return nil
+}
+
+func (s *Ethereum) flushBufferedBlocksLocked() error {
+	if len(s.blockConnectBuffer) == 0 {
+		return nil
+	}
+
+	blockBuffer := make([]*types.Block, 0, len(s.blockConnectBuffer))
+	for _, nevmBlockConnect := range s.blockConnectBuffer {
+		nevmBlockConnect.Block.NevmBlockConnect = nevmBlockConnect
+		blockBuffer = append(blockBuffer, nevmBlockConnect.Block)
+	}
+
+	if _, err := s.blockchain.InsertChain(blockBuffer); err != nil {
+		// Drop the flush batch on failure. InsertChain may have committed a
+		// prefix; those blocks are on disk and contiguity continues from tip.
+		// Leaving the rejected entry buffered wedges recovery: a valid
+		// replacement at the same height looks non-contiguous, and an exact
+		// retry of the failed pair would return success without inserting.
+		s.blockConnectBuffer = s.blockConnectBuffer[:0]
+		return err
+	}
+
+	s.blockConnectBuffer = s.blockConnectBuffer[:0]
+	return nil
+}
+
+func (s *Ethereum) disconnectBufferedBlock(blockHash common.Hash) (bool, error) {
+	s.bufferLock.Lock()
+	defer s.bufferLock.Unlock()
+
+	if len(s.blockConnectBuffer) == 0 {
+		// Buffer empty, safely signal caller to proceed with disk rollback
+		log.Info("Buffer empty, block must be disconnected from persisted chain", "hash", blockHash)
+		return false, nil
+	}
+
+	foundIndex := -1
+	for i, buffered := range s.blockConnectBuffer {
+		if common.BytesToHash([]byte(buffered.Sysblockhash)) == blockHash {
+			foundIndex = i
+			break
+		}
+	}
+
+	if foundIndex == -1 {
+		// Critical mismatch: buffer is non-empty but block not found
+		errMsg := fmt.Sprintf("Critical: buffer non-empty but block [%x] not found during disconnect", blockHash.Bytes()[:4])
+		log.Crit(errMsg)
+		return false, errors.New(errMsg)
+	}
+
+	// Remove the block and descendants from buffer
+	removedBlocks := s.blockConnectBuffer[foundIndex:]
+	s.blockConnectBuffer = s.blockConnectBuffer[:foundIndex]
+
+	log.Info("Buffered blocks disconnected",
+		"removedCount", len(removedBlocks),
+		"disconnectedSysHash", blockHash,
+	)
+
+	return true, nil
+}
+
+// deleteBlock reverts the blockchain by one NEVM block
+func (s *Ethereum) DeleteBlock(nevmBlockDisconnect *types.NEVMBlockDisconnect) error {
+	disconnectHash := common.BytesToHash([]byte(nevmBlockDisconnect.Sysblockhash))
+	// Attempt disconnect from buffer first
+	buffered, err := s.disconnectBufferedBlock(disconnectHash)
+	if err != nil {
+		return err
+	}
+
+	if buffered {
+		// Block was found and disconnected from the buffer, no further action needed.
+		return nil
+	}
+
+	current := s.blockchain.CurrentBlock()
+	if current == nil {
+		return errors.New("deleteBlock: Current block is nil")
+	}
+	currentNumber := current.Number.Uint64()
+	if currentNumber == 0 {
+		log.Warn("Trying to disconnect block 0")
+		return nil
+	}
+
+	pairedSysHash := common.BytesToHash(s.blockchain.ReadSYSHash(currentNumber))
+	// Missing/zero pairing or disconnect is never a match (BytesToHash(nil) == zero).
+	if pairedSysHash == (common.Hash{}) || disconnectHash == (common.Hash{}) || pairedSysHash != disconnectHash {
+		return fmt.Errorf("disconnect does not match current Core/NEVM pairing: tip=%d paired=%x disconnect=%x",
+			currentNumber, pairedSysHash.Bytes()[:4], disconnectHash.Bytes()[:4])
+	}
+
+	parent := s.blockchain.GetBlock(current.ParentHash, currentNumber-1)
+	if parent == nil {
+		return errors.New("deleteBlock: Parent block not found")
+	}
+	headHash, err := s.blockchain.SetCanonical(parent)
+	if err != nil {
+		return err
+	}
+	if parent.Hash() != headHash {
+		return errors.New("deleteBlock: Mismatch after setting canonical head")
+	}
+
+	batch := s.ChainDb().NewBatch()
+	if nevmBlockDisconnect.HasDiff() {
+		for _, entry := range nevmBlockDisconnect.Diff.AddedMNNEVM {
+			addr := common.BytesToAddress(entry.Address)
+			s.blockchain.StoreNEVMAddress(batch, addr, entry.CollateralHeight)
+		}
+		for _, entry := range nevmBlockDisconnect.Diff.UpdatedMNNEVM {
+			oldAddr := common.BytesToAddress(entry.OldAddress)
+			newAddr := common.BytesToAddress(entry.NewAddress)
+			s.blockchain.RemoveNEVMAddress(batch, oldAddr)
+			s.blockchain.StoreNEVMAddress(batch, newAddr, entry.CollateralHeight)
+		}
+		for _, entry := range nevmBlockDisconnect.Diff.RemovedMNNEVM {
+			addr := common.BytesToAddress(entry.Address)
+			s.blockchain.RemoveNEVMAddress(batch, addr)
+		}
+	}
+
+	s.blockchain.DeleteSYSHash(batch, currentNumber)
+	s.blockchain.DeleteBTCCheckpoint(batch, currentNumber)
+	s.blockchain.DeleteDataHashes(batch, currentNumber)
+
+	if err := batch.Write(); err != nil {
+		log.Crit("Failed to write NEVM batch during block disconnect", "err", err)
+	}
+
+	return nil
+}
+
+// SYSCOIN: authorization is one-shot. Core may still be sending the last
+// blocks from IBD, so delay peer admission until the stream is quiet.
+func (s *Ethereum) networkingLoop(start <-chan downloader.StartNetworkEvent, sub event.Subscription) {
+	defer s.wg.Done()
+	defer sub.Unsubscribe()
+	select {
+	case <-s.closeHandler:
+		return
+	case <-sub.Err():
+		return
+	case <-start:
+	}
+	if !s.waitForSyncCompletion() {
+		return
+	}
+	select {
+	case <-s.closeHandler:
+		return
+	default:
+	}
+	if err := s.p2pServer.Start(); err != nil {
+		log.Error("Failed to start NEVM P2P server", "err", err)
+		s.Shutdown()
+		return
+	}
+	if err := s.setupDiscovery(); err != nil {
+		log.Error("Failed to start NEVM protocol discovery", "err", err)
+		s.Shutdown()
+		return
+	}
+	// SYSCOIN: serialize the end of IBD with shutdown.
+	s.lock.Lock()
+	select {
+	case <-s.closeHandler:
+		s.lock.Unlock()
+		return
+	default:
+	}
+	s.handler.peers.SetOpen()
+	s.handler.Start(s.p2pServer.MaxPeers)
+	s.handler.synced.Store(true)
+	s.lock.Unlock()
+	s.Downloader().DoneEvent()
+}
+
+// Waits until no new blocks arrive for 5 consecutive seconds
+func (s *Ethereum) waitForSyncCompletion() bool {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.closeHandler:
+			return false
+		case <-ticker.C:
+			s.lock.Lock()
+			elapsed := time.Now().Unix() - s.timeLastBlock
+			s.lock.Unlock()
+
+			if elapsed >= 5 {
+				return true
+			}
+		}
+	}
 }
 
 // APIs return the collection of RPC services the ethereum package offers.
@@ -471,15 +825,23 @@ func (s *Ethereum) Protocols() []p2p.Protocol {
 // Start implements node.Lifecycle, starting all internal goroutines needed by the
 // Ethereum protocol implementation.
 func (s *Ethereum) Start() error {
-	if err := s.setupDiscovery(); err != nil {
-		return err
+	// SYSCOIN: discovery and P2P wait for Core to request networking.
+	if s.blockchain.Config().SyscoinBlock == nil {
+		if err := s.setupDiscovery(); err != nil {
+			return err
+		}
 	}
 
 	// Regularly update shutdown marker
 	s.shutdownTracker.Start()
 
-	// Start the networking layer
-	s.handler.Start(s.p2pServer.MaxPeers)
+	// SYSCOIN: retain the filter subscriptions even when peer startup is deferred.
+	if s.blockchain.Config().SyscoinBlock != nil {
+		log.Info("SYSCOIN mode active: deferring Ethereum networking and peers")
+		s.handler.peers.SetClosed()
+	} else {
+		s.handler.Start(s.p2pServer.MaxPeers)
+	}
 
 	// Start the connection manager with inclusion-based peer protection.
 	s.dropper.Start(s.p2pServer, func() bool { return !s.Synced() }, s.handler.txTracker.GetAllPeerStats)
@@ -491,6 +853,13 @@ func (s *Ethereum) Start() error {
 	// start log indexer
 	s.filterMaps.Start()
 	go s.updateFilterMapsHeads()
+	// SYSCOIN: unwind all live components if the Core endpoint cannot bind.
+	if s.zmqRep != nil {
+		if err := s.zmqRep.InitZMQListener(); err != nil {
+			s.Stop()
+			return err
+		}
+	}
 	return nil
 }
 
@@ -605,6 +974,30 @@ func (s *Ethereum) setupDiscovery() error {
 // Stop implements node.Lifecycle, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (s *Ethereum) Stop() error {
+	// SYSCOIN: serialize shutdown with deferred peer admission.
+	s.lock.Lock()
+	if s.closeHandler != nil {
+		s.closeHandlerOnce.Do(func() {
+			close(s.closeHandler)
+		})
+	}
+	s.lock.Unlock()
+	// Release pending event posts and join delayed startup before tearing down
+	// discovery, handlers or the chain they use.
+	if s.zmqRep != nil {
+		s.Downloader().CloseNEVMSubscriptions()
+	}
+	s.wg.Wait()
+	// SYSCOIN: stop admission and join every NEVM command before closing its
+	// execution resources or flushing the final accepted buffer.
+	if s.zmqRep != nil {
+		s.zmqRep.Close()
+	}
+	// SYSCOIN: the dispatcher owns block assembly and import. No command
+	// can enter after Close has joined it.
+	if err := s.flushBufferedBlocks(); err != nil {
+		log.Error("Failed to flush buffered blocks on shutdown", "err", err)
+	}
 	// Stop all the peer-related stuff first.
 	s.discmix.Close()
 	s.dropper.Stop()
@@ -625,6 +1018,21 @@ func (s *Ethereum) Stop() error {
 	s.shutdownTracker.Stop()
 
 	s.chainDb.Close()
-
 	return nil
+}
+
+// SYSCOIN: avoid joining the requesting NEVM handler from itself.
+func (s *Ethereum) Shutdown() {
+	log.Info("Shutting down Sysgeth")
+
+	go func() {
+		if err := s.stack.Close(); err != nil {
+			log.Error("Node stack Close error", "err", err)
+		} else {
+			log.Info("Node stack closed gracefully.")
+		}
+
+		s.stack.Wait()
+		log.Info("Node stack shutdown completed.")
+	}()
 }

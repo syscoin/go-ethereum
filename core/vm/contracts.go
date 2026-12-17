@@ -214,12 +214,18 @@ func init() {
 // precompile result cache, forks reusing a set share its cache entries.
 func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
+	// SYSCOIN: Nexus extends the native lookup set independently of Ethereum.
+	case rules.IsNexus:
+		return &PrecompiledContractsNexus
 	case rules.IsBogota:
 		return &PrecompiledContractsOsaka
 	case rules.IsOsaka:
 		return &PrecompiledContractsOsaka
 	case rules.IsPrague:
 		return &PrecompiledContractsPrague
+	// SYSCOIN: Rollux added only the DA lookup to the Berlin set.
+	case rules.IsRollux:
+		return &PrecompiledContractsRollux
 	case rules.IsCancun:
 		return &PrecompiledContractsCancun
 	case rules.IsBerlin:
@@ -241,12 +247,18 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 // ActivePrecompiles returns the precompile addresses enabled with the current configuration.
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
+	// SYSCOIN: Nexus extends the native lookup set independently of Ethereum.
+	case rules.IsNexus:
+		return PrecompiledAddressesNexus
 	case rules.IsBogota:
 		return PrecompiledAddressesOsaka
 	case rules.IsOsaka:
 		return PrecompiledAddressesOsaka
 	case rules.IsPrague:
 		return PrecompiledAddressesPrague
+	// SYSCOIN: Rollux added only the DA lookup to the Berlin set.
+	case rules.IsRollux:
+		return PrecompiledAddressesRollux
 	case rules.IsCancun:
 		return PrecompiledAddressesCancun
 	case rules.IsBerlin:

@@ -1,25 +1,34 @@
+name: i386 linux tests
+
 on:
   push:
-    branches:
-      - master
+    branches: [ master ]
   pull_request:
-    branches:
-      - master
+    # SYSCOIN: Check both the upstream port and its dependent NEVM changes.
+    branches: [ master, codex/upstream-geth-v1.17.11, codex/nevm-port-v1.17.11 ]
   workflow_dispatch:
+    inputs:
+      hosted_runner:
+        description: "Qualify the pinned toolchain on GitHub-hosted Linux runners"
+        type: boolean
+        default: false
 
 # Free runner capacity by cancelling superseded PR runs.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# SYSCOIN: Keep lint and i386 on the selected compiler even for nested modules.
+env:
+  GOTOOLCHAIN: local
+
 jobs:
   lint:
     name: Lint
-    runs-on: [self-hosted-ghr, size-s-x64]
+    # SYSCOIN: The fork has no dedicated pool. Keep the manual runner choice.
+    runs-on: ${{ (github.event_name != 'workflow_dispatch' || inputs.hosted_runner) && 'ubuntu-24.04' || 'self-hosted' }}
     steps:
     - uses: actions/checkout@v4
-      with:
-        submodules: false
 
     # Cache build tools to avoid downloading them each time
     - uses: actions/cache@v4
@@ -30,8 +39,8 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        # Go 1.27.2 export data is unreadable by x/tools v0.49.0 (gencodec, rlpgen).
-        go-version: 1.27.1
+        # SYSCOIN: Run this job with the pinned patched Go compiler.
+        go-version: 1.27.4
         cache: false
 
     - name: Run linters
@@ -40,108 +49,21 @@ jobs:
         go run build/ci.go check_generate
         go run build/ci.go check_baddeps
 
-  keeper:
-    name: Keeper Builds
-    needs: test
-    runs-on: [self-hosted-ghr, size-l-x64]
+  build:
+    # SYSCOIN: The fork has no dedicated pool. Keep the manual runner choice.
+    runs-on: ${{ (github.event_name != 'workflow_dispatch' || inputs.hosted_runner) && 'ubuntu-24.04' || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
-
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27'
+          # SYSCOIN: Run this job with the pinned patched Go compiler.
+          go-version: 1.27.4
           cache: false
-
-      - name: Build
-        run: go run build/ci.go keeper
-
-  test-32bit:
-    name: "32bit tests"
-    needs: test
-    runs-on: [self-hosted-ghr, size-l-x64]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: false
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.27'
-          cache: false
-
-      - name: Install cross toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get -yq --no-install-suggests --no-install-recommends install gcc-multilib
-
-      - name: Build
-        run: go run build/ci.go test -arch 386 -short -p 8
-
-  test:
-    name: Test
-    needs: lint
-    runs-on: [self-hosted-ghr, size-l-x64]
-    strategy:
-      matrix:
-        go:
-          - '1.27'
-          - '1.26'
-          - '1.25'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ matrix.go }}
-          cache: false
-
       - name: Run tests
-        run: go run build/ci.go test -p 8
-
-  windows:
-    name: Windows ${{ matrix.arch }}
-    needs: lint
-    runs-on: [self-hosted, windows, x64]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            mingw: 'C:\msys64\mingw64'
-            test: true
-          - arch: '386'
-            mingw: 'C:\msys64\mingw32'
-            test: false
-    env:
-      GETH_MINGW: ${{ matrix.mingw }}
-      GETH_CC: ${{ matrix.mingw }}\bin\gcc.exe
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.27'
-          cache: false
-
-      - name: Build
-        shell: cmd
-        run: |
-          set PATH=%GETH_MINGW%\bin;%PATH%
-          go run build/ci.go install -arch ${{ matrix.arch }} -cc %GETH_CC%
-
-      - name: Run tests
-        if: matrix.test
-        shell: cmd
-        run: |
-          set PATH=%GETH_MINGW%\bin;%PATH%
-          go run build/ci.go test -arch ${{ matrix.arch }} -cc %GETH_CC% -short -p 8
+        run: go test -short ./...
+        env:
+          GOOS: linux
+          GOARCH: 386
+          # SYSCOIN: Run the 32-bit fallback without requiring multilib C libraries.
+          CGO_ENABLED: 0

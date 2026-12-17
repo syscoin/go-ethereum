@@ -37,7 +37,8 @@ func readCPUTimes() (globalTime, globalWait float64, err error) {
 		loadInfo C.host_cpu_load_info_data_t
 		count    = C.mach_msg_type_number_t(C.HOST_CPU_LOAD_INFO_COUNT)
 	)
-	status := C.host_statistics(C.host_t(C.mach_host_self()), C.HOST_CPU_LOAD_INFO,
+	// SYSCOIN: mach_host_self already returns host_t on Darwin.
+	status := C.host_statistics(C.mach_host_self(), C.HOST_CPU_LOAD_INFO,
 		C.host_info_t(unsafe.Pointer(&loadInfo)), &count)
 	if status != C.KERN_SUCCESS {
 		return 0, 0, errors.New("host_statistics failed")
