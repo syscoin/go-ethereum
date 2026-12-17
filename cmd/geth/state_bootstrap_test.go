@@ -820,3 +820,36 @@ func TestMaybeBootstrapStateDisabledSkipsDefaultBootstrap(t *testing.T) {
 		t.Fatalf("expected chaindata to remain absent when bootstrap is disabled, stat err=%v", err)
 	}
 }
+
+// SYSCOIN: geth --dev runs without a persistent data directory by default.
+func TestMaybeBootstrapStateEphemeralNode(t *testing.T) {
+	stack, err := node.New(&node.Config{Name: "geth"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	if stack.InstanceDir() != "" {
+		t.Fatal("expected an ephemeral node")
+	}
+	for _, tc := range []struct {
+		name, file, url string
+	}{
+		{"no source", "", ""},
+		{"local archive", "state.tar.gz", ""},
+		{"remote archive", "", "https://example.invalid/state.tar.gz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("statebootstrap-dev", flag.ContinueOnError)
+			fs.String(utils.StateBootstrapFileFlag.Name, tc.file, "")
+			fs.String(utils.StateBootstrapURLFlag.Name, tc.url, "")
+			err := maybeBootstrapState(cli.NewContext(cli.NewApp(), fs, nil), stack)
+			if tc.file == "" && tc.url == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "persistent --datadir") {
+				t.Fatalf("expected a persistent datadir error, got %v", err)
+			}
+		})
+	}
+}

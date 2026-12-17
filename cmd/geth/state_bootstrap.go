@@ -88,6 +88,11 @@ func maybeBootstrapState(ctx *cli.Context, stack *node.Node) error {
 		log.Info("State bootstrap disabled; continuing with normal sync")
 		return nil
 	}
+	effectiveURL, defaultURLNetwork, usingDefaultURL := resolveStateBootstrapURL(ctx, cfg.url)
+	effectiveSHA256, defaultNetwork, usingDefaultSHA256 := resolveStateBootstrapSHA256(ctx, cfg.sha256)
+	if cfg.filePath == "" && effectiveURL == "" {
+		return nil
+	}
 	if stack.InstanceDir() == "" {
 		return errors.New("state bootstrap requires persistent --datadir")
 	}
@@ -99,12 +104,6 @@ func maybeBootstrapState(ctx *cli.Context, stack *node.Node) error {
 	}
 	if !install {
 		log.Info("Skipping state bootstrap; existing chaindata detected", "chaindata", chaindataPath)
-		return nil
-	}
-
-	effectiveURL, defaultURLNetwork, usingDefaultURL := resolveStateBootstrapURL(ctx, cfg.url)
-	effectiveSHA256, defaultNetwork, usingDefaultSHA256 := resolveStateBootstrapSHA256(ctx, cfg.sha256)
-	if cfg.filePath == "" && effectiveURL == "" {
 		return nil
 	}
 	statusPath := filepath.Join(stack.InstanceDir(), stateBootstrapStatusFilename)
