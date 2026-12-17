@@ -132,6 +132,8 @@ func TestNEVMPayloadBufferedRetryRetainsProvenance(t *testing.T) {
 }
 
 func TestNEVMCommittedRootContradictions(t *testing.T) {
+	eth, _, _ := newNEVMPairTestEthereum(t, true)
+	comms := &ZMQRep{eth: eth}
 	block := types.NewBlockWithHeader(&types.Header{
 		Number: big.NewInt(1), UncleHash: types.EmptyUncleHash,
 		TxHash: types.EmptyTxsHash, ReceiptHash: types.EmptyReceiptsHash,
@@ -162,7 +164,7 @@ func TestNEVMCommittedRootContradictions(t *testing.T) {
 				}
 				want := nevmConnectTestInvalidReply(pair)
 				for _, result := range []string{
-					(&ZMQRep{}).handleNEVMConnect(encoded.Bytes()),
+					comms.handleNEVMConnectPair(nevmTestPositionedPayload(1, common.Hash{}, encoded.Bytes())),
 					(&ZMQRep{}).handleNEVMValidate(encoded.Bytes()),
 				} {
 					if result != want {
@@ -175,6 +177,8 @@ func TestNEVMCommittedRootContradictions(t *testing.T) {
 }
 
 func TestNEVMCommittedRootRepairableRepresentations(t *testing.T) {
+	eth, _, _ := newNEVMPairTestEthereum(t, true)
+	comms := &ZMQRep{eth: eth}
 	block := types.NewBlockWithHeader(&types.Header{
 		Number: big.NewInt(1), UncleHash: types.EmptyUncleHash,
 		TxHash: types.EmptyTxsHash, ReceiptHash: types.EmptyReceiptsHash,
@@ -211,7 +215,7 @@ func TestNEVMCommittedRootRepairableRepresentations(t *testing.T) {
 				t.Fatalf("replaceable representation returned %q, want %q", got, want)
 			}
 			if mode != "body-tx-root" {
-				if got := (&ZMQRep{}).handleNEVMConnect(encoded.Bytes()); got != want {
+				if got := comms.handleNEVMConnectPair(nevmTestPositionedPayload(1, common.Hash{}, encoded.Bytes())); got != want {
 					t.Fatalf("replaceable connect representation returned %q, want %q", got, want)
 				}
 			}

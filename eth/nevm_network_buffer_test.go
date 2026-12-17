@@ -88,7 +88,7 @@ func newNEVMNetworkBufferEthereum(t *testing.T, gate *nevmDiscoveryStartupGate) 
 func TestNEVMNetworkBufferFixtureImportsWithExplicitFlush(t *testing.T) {
 	eth, _, _, pairs := newNEVMNetworkBufferEthereum(t, nil)
 	reply := nevmConnectTestReply(t, eth)
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[0])); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pairs[0]))); got != "connected" {
 		t.Fatalf("fixture pair admission: %q", got)
 	}
 	if got := reply("nevmcomms", []byte("\x05flush")); got != "flushed" {
@@ -100,7 +100,7 @@ func TestNEVMNetworkBufferFixtureImportsWithExplicitFlush(t *testing.T) {
 func TestNEVMShutdownReturnsFinalFlushError(t *testing.T) {
 	eth, stack, _, pairs := newNEVMNetworkBufferEthereum(t, nil)
 	reply := nevmConnectTestReply(t, eth)
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[0])); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pairs[0]))); got != "connected" {
 		t.Fatalf("buffered pair admission: %q", got)
 	}
 	checkNEVMFirstPairBuffered(t, eth, pairs[0])
@@ -196,7 +196,7 @@ func TestNEVMNetworkActivationDrainsPartialBuffer(t *testing.T) {
 			}
 			eth, _, done, pairs := newNEVMNetworkBufferEthereum(t, gate)
 			reply := nevmConnectTestReply(t, eth)
-			if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[0])); got != "connected" {
+			if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pairs[0]))); got != "connected" {
 				t.Fatalf("partial pair admission: %q", got)
 			}
 			checkNEVMFirstPairBuffered(t, eth, pairs[0])
@@ -222,7 +222,7 @@ func TestNEVMNetworkActivationDrainsPartialBuffer(t *testing.T) {
 				case <-time.After(5 * time.Second):
 					t.Fatal("network worker did not reach startup gate")
 				}
-				if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[1])); got != "connected" {
+				if got := reply("nevmconnectpair", nevmTestPositionedPayload(2, common.BytesToHash([]byte(pairs[0].Sysblockhash)), nevmConnectTestPayload(t, pairs[1]))); got != "connected" {
 					t.Fatalf("pair arriving during startup: %q", got)
 				}
 				last = 1
@@ -241,7 +241,7 @@ func TestNEVMNetworkActivationDrainsPartialBuffer(t *testing.T) {
 			waitNEVMDiscoveryWorker(t, eth)
 			// The following live admission must commit immediately, even though it
 			// is another batch smaller than the normal threshold.
-			if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[last+1])); got != "connected" {
+			if got := reply("nevmconnectpair", nevmTestPositionedPayload(uint64(last+2), common.BytesToHash([]byte(pairs[last].Sysblockhash)), nevmConnectTestPayload(t, pairs[last+1]))); got != "connected" {
 				t.Fatalf("live pair admission: %q", got)
 			}
 			checkNEVMNetworkBufferCommitted(t, eth, pairs[last+1])
@@ -252,14 +252,14 @@ func TestNEVMNetworkActivationDrainsPartialBuffer(t *testing.T) {
 func TestNEVMNetworkActivationRejectsInvalidBufferedTail(t *testing.T) {
 	eth, _, _, pairs := newNEVMNetworkBufferEthereum(t, nil)
 	reply := nevmConnectTestReply(t, eth)
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[0])); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pairs[0]))); got != "connected" {
 		t.Fatalf("valid prefix admission: %q", got)
 	}
 	invalid := *pairs[1]
 	header := invalid.Block.Header()
 	header.Root = common.HexToHash("0xdeadbeef")
 	invalid.Block = invalid.Block.WithSeal(header)
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, &invalid)); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(2, common.BytesToHash([]byte(pairs[0].Sysblockhash)), nevmConnectTestPayload(t, &invalid))); got != "connected" {
 		t.Fatalf("invalid tail was not buffered by ordinary admission: %q", got)
 	}
 	start, echo := nevmNetworkStartCommand(2, []byte(invalid.Sysblockhash))
@@ -276,7 +276,7 @@ func TestNEVMNetworkActivationRejectsInvalidBufferedTail(t *testing.T) {
 	if requested || eth.handler.running.Load() {
 		t.Fatal("incomplete batch authorized peer startup")
 	}
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[1])); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(2, common.BytesToHash([]byte(pairs[0].Sysblockhash)), nevmConnectTestPayload(t, pairs[1]))); got != "connected" {
 		t.Fatalf("replacement admission: %q", got)
 	}
 	if got := reply("nevmcomms", []byte(start)); got != echo {
@@ -295,7 +295,7 @@ func TestNEVMNetworkActivationRetriesLocalFlushError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, pair)); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pair))); got != "connected" {
 		t.Fatalf("buffered admission: %q", got)
 	}
 	if err := eth.chainDb.Delete(key); err != nil {
@@ -310,7 +310,7 @@ func TestNEVMNetworkActivationRetriesLocalFlushError(t *testing.T) {
 	if got := reply("nevmcomms", []byte(start)); !strings.HasPrefix(got, "flush-failed: ") {
 		t.Fatalf("empty queue acknowledged discarded pair: %q", got)
 	}
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, pair)); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pair))); got != "connected" {
 		t.Fatalf("retry admission: %q", got)
 	}
 	if got := reply("nevmcomms", []byte(start)); got != echo {
@@ -326,7 +326,7 @@ func TestNEVMNetworkActivationDefersFutureBlock(t *testing.T) {
 	header := future.Block.Header()
 	header.Time = uint64(time.Now().Add(time.Hour).Unix())
 	future.Block = future.Block.WithSeal(header)
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, &future)); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, &future))); got != "connected" {
 		t.Fatalf("buffered admission: %q", got)
 	}
 	start, _ := nevmNetworkStartCommand(1, []byte(future.Sysblockhash))
@@ -358,7 +358,7 @@ func TestNEVMNetworkActivationChecksGenesisPair(t *testing.T) {
 func TestNEVMNetworkActivationRequiresPair(t *testing.T) {
 	eth, _, _, pairs := newNEVMNetworkBufferEthereum(t, nil)
 	reply := nevmConnectTestReply(t, eth)
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[0])); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pairs[0]))); got != "connected" {
 		t.Fatalf("partial pair admission: %q", got)
 	}
 	if got := reply("nevmcomms", []byte("\fstartnetwork")); got != "startnetwork-v1-required" {
@@ -375,7 +375,7 @@ func TestNEVMNetworkActivationRequiresPair(t *testing.T) {
 func TestNEVMNetworkActivationCancelsWithBufferedTail(t *testing.T) {
 	eth, stack, done, pairs := newNEVMNetworkBufferEthereum(t, nil)
 	reply := nevmConnectTestReply(t, eth)
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[0])); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pairs[0]))); got != "connected" {
 		t.Fatalf("partial pair admission: %q", got)
 	}
 	eth.lock.Lock()
@@ -393,7 +393,7 @@ func TestNEVMNetworkActivationCancelsWithBufferedTail(t *testing.T) {
 func TestNEVMNetworkActivationSerializesAdmissionDuringDrain(t *testing.T) {
 	eth, _, done, pairs := newNEVMNetworkBufferEthereum(t, nil)
 	reply := nevmConnectTestReply(t, eth)
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[0])); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pairs[0]))); got != "connected" {
 		t.Fatalf("partial pair admission: %q", got)
 	}
 	// InsertChain updates its atomic head before publishing this event. Leaving

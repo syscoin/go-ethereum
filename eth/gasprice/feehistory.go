@@ -117,7 +117,12 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 		// rewards were not requested, return null
 		return
 	}
-	if bf.block == nil || (bf.receipts == nil && len(bf.block.Transactions()) != 0) {
+	// SYSCOIN: realized Frame rewards require a receipt at the matching index.
+	if bf.block != nil && len(bf.receipts) != len(bf.block.Transactions()) {
+		bf.err = errors.New("missing receipts for fee history")
+		return
+	}
+	if bf.block == nil {
 		log.Error("Block or receipts are missing while reward percentiles are requested")
 		return
 	}
@@ -134,6 +139,13 @@ func (oracle *Oracle) processBlock(bf *blockFees, percentiles []float64) {
 	sorter := make([]txGasAndReward, len(bf.block.Transactions()))
 	for i, tx := range bf.block.Transactions() {
 		reward, _ := tx.EffectiveGasTip(bf.block.BaseFee())
+		// SYSCOIN: the full-limit quote can differ from the realized price.
+		if tx.Type() == types.FrameTxType {
+			reward, bf.err = frameTip(tx, bf.block.BaseFee(), bf.receipts[i])
+			if bf.err != nil {
+				return
+			}
+		}
 		sorter[i] = txGasAndReward{gasUsed: bf.receipts[i].GasUsed, reward: reward}
 	}
 	slices.SortStableFunc(sorter, func(a, b txGasAndReward) int {

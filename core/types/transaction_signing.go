@@ -108,6 +108,10 @@ func LatestSignerForChainID(chainID *big.Int) Signer {
 
 // SignTx signs the transaction using the given signer and private key.
 func SignTx(tx *Transaction, s Signer, prv *ecdsa.PrivateKey) (*Transaction, error) {
+	// SYSCOIN: reject before invoking an ECDSA signer.
+	if tx.Type() == FrameTxType {
+		return nil, ErrTxTypeNotSupported
+	}
 	h := s.Hash(tx)
 	sig, err := crypto.Sign(h[:], prv)
 	if err != nil {
@@ -131,9 +135,8 @@ func MustSignNewTx(prv *ecdsa.PrivateKey, s Signer, txdata TxData) *Transaction 
 	return tx
 }
 
-// Sender returns the address derived from the signature (V, R, S) using secp256k1
-// elliptic curve and an error if it failed deriving or upon an incorrect
-// signature.
+// Sender recovers an ECDSA signer, or returns a Frame envelope's claimed sender
+// after chain and structural checks. SYSCOIN: Frame authorization requires execution.
 //
 // Sender may cache the address, allowing it to be used regardless of
 // signing method. The cache is invalidated if the cached signer does
@@ -218,6 +221,9 @@ func newModernSigner(chainID *big.Int, fork forks.Fork) Signer {
 		s.legacy = FrontierSigner{}
 	}
 	s.txtypes.set(LegacyTxType)
+	// SYSCOIN: the chain's separate activation rule is enforced at admission
+	// and execution. Sender extraction supplies a claim only, never authority.
+	s.txtypes.set(FrameTxType)
 	// configure tx types
 	if fork >= forks.Berlin {
 		s.txtypes.set(AccessListTxType)
@@ -262,6 +268,13 @@ func (s *modernSigner) Sender(tx *Transaction) (common.Address, error) {
 	if tx.ChainId().Cmp(s.chainID) != 0 {
 		return common.Address{}, errInvalidChainID(tx.ChainId(), s.chainID)
 	}
+	// SYSCOIN: sender extraction alone grants no execution authority.
+	if frame, ok := tx.inner.(*FrameTx); ok {
+		if err := frame.Validate(); err != nil {
+			return common.Address{}, err
+		}
+		return frame.Sender, nil
+	}
 	// 'modern' txs are defined to use 0 and 1 as their recovery
 	// id, add 27 to become equivalent to unprotected Homestead signatures.
 	V, R, S := tx.RawSignatureValues()
@@ -271,7 +284,8 @@ func (s *modernSigner) Sender(tx *Transaction) (common.Address, error) {
 
 func (s *modernSigner) SignatureValues(tx *Transaction, sig []byte) (R, S, V *big.Int, err error) {
 	tt := tx.Type()
-	if !s.supportsType(tt) {
+	// SYSCOIN: Frame witnesses cannot be replaced by ECDSA signatures.
+	if tt == FrameTxType || !s.supportsType(tt) {
 		return nil, nil, nil, ErrTxTypeNotSupported
 	}
 	if tt == LegacyTxType {

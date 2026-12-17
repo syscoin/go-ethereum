@@ -397,6 +397,7 @@ type ChainConfig struct {
 	ShanghaiBlock       *big.Int `json:"shanghaiBlock,omitempty"`       // Rollux switch block (nil = no fork, 0 = already on syscoin)
 	NexusBlock          *big.Int `json:"nexusBlock,omitempty"`          // Nexus switch block (nil = no fork, 0 = already on syscoin)
 	LibertyBlock        *big.Int `json:"libertyBlock,omitempty"`        // Liberty opcode switch block (nil = no fork, 0 = already on syscoin)
+	NEVMFramesBlock     *big.Int `json:"nevmFramesBlock,omitempty"`     // Separate opt-in fork for type 6 and Frame-only precompiles
 	ProofReceiptBlock   *big.Int `json:"proofReceiptBlock,omitempty"`   // NEVM height for native PoDA receipts
 	VaultMigrationBlock *big.Int `json:"vaultMigrationBlock,omitempty"` // Bridge V2 vault balance migration block (nil = no fork)
 	// VaultManagerV2 is the destination for VaultMigrationBlock balance move.
@@ -817,6 +818,14 @@ func (c *ChainConfig) IsProofReceipt(num *big.Int) bool {
 	return isBlockForked(c.ProofReceiptBlock, num)
 }
 
+// IsNEVMFrames restricts Frame execution to explicitly scheduled NEVM chains.
+// Historic Liberty blocks must keep their original opcode and precompile tables.
+func (c *ChainConfig) IsNEVMFrames(num *big.Int) bool {
+	return isBlockForked(c.NEVMFramesBlock, num) && c.ChainID != nil && c.ChainID.IsUint64() &&
+		(c.ChainID.Uint64() == 57 || c.ChainID.Uint64() == 5700) &&
+		c.IsSyscoin(num) && c.IsLiberty(num) && c.IsNexus(num) && c.IsLondon(num)
+}
+
 func (c *ChainConfig) IsLiberty(num *big.Int) bool {
 	return isBlockForked(c.LibertyBlock, num)
 }
@@ -996,6 +1005,11 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		log.Warn("Chain config does not set eip170Block/eip170Time; EIP-170 activation implicitly follows eip158Block. This fallback is deprecated, please set eip170Block/eip170Time explicitly")
 	}
 
+	// SYSCOIN: The NEVM fee schedule uses a single gas dimension.
+	if fork := c.NEVMFramesBlock; fork != nil && (!fork.IsUint64() || !c.IsNEVMFrames(fork) || c.AmsterdamTime != nil) {
+		return fmt.Errorf("nevmFramesBlock %v requires NEVM chain 57 or 5700 with London, Nexus and Liberty and no Amsterdam gas schedule", fork)
+	}
+
 	// SYSCOIN: Receipt indexing relies on the paired Nexus block format.
 	if fork := c.ProofReceiptBlock; fork != nil && (!fork.IsUint64() || !c.IsNexus(fork) || !c.IsSyscoin(fork)) {
 		return fmt.Errorf("proofReceiptBlock %v requires Syscoin and Nexus", fork)
@@ -1154,6 +1168,9 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	}
 	if isForkBlockIncompatible(c.LibertyBlock, newcfg.LibertyBlock, headNumber) {
 		return newBlockCompatError("Liberty fork block", c.LibertyBlock, newcfg.LibertyBlock)
+	}
+	if isForkBlockIncompatible(c.NEVMFramesBlock, newcfg.NEVMFramesBlock, headNumber) {
+		return newBlockCompatError("NEVM Frame fork block", c.NEVMFramesBlock, newcfg.NEVMFramesBlock)
 	}
 	if isForkBlockIncompatible(c.ProofReceiptBlock, newcfg.ProofReceiptBlock, headNumber) {
 		return newBlockCompatError("Proof receipt fork block", c.ProofReceiptBlock, newcfg.ProofReceiptBlock)
@@ -1472,6 +1489,7 @@ type Rules struct {
 	IsAmsterdam, IsBogota                                   bool
 	// SYSCOIN: NEVM rules are independent of Ethereum fork timestamps.
 	IsSyscoin, IsRollux, IsNexus, IsLiberty, IsProofReceipt bool
+	IsNEVMFrames                                            bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -1504,5 +1522,6 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsNexus:        c.IsNexus(num),
 		IsLiberty:      c.IsLiberty(num),
 		IsProofReceipt: c.IsProofReceipt(num),
+		IsNEVMFrames:   c.IsNEVMFrames(num),
 	}
 }

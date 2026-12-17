@@ -54,8 +54,16 @@ type txJSON struct {
 	Commitments []kzg4844.Commitment `json:"commitments,omitempty"`
 	Proofs      []kzg4844.Proof      `json:"proofs,omitempty"`
 
-	// Only used for encoding:
-	Hash common.Hash `json:"hash"`
+	// SYSCOIN: canonical Frame transactions have an aggregate fee budget.
+	Raw          hexutil.Bytes     `json:"raw,omitempty"`
+	FrameProfile string            `json:"frameProfile,omitempty"`
+	Sender       *common.Address   `json:"sender,omitempty"`
+	From         *common.Address   `json:"from,omitempty"`
+	MaxTotalFee  *hexutil.Big      `json:"maxTotalFee,omitempty"`
+	Frames       []Frame           `json:"frames,omitempty"`
+	NonceKeys    []json.RawMessage `json:"nonceKeys,omitempty"`
+
+	Hash *common.Hash `json:"hash"`
 }
 
 // yParityValue returns the YParity value from JSON. For backwards-compatibility reasons,
@@ -82,11 +90,34 @@ func (tx *txJSON) yParityValue() (*big.Int, error) {
 func (tx *Transaction) MarshalJSON() ([]byte, error) {
 	var enc txJSON
 	// These are set for all tx types.
-	enc.Hash = tx.Hash()
+	// SYSCOIN: distinguish a missing ID from an explicitly supplied zero ID.
+	hash := tx.Hash()
+	enc.Hash = &hash
 	enc.Type = hexutil.Uint64(tx.Type())
 
 	// Other fields are set conditionally depending on tx type.
 	switch itx := tx.inner.(type) {
+	case *FrameTx: // SYSCOIN: preserve both wire bytes and signed fields.
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		enc.Raw = raw
+		enc.FrameProfile = "eip8141"
+		enc.From = &itx.Sender
+		enc.Sender = &itx.Sender
+		enc.ChainID = (*hexutil.Big)(itx.ChainID)
+		enc.Nonce = (*hexutil.Uint64)(&itx.Nonce)
+		gas := hexutil.Uint64(tx.Gas())
+		enc.Gas = &gas
+		enc.MaxTotalFee = (*hexutil.Big)(itx.MaxFee)
+		enc.MaxFeePerGas = (*hexutil.Big)(tx.GasFeeCap())
+		enc.MaxPriorityFeePerGas = (*hexutil.Big)(itx.Tip)
+		enc.GasPrice = enc.MaxFeePerGas
+		enc.Frames = itx.Frames
+		enc.Value = (*hexutil.Big)(tx.Value())
+		enc.Input = new(hexutil.Bytes)
+
 	case *LegacyTx:
 		enc.Nonce = (*hexutil.Uint64)(&itx.Nonce)
 		enc.To = tx.To()
@@ -183,8 +214,18 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 	}
 
 	// Decode / verify fields according to transaction type.
+	// SYSCOIN: refuse an ambiguous legacy interpretation of a Frame.
+	if dec.Type != FrameTxType && (dec.FrameProfile != "" || dec.Frames != nil || dec.MaxTotalFee != nil) {
+		return errFrameWire
+	}
 	var inner TxData
 	switch dec.Type {
+	case FrameTxType: // SYSCOIN
+		inner, err = decodeFrameJSON(&dec)
+		if err != nil {
+			return err
+		}
+
 	case LegacyTxType:
 		var itx LegacyTx
 		inner = &itx

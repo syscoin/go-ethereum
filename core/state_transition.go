@@ -41,7 +41,8 @@ type ExecutionResult struct {
 	ReturnData []byte // Returned data from evm(function result or data supplied with revert opcode)
 
 	// GasUsage is the EIP-8037 gas settlement reported to tracers, nil before Amsterdam.
-	GasUsage *tracing.TxGasUsage
+	GasUsage     *tracing.TxGasUsage
+	frameReceipt *types.Receipt // SYSCOIN: finalized frame outcomes, fee and log partitions.
 }
 
 // Unwrap returns the internal evm error which allows us for further
@@ -269,6 +270,7 @@ func toWordSize(size uint64) uint64 {
 // A Message contains the data derived from a single transaction that is relevant to state
 // processing.
 type Message struct {
+	frame                 *types.Transaction // SYSCOIN: type 6 has no single destination or ECDSA signature.
 	To                    *common.Address
 	From                  common.Address
 	Nonce                 uint64
@@ -386,6 +388,10 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, baseFee *big.In
 		// the overflow check is not required.
 		msg.GasPrice = uint256.MustFromBig(effectiveGasPrice)
 	}
+	// SYSCOIN: carry the complete authorization and execution envelope.
+	if tx.Type() == types.FrameTxType {
+		msg.frame = tx
+	}
 	return msg, nil
 }
 
@@ -403,6 +409,10 @@ func ApplyMessage(evm *vm.EVM, msg *Message, gp *GasPool) (*ExecutionResult, err
 		gp = NewGasPool(msg.GasLimit)
 	}
 	evm.SetTxContext(NewEVMTxContext(msg))
+	// SYSCOIN: reserve gas and authorize via the account before dispatching SENDER calls.
+	if msg.frame != nil {
+		return applyNEVMFrame(evm, msg.frame, gp)
+	}
 	return newStateTransition(evm, msg, gp).execute()
 }
 

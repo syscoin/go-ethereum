@@ -42,6 +42,10 @@ type Contract struct {
 	IsDeployment bool
 	IsSystemCall bool
 
+	// SYSCOIN: The vault must see the entry call itself, including a UUPS delegate
+	// executing that same calldata. An ordinary child call loses this marker.
+	frameVaultEntry bool
+
 	// Gas carries the unified gas state for this frame: running balance,
 	// reservoir, and per-frame usage accumulators. See GasBudget.
 	Gas   GasBudget

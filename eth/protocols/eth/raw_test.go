@@ -11,14 +11,20 @@ package eth
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/ethereum/go-ethereum/p2p/tracker"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/trie"
 )
@@ -144,6 +150,10 @@ func TestRawBodyAndReceiptHashing(t *testing.T) {
 			txs[i] = types.NewTx(&types.DynamicFeeTx{Nonce: uint64(i)})
 		}
 	}
+	txs[128] = types.NewTx(&types.FrameTx{
+		ChainID: common.Big1, Nonce: 128, Sender: common.Address{1}, MaxFee: big.NewInt(1000000),
+		Frames: []types.Frame{{Mode: types.FrameModeVerify, Flags: types.FrameApprovePayment | types.FrameApproveExecution, ExecutionGas: 50000}},
+	})
 	// A consensus body is not subject to the mempool's individual size limit.
 	txs[0] = types.NewTx(&types.LegacyTx{Data: make([]byte, 256*1024)})
 	wds := types.Withdrawals{{Index: 1, Address: common.Address{1}}}
@@ -178,6 +188,9 @@ func TestRawBodyAndReceiptHashing(t *testing.T) {
 	for i := range receipts {
 		receipts[i] = &types.Receipt{Type: txs[i].Type(), Status: 1, CumulativeGasUsed: uint64(i + 1), Logs: []*types.Log{{Address: common.Address{byte(i)}, Topics: []common.Hash{{1}}, Data: []byte{1, 2}}}}
 	}
+	if err := receipts[128].SetFrameResults(common.Address{1}, []types.FrameReceipt{{Status: types.ReceiptStatusSuccessful, Logs: receipts[128].Logs}}); err != nil {
+		t.Fatal(err)
+	}
 	for _, r := range receipts {
 		r.Bloom = types.CreateBloom(r)
 	}
@@ -191,5 +204,208 @@ func TestRawBodyAndReceiptHashing(t *testing.T) {
 	}
 	if got := types.DeriveSha(decoded.Derivable(), trie.NewStackTrie(nil)); got != types.DeriveSha(receipts, trie.NewStackTrie(nil)) {
 		t.Fatal("raw receipt root differs from decoded root")
+	}
+}
+
+// Serve compact receipts from disk and verify both upstream reply wrappers.
+func TestFrameReceiptResponse(t *testing.T) {
+	for _, version := range ProtocolVersions {
+		t.Run(fmt.Sprintf("eth%d", version), func(t *testing.T) { testFrameReceiptResponse(t, version) })
+	}
+}
+
+func testFrameReceiptResponse(t *testing.T, version uint) {
+	backend := newTestBackend(0)
+	defer backend.close()
+	tx := types.NewTx(&types.FrameTx{
+		ChainID: backend.chain.Config().ChainID, Sender: testAddr, MaxFee: big.NewInt(1000000),
+		Frames: []types.Frame{
+			{Mode: types.FrameModeVerify, Flags: types.FrameApprovePayment | types.FrameApproveExecution, ExecutionGas: 50000},
+			{Mode: types.FrameModeSender, ExecutionGas: 50000},
+		},
+	})
+	intrinsic, floor, _, err := tx.FrameTx().GasLimits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := &types.Receipt{CumulativeGasUsed: max(floor, intrinsic+21000)}
+	if err := receipt.SetFrameResults(testAddr, []types.FrameReceipt{
+		{Status: types.ReceiptStatusSuccessful, GasUsed: types.FrameGasUsed{Execution: 10000}},
+		{Status: types.ReceiptStatusSuccessful, GasUsed: types.FrameGasUsed{Execution: 11000}, Logs: []*types.Log{{Address: testAddr, Data: []byte{1, 2}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := receipt.ValidateFrameResults(tx); err != nil {
+		t.Fatal(err)
+	}
+	receipts := types.Receipts{receipt}
+	header := &types.Header{Number: common.Big1, BaseFee: common.Big1, GasLimit: tx.Gas(), GasUsed: receipt.CumulativeGasUsed}
+	body := &types.Body{Transactions: types.Transactions{tx}}
+	block := types.NewBlock(header, body, receipts, trie.NewStackTrie(nil))
+	rawdb.WriteBlock(backend.db, block)
+	rawdb.WriteReceipts(backend.db, block.Hash(), block.NumberU64(), receipts)
+	disk := rawdb.ReadReceiptsRLP(backend.db, block.Hash(), block.NumberU64())
+	rw := new(responseTestRW)
+	peer := NewPeer(version, p2p.NewPeer(enode.ID{}, "test", nil), rw, nil, nil, backend.chain.Config())
+	defer peer.Close()
+	sink := make(chan *Response)
+	hashes := []common.Hash{block.Hash()}
+	req, err := peer.RequestReceipts(hashes, []uint64{block.NumberU64()}, []uint64{block.GasUsed()}, []uint64{block.Time()}, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer req.Close()
+	var packet any
+	var handler msgHandler
+	if version == ETH69 {
+		packet = ReceiptsPacket69{RequestId: rw.id, List: ServiceGetReceiptsQuery69(backend.chain, hashes)}
+		handler = handleReceipts69
+	} else {
+		answer, incomplete := serviceGetReceiptsQuery70(backend.chain, hashes, 0)
+		if incomplete {
+			t.Fatal("small receipt split")
+		}
+		packet = ReceiptsPacket70{RequestId: rw.id, List: answer}
+		handler = handleReceipts70
+	}
+	encoded, err := rlp.EncodeToBytes(packet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- handler(backend, decoder{encoded}, peer) }()
+	select {
+	case res := <-sink:
+		res.Done <- nil
+		stored, ok := res.Res.(*ReceiptsRLPResponse)
+		if !ok || len(*stored) != 1 || !bytes.Equal((*stored)[0], disk) {
+			t.Fatalf("storage receipt changed: %T", res.Res)
+		}
+		hashes, ok := res.Meta.([]common.Hash)
+		if !ok || len(hashes) != 1 || hashes[0] != block.ReceiptHash() {
+			t.Fatalf("wrong receipt root: %v", res.Meta)
+		}
+	case err := <-done:
+		t.Fatalf("response rejected: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("receipt dispatch timeout")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFramePartialReceiptBudget(t *testing.T) {
+	const activation = uint64(1_000_000)
+	cfg := *params.SyscoinChainConfig
+	cfg.NEVMFramesBlock = new(big.Int).SetUint64(activation)
+	p := &Peer{chainConfig: &cfg}
+	r := &types.Receipt{CumulativeGasUsed: types.FrameMinGas}
+	if err := r.SetFrameResults(common.Address{1}, []types.FrameReceipt{{Status: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	list := NewReceiptList(types.Receipts{r})
+	for _, tt := range []struct {
+		height, gas uint64
+		ok          bool
+	}{
+		{activation - 1, types.FrameMinGas, false},
+		{activation, types.FrameMinGas - 1, false},
+		{activation, types.FrameMinGas, true},
+	} {
+		if _, err := p.validateBlockReceipts(list, 0, 0, tt.gas, tt.height, 0); (err == nil) != tt.ok {
+			t.Fatalf("height %d gas %d: %v", tt.height, tt.gas, err)
+		}
+	}
+	if err := r.SetFrameResults(common.Address{1}, []types.FrameReceipt{{Status: 1}, {Status: 1, Logs: []*types.Log{{Data: make([]byte, 5000)}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.validateBlockReceipts(NewReceiptList(types.Receipts{r}), 0, 0, types.FrameMinGas, activation, 0); err == nil {
+		t.Fatal("unfunded nested log accepted into partial buffer")
+	}
+}
+
+// frameFragmentRW records the protocol's actual continuation request, including
+// the receipt offset. The dispatcher's completion channel synchronizes reads.
+type frameFragmentRW struct {
+	responseTestRW
+	requests []GetReceiptsPacket70
+}
+
+func (rw *frameFragmentRW) WriteMsg(msg p2p.Msg) error {
+	var q GetReceiptsPacket70
+	if err := msg.Decode(&q); err != nil {
+		return err
+	}
+	rw.requests = append(rw.requests, q)
+	return nil
+}
+
+func TestFrameReceiptFragmentedDispatch(t *testing.T) {
+	frame := &types.Receipt{CumulativeGasUsed: 80_000}
+	if err := frame.SetFrameResults(testAddr, []types.FrameReceipt{
+		{Status: types.ReceiptStatusSuccessful},
+		{Status: types.ReceiptStatusSuccessful, Logs: []*types.Log{{Address: testAddr, Data: []byte{1, 2}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	all := types.Receipts{frame, {Type: types.DynamicFeeTxType, Status: 1, CumulativeGasUsed: 101_000}}
+	disk := types.EncodeBlockReceiptLists([]types.Receipts{all})[0]
+	root := types.DeriveSha(all, trie.NewStackTrie(nil))
+	config := *params.SyscoinChainConfig
+	config.NEVMFramesBlock = big.NewInt(1_000_000)
+	for _, version := range []uint{ETH70, ETH71, ETH72} {
+		t.Run(fmt.Sprintf("eth%d", version), func(t *testing.T) {
+			rw := new(frameFragmentRW)
+			peer := NewPeer(version, p2p.NewPeer(enode.ID{}, "test", nil), rw, nil, nil, &config)
+			defer peer.Close()
+			sink := make(chan *Response)
+			req, err := peer.RequestReceipts([]common.Hash{{1}}, []uint64{1_000_000}, []uint64{101_000}, []uint64{0}, sink)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer req.Close()
+			if len(rw.requests) != 1 || rw.requests[0].FirstBlockReceiptIndex != 0 {
+				t.Fatalf("initial request: %+v", rw.requests)
+			}
+			fragment := func(items types.Receipts, more bool) decoder {
+				packet := ReceiptsPacket70{RequestId: rw.requests[0].RequestId, LastBlockIncomplete: more}
+				if err := packet.List.Append(NewReceiptList(items)); err != nil {
+					t.Fatal(err)
+				}
+				return decoder{encodeFrameFixture(t, packet)}
+			}
+			if err := handleReceipts70(nil, fragment(all[:1], true), peer); err != nil {
+				t.Fatal(err)
+			}
+			if len(rw.requests) != 2 || rw.requests[1].RequestId != rw.requests[0].RequestId || rw.requests[1].FirstBlockReceiptIndex != 1 {
+				t.Fatalf("wrong continuation: %+v", rw.requests)
+			}
+			last := fragment(all[1:], false)
+			done := make(chan error, 1)
+			go func() { done <- handleReceipts70(nil, last, peer) }()
+			select {
+			case res := <-sink:
+				res.Done <- nil
+				saved, ok := res.Res.(*ReceiptsRLPResponse)
+				if !ok || len(*saved) != 1 || !bytes.Equal((*saved)[0], disk) {
+					t.Fatal("wrong mixed storage receipts")
+				}
+				hashes, ok := res.Meta.([]common.Hash)
+				if !ok || len(hashes) != 1 || hashes[0] != root || res.Roundtrips != 2 {
+					t.Fatalf("wrong reassembled root or roundtrip count: %v %d", hashes, res.Roundtrips)
+				}
+			case err := <-done:
+				t.Fatalf("receipt not dispatched: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("receipt dispatch timeout")
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if err := handleReceipts70(nil, last, peer); !errors.Is(err, tracker.ErrNoMatchingRequest) {
+				t.Fatalf("duplicate final fragment: %v", err)
+			}
+		})
 	}
 }

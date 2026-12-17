@@ -22,6 +22,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/misc/eip1559" // SYSCOIN: admission uses the child base fee.
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -69,6 +70,33 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	// smaller than the maximum limit the pool can meaningfully handle
 	if tx.Size() > opts.MaxSize {
 		return fmt.Errorf("%w: transaction size %v, limit %v", ErrOversizedData, tx.Size(), opts.MaxSize)
+	}
+	if tx.Type() == types.FrameTxType {
+		// SYSCOIN: a nil envelope target denotes per-frame recipients, not
+		// contract creation. Static Frame checks already include the floor.
+		child := new(big.Int).Add(head.Number, common.Big1)
+		if !opts.Config.IsNEVMFrames(child) {
+			return core.ErrTxTypeNotSupported
+		}
+		if _, err := types.Sender(signer, tx); err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidSender, err)
+		}
+		if tx.Gas() > head.GasLimit {
+			return ErrGasLimit
+		}
+		if opts.Config.IsLondon(head.Number) && head.BaseFee == nil {
+			return errors.New("missing parent base fee for Frame transaction")
+		}
+		// A signed tip can exceed the aggregate budget. Only the portion
+		// payable at the next block's base fee counts for pool admission.
+		tip, err := tx.EffectiveGasTip(eip1559.CalcBaseFee(opts.Config, head))
+		if err != nil {
+			return err
+		}
+		if tip.Cmp(opts.MinTip) < 0 {
+			return fmt.Errorf("%w: Frame tip %v, minimum needed %v", ErrTxGasPriceTooLow, tip, opts.MinTip)
+		}
+		return nil
 	}
 	// Ensure only transactions that have been enabled are accepted
 	rules := opts.Config.Rules(head.Number, head.Difficulty.Sign() == 0, head.Time)
@@ -225,6 +253,10 @@ func validateCellsOsaka(sidecar *types.BlobTxCellSidecar) error {
 // validation across the different pools without having to duplicate those checks.
 type ValidationOptionsWithState struct {
 	State *state.StateDB // State database to check nonces and balances against
+	// SYSCOIN: Frame approvals must execute against the same parent state
+	// used for balances and nonces. Only Frame-capable pools supply these.
+	Config *params.ChainConfig
+	Head   *types.Header
 
 	// FirstNonceGap is an optional callback to retrieve the first nonce gap in
 	// the list of pooled transactions of a specific account. If this method is
@@ -261,6 +293,16 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	next := opts.State.GetNonce(from)
 	if next > tx.Nonce() {
 		return fmt.Errorf("%w: next nonce %v, tx nonce %v", core.ErrNonceTooLow, next, tx.Nonce())
+	}
+	if tx.Type() == types.FrameTxType {
+		// SYSCOIN: never validate a claim without the corresponding parent.
+		if opts.Config == nil || opts.Head == nil {
+			return core.ErrTxTypeNotSupported
+		}
+		// Future approvals can depend on a key rotation at the preceding nonce.
+		if next < tx.Nonce() {
+			return fmt.Errorf("%w: next nonce %v, tx nonce %v", core.ErrNonceTooHigh, next, tx.Nonce())
+		}
 	}
 	// Ensure the transaction doesn't produce a nonce gap in pools that do not
 	// support arbitrary orderings
@@ -299,6 +341,10 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 				return fmt.Errorf("%w: pooled %d txs", ErrAccountLimitExceeded, used)
 			}
 		}
+	}
+	if tx.Type() == types.FrameTxType {
+		// SYSCOIN: require an actual account approval before admission.
+		return core.ValidateNEVMFrame(opts.Config, opts.Head, opts.State, tx)
 	}
 	return nil
 }

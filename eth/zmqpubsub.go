@@ -129,8 +129,9 @@ func (zmq *ZMQRep) handleNEVMComms(command string) string {
 	switch command {
 	case "\x0fconnect-pair-v1":
 		return "connect-pair-v1"
+	// SYSCOIN: The old request omits the execution height and the previous SYS hash.
 	case "\x0aconnect-v1":
-		return "connect-v1"
+		return "connect-pair-v1-required"
 	case "\x0apayload-v1":
 		return "payload-v1"
 	case "\x05flush":
@@ -251,13 +252,8 @@ func (zmq *ZMQRep) InitZMQListener() error {
 						zmq.eth.Shutdown()
 						return
 					}
-				} else if strTopic == "nevmconnect" || strTopic == "nevmconnectpair" {
-					var result string
-					if strTopic == "nevmconnectpair" {
-						result = zmq.handleNEVMConnectPair(msg.Frames[1])
-					} else {
-						result = zmq.handleNEVMConnect(msg.Frames[1])
-					}
+				} else if strTopic == "nevmconnectpair" {
+					result := zmq.handleNEVMConnectPair(msg.Frames[1])
 					msgSend := zmq4.NewMsgFrom([]byte(strTopic), []byte(result))
 					if err := zmq.rep.SendMulti(msgSend); err != nil {
 						log.Error("ZMQ send error", "topic", strTopic, "err", err)

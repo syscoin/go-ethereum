@@ -1644,3 +1644,6 @@ func (s *StateDB) markUpdate(addr common.Address) {
 func (s *StateDB) Witness() *stateless.Witness {
 	return s.witness
 }
+
+// SYSCOIN: preserve the surviving log journal for per-Frame receipt boundaries.
+func (s *StateDB) CurrentTxLogs() []*types.Log { return s.logs[s.thash] }

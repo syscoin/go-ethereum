@@ -277,7 +277,8 @@ func (bc *BlockChain) GetCanonicalReceipt(tx *types.Transaction, blockHash commo
 		return nil, err
 	}
 	signer := types.MakeSigner(bc.chainConfig, new(big.Int).SetUint64(blockNumber), header.Time)
-	receipt.DeriveFields(signer, types.DeriveReceiptContext{
+	// SYSCOIN: a single receipt must pass the same checks as full block history.
+	if err := receipt.DeriveFields(signer, types.DeriveReceiptContext{
 		BlockHash:    blockHash,
 		BlockNumber:  blockNumber,
 		BlockTime:    header.Time,
@@ -287,7 +288,9 @@ func (bc *BlockChain) GetCanonicalReceipt(tx *types.Transaction, blockHash commo
 		LogIndex:     ctx.LogIndex,
 		Tx:           tx,
 		TxIndex:      uint(txIndex),
-	})
+	}); err != nil {
+		return nil, err
+	}
 	return receipt, nil
 }
 

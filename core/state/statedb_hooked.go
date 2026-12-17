@@ -293,3 +293,6 @@ func (s *hookedStateDB) Finalise(rules params.Rules) *bal.ConstructionBlockAcces
 func (s *hookedStateDB) SetTxContext(thash common.Hash, ti int, blockAccessIndex uint32) {
 	s.inner.SetTxContext(thash, ti, blockAccessIndex)
 }
+
+// SYSCOIN: preserve the surviving log journal for per-Frame receipt boundaries.
+func (s *hookedStateDB) CurrentTxLogs() []*types.Log { return s.inner.CurrentTxLogs() }

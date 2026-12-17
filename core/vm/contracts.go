@@ -215,6 +215,10 @@ func init() {
 func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
 	// SYSCOIN: proof receipts are gated separately from the original Nexus reads.
+	case rules.IsNEVMFrames && rules.IsProofReceipt:
+		return &precompiledContractsFramesReceipt
+	case rules.IsNEVMFrames:
+		return &precompiledContractsFrames
 	case rules.IsProofReceipt:
 		return &precompiledContractsProofReceipt
 	case rules.IsNexus:
@@ -250,6 +254,10 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
 	// SYSCOIN: proof receipts are gated separately from the original Nexus reads.
+	case rules.IsNEVMFrames && rules.IsProofReceipt:
+		return precompiledAddressesFramesReceipt
+	case rules.IsNEVMFrames:
+		return precompiledAddressesFrames
 	case rules.IsProofReceipt:
 		return precompiledAddressesProofReceipt
 	case rules.IsNexus:

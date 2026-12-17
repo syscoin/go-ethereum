@@ -367,7 +367,13 @@ func makeReceipt(evm *vm.EVM, result *ExecutionResult, statedb *state.StateDB, b
 	}
 
 	// If the transaction created a contract, store the creation address in the receipt.
-	if tx.To() == nil {
+	// SYSCOIN: a type-6 envelope has no outer create or single recipient.
+	if result.frameReceipt != nil {
+		receipt = result.frameReceipt
+		receipt.TxHash = tx.Hash()
+		receipt.GasUsed = result.UsedGas
+		receipt.CumulativeGasUsed = cumulativeGas
+	} else if tx.To() == nil {
 		receipt.ContractAddress = crypto.CreateAddress(evm.TxContext.Origin, tx.Nonce())
 	}
 

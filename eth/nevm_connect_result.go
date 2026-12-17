@@ -12,7 +12,6 @@ import (
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 // nevmInvalidBlockError retains the pair that actually failed validation, which
@@ -86,19 +85,6 @@ func nevmBlockResult(err error, success, errorPrefix string) string {
 		return "invalid:" + encodeSyscoinDisplayHash(invalid.nevmHash[:]) + ":" + encodeSyscoinDisplayHash(invalid.sysHash[:])
 	}
 	return errorPrefix + err.Error()
-}
-
-func (zmq *ZMQRep) handleNEVMConnect(payload []byte) string {
-	var pair types.NEVMBlockConnect
-	if err := pair.Deserialize(payload); err != nil {
-		log.Error("addBlockSub Deserialize", "err", err)
-		return nevmConnectResult(nevmConnectError(err, &pair))
-	}
-	err := zmq.eth.AddBlock(&pair)
-	if err != nil {
-		log.Error("addBlockSub AddBlock", "err", err)
-	}
-	return nevmConnectResult(err)
 }
 
 // SYSCOIN: the fixed prefix uses uint64 little endian and the raw serialized

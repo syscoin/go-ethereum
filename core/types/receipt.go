@@ -32,7 +32,9 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
-//go:generate go run github.com/fjl/gencodec -type Receipt -field-override receiptMarshaling -out gen_receipt_json.go
+// SYSCOIN: keep the Frame projection checks outside the generated codec.
+//
+//go:generate go run github.com/fjl/gencodec -type receiptJSON -field-override receiptMarshaling -out gen_receipt_json.go
 
 var (
 	receiptStatusFailedRLP     = []byte{}
@@ -59,11 +61,17 @@ type Receipt struct {
 	Bloom             Bloom  `json:"logsBloom"         gencodec:"required"`
 	Logs              []*Log `json:"logs"              gencodec:"required"`
 
+	// SYSCOIN: for type 6 only the cumulative charge, payer and individual frame
+	// results enter the receipt trie. Status, bloom and flat logs are projections.
+	Payer         *common.Address `json:"payer,omitempty"`
+	FrameReceipts []FrameReceipt  `json:"frameReceipts,omitempty"`
+
 	// Implementation fields: These fields are added by geth when processing a transaction.
 	TxHash            common.Hash    `json:"transactionHash" gencodec:"required"`
 	ContractAddress   common.Address `json:"contractAddress"`
 	GasUsed           uint64         `json:"gasUsed" gencodec:"required"`
-	EffectiveGasPrice *big.Int       `json:"effectiveGasPrice"` // required, but tag omitted for backwards compatibility
+	EffectiveGasPrice *big.Int       `json:"effectiveGasPrice"`      // required, but tag omitted for backwards compatibility
+	FrameFeePaid      *big.Int       `json:"frameFeePaid,omitempty"` // SYSCOIN
 	BlobGasUsed       uint64         `json:"blobGasUsed,omitempty"`
 	BlobGasPrice      *big.Int       `json:"blobGasPrice,omitempty"`
 
@@ -74,13 +82,17 @@ type Receipt struct {
 	TransactionIndex uint        `json:"transactionIndex"`
 }
 
+// SYSCOIN: receiptJSON keeps regenerated field conversions separate from Frame invariants.
+type receiptJSON Receipt
+
 type receiptMarshaling struct {
-	Type              hexutil.Uint64
+	Type              receiptTypeJSON // SYSCOIN
 	PostState         hexutil.Bytes
 	Status            hexutil.Uint64
 	CumulativeGasUsed hexutil.Uint64
 	GasUsed           hexutil.Uint64
 	EffectiveGasPrice *hexutil.Big
+	FrameFeePaid      *hexutil.Big // SYSCOIN
 	BlobGasUsed       hexutil.Uint64
 	BlobGasPrice      *hexutil.Big
 	BlockNumber       *hexutil.Big
@@ -136,6 +148,10 @@ func (r *Receipt) EncodeRLP(w io.Writer) error {
 
 // encodeTyped writes the canonical encoding of a typed receipt to w.
 func (r *Receipt) encodeTyped(data *receiptRLP, w *bytes.Buffer) error {
+	// SYSCOIN: typed Frame receipts omit the legacy summary fields.
+	if r.Type == FrameTxType {
+		return r.encodeFrame(w)
+	}
 	w.WriteByte(r.Type)
 	return rlp.Encode(w, data)
 }
@@ -205,6 +221,8 @@ func (r *Receipt) decodeTyped(b []byte) error {
 		return errShortTypedReceipt
 	}
 	switch b[0] {
+	case FrameTxType: // SYSCOIN
+		return r.decodeFrame(b[1:])
 	case DynamicFeeTxType, AccessListTxType, BlobTxType, SetCodeTxType:
 		var data receiptRLP
 		err := rlp.DecodeBytes(b[1:], &data)
@@ -219,7 +237,8 @@ func (r *Receipt) decodeTyped(b []byte) error {
 }
 
 func (r *Receipt) setFromRLP(data receiptRLP) error {
-	r.CumulativeGasUsed, r.Bloom, r.Logs = data.CumulativeGasUsed, data.Bloom, data.Logs
+	// SYSCOIN: clear prior Frame metadata when reusing a decode destination.
+	*r = Receipt{Type: r.Type, CumulativeGasUsed: data.CumulativeGasUsed, Bloom: data.Bloom, Logs: data.Logs}
 	return r.setStatus(data.PostStateOrStatus)
 }
 
@@ -252,6 +271,8 @@ func (r *Receipt) statusEncoding() []byte {
 func (r *Receipt) Size() common.StorageSize {
 	size := common.StorageSize(unsafe.Sizeof(*r)) + common.StorageSize(len(r.PostState))
 	size += common.StorageSize(len(r.Logs)) * common.StorageSize(unsafe.Sizeof(Log{}))
+	// SYSCOIN: nested logs already contribute to the flat log size.
+	size += common.StorageSize(len(r.FrameReceipts)) * common.StorageSize(unsafe.Sizeof(FrameReceipt{}))
 	for _, log := range r.Logs {
 		size += common.StorageSize(len(log.Topics)*common.HashLength + len(log.Data))
 	}
@@ -273,12 +294,37 @@ type DeriveReceiptContext struct {
 
 // DeriveFields fills the receipt with computed fields based on consensus
 // data and contextual infos like containing block and transactions.
-func (r *Receipt) DeriveFields(signer Signer, context DeriveReceiptContext) {
+func (r *Receipt) DeriveFields(signer Signer, context DeriveReceiptContext) error {
+	// SYSCOIN: both receipt-by-hash and complete block retrieval must
+	// validate the stored outcome partition before changing the receipt.
+	var paid *big.Int
+	if frame, ok := context.Tx.inner.(*FrameTx); ok {
+		if err := r.ValidateFrameResults(context.Tx); err != nil {
+			return err
+		}
+		if context.GasUsed == 0 {
+			return errors.New("empty frame gas usage")
+		}
+		var err error
+		paid, err = frame.ChargedFee(context.GasUsed, context.BaseFee)
+		if err != nil {
+			return fmt.Errorf("invalid frame charge: %w", err)
+		}
+	} else if r.Type == FrameTxType || r.Payer != nil || r.FrameReceipts != nil {
+		return errors.New("frame receipt for non-frame transaction")
+	}
+	r.FrameFeePaid = paid
 	// The transaction type and hash can be retrieved from the transaction itself
 	r.Type = context.Tx.Type()
 	r.TxHash = context.Tx.Hash()
 	r.GasUsed = context.GasUsed
-	r.EffectiveGasPrice = context.Tx.inner.effectiveGasPrice(new(big.Int), context.BaseFee)
+	if paid != nil {
+		// SYSCOIN: a capped charge can leave a remainder. Keep the
+		// full charge alongside its lossy per-gas projection.
+		r.EffectiveGasPrice = new(big.Int).Quo(paid, new(big.Int).SetUint64(r.GasUsed))
+	} else {
+		r.EffectiveGasPrice = context.Tx.inner.effectiveGasPrice(new(big.Int), context.BaseFee)
+	}
 
 	// EIP-4844 blob transaction fields
 	if context.Tx.Type() == BlobTxType {
@@ -292,7 +338,8 @@ func (r *Receipt) DeriveFields(signer Signer, context DeriveReceiptContext) {
 	r.TransactionIndex = context.TxIndex
 
 	// The contract address can be derived from the transaction itself
-	if context.Tx.To() == nil {
+	// SYSCOIN: a Frame has no scalar recipient. This does not imply CREATE.
+	if context.Tx.Type() != FrameTxType && context.Tx.To() == nil {
 		// Deriving the signer is expensive, only do if it's actually needed
 		from, _ := Sender(signer, context.Tx)
 		r.ContractAddress = crypto.CreateAddress(from, context.Tx.Nonce())
@@ -312,6 +359,19 @@ func (r *Receipt) DeriveFields(signer Signer, context DeriveReceiptContext) {
 	}
 	// Also derive the Bloom if not derived yet
 	r.Bloom = CreateBloom(r)
+	return nil
+}
+
+// SYSCOIN: storage and era files share the same three receipt columns.
+// Preserve the partition of the flat logs in both without persisting logs twice.
+func (r *Receipt) storageStatus() ([]byte, error) {
+	if r.Type == FrameTxType {
+		return r.frameStorage()
+	}
+	if r.Payer != nil || r.FrameReceipts != nil {
+		return nil, errors.New("frame metadata on non-frame receipt")
+	}
+	return r.statusEncoding(), nil
 }
 
 // ReceiptForStorage is a wrapper around a Receipt with RLP serialization
@@ -321,9 +381,14 @@ type ReceiptForStorage Receipt
 // EncodeRLP implements rlp.Encoder, and flattens all content fields of a receipt
 // into an RLP stream.
 func (r *ReceiptForStorage) EncodeRLP(_w io.Writer) error {
+	// SYSCOIN: preserve the existing three columns for the log-only reader.
+	status, err := (*Receipt)(r).storageStatus()
+	if err != nil {
+		return err
+	}
 	w := rlp.NewEncoderBuffer(_w)
 	outerList := w.List()
-	w.WriteBytes((*Receipt)(r).statusEncoding())
+	w.WriteBytes(status)
 	w.WriteUint64(r.CumulativeGasUsed)
 	logList := w.List()
 	for _, log := range r.Logs {
@@ -343,13 +408,14 @@ func (r *ReceiptForStorage) DecodeRLP(s *rlp.Stream) error {
 	if err := s.Decode(&stored); err != nil {
 		return err
 	}
-	if err := (*Receipt)(r).setStatus(stored.PostStateOrStatus); err != nil {
-		return err
-	}
+	// SYSCOIN: restore the Frame partition only for marked, non-legacy metadata.
+	*r = ReceiptForStorage{}
 	r.CumulativeGasUsed = stored.CumulativeGasUsed
 	r.Logs = stored.Logs
-
-	return nil
+	if len(stored.PostStateOrStatus) > common.HashLength {
+		return (*Receipt)(r).restoreFrames(stored.PostStateOrStatus)
+	}
+	return (*Receipt)(r).setStatus(stored.PostStateOrStatus)
 }
 
 // Receipts implements DerivableList for receipts.
@@ -364,6 +430,11 @@ func (rs Receipts) EncodeIndex(i int, w *bytes.Buffer) {
 	data := &receiptRLP{r.statusEncoding(), r.CumulativeGasUsed, r.Bloom, r.Logs}
 	if r.Type == LegacyTxType {
 		rlp.Encode(w, data)
+		return
+	}
+	// SYSCOIN: commit to the nested outcomes in the receipts trie.
+	if r.Type == FrameTxType {
+		_ = r.encodeFrame(w)
 		return
 	}
 	w.WriteByte(r.Type)
@@ -391,7 +462,7 @@ func (rs Receipts) DeriveFields(config *params.ChainConfig, blockHash common.Has
 		if i > 0 {
 			cumulativeGasUsed = rs[i-1].CumulativeGasUsed
 		}
-		rs[i].DeriveFields(signer, DeriveReceiptContext{
+		if err := rs[i].DeriveFields(signer, DeriveReceiptContext{
 			BlockHash:    blockHash,
 			BlockNumber:  blockNumber,
 			BlockTime:    blockTime,
@@ -401,7 +472,9 @@ func (rs Receipts) DeriveFields(config *params.ChainConfig, blockHash common.Has
 			LogIndex:     logIndex,
 			Tx:           txs[i],
 			TxIndex:      uint(i),
-		})
+		}); err != nil {
+			return fmt.Errorf("receipt %d: %w", i, err)
+		}
 		logIndex += uint(len(rs[i].Logs))
 	}
 	return nil
@@ -439,7 +512,12 @@ type slimReceiptRLP struct {
 // EncodeRLP implements rlp.Encoder, encoding the receipt as
 // [tx-type, post-state-or-status, cumulative-gas, logs].
 func (r *SlimReceipt) EncodeRLP(w io.Writer) error {
-	data := &slimReceiptRLP{r.Type, (*Receipt)(r).statusEncoding(), r.CumulativeGasUsed, r.Logs}
+	// SYSCOIN: era files must retain the same Frame partition as the database.
+	status, err := (*Receipt)(r).storageStatus()
+	if err != nil {
+		return err
+	}
+	data := &slimReceiptRLP{r.Type, status, r.CumulativeGasUsed, r.Logs}
 	return rlp.Encode(w, data)
 }
 
@@ -449,8 +527,9 @@ func (r *SlimReceipt) DecodeRLP(s *rlp.Stream) error {
 	if err := s.Decode(&data); err != nil {
 		return err
 	}
-	r.Type = data.Type
-	r.CumulativeGasUsed = data.CumulativeGasUsed
-	r.Logs = data.Logs
+	*r = SlimReceipt{Type: data.Type, CumulativeGasUsed: data.CumulativeGasUsed, Logs: data.Logs}
+	if data.Type == FrameTxType {
+		return (*Receipt)(r).restoreFrames(data.StatusEncoding)
+	}
 	return (*Receipt)(r).setStatus(data.StatusEncoding)
 }

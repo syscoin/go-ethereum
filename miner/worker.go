@@ -548,6 +548,11 @@ func (miner *Miner) commitTransactions(ctx context.Context, env *environment, pl
 	if isAmsterdam {
 		minTxGas = params.TxBaseCost2780
 	}
+	// SYSCOIN: a Frame can fit below the EOA threshold. Its minimum
+	// floor includes the two nonce fields and one empty frame.
+	if miner.chainConfig.IsNEVMFrames(env.header.Number) {
+		minTxGas = min(minTxGas, types.FrameMinGas)
+	}
 	for {
 		// Check interruption signal and abort building if it's fired.
 		if interrupt != nil {
@@ -741,8 +746,24 @@ func totalFees(block *types.Block, receipts []*types.Receipt) *big.Int {
 	feesWei := new(big.Int)
 	var gasUsed, product big.Int
 	for i, tx := range block.Transactions() {
-		minerFee, _ := tx.EffectiveGasTip(baseFee)
 		gasUsed.SetUint64(receipts[i].GasUsed)
+		// SYSCOIN: aggregate caps can leave an indivisible remainder.
+		// Use the exact charge before base-fee burn.
+		if tx.Type() == types.FrameTxType {
+			paid := receipts[i].FrameFeePaid
+			if paid == nil {
+				var err error
+				paid, err = tx.FrameTx().ChargedFee(receipts[i].GasUsed, baseFee)
+				if err != nil {
+					log.Error("Invalid Frame fee in block template", "tx", tx.Hash(), "err", err)
+					continue
+				}
+			}
+			product.Mul(&gasUsed, baseFee)
+			feesWei.Add(feesWei, product.Sub(paid, &product))
+			continue
+		}
+		minerFee, _ := tx.EffectiveGasTip(baseFee)
 		product.Mul(&gasUsed, minerFee)
 		feesWei.Add(feesWei, &product)
 	}

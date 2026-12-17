@@ -289,8 +289,8 @@ func New(config Config, chain BlockChain) *LegacyPool {
 	return pool
 }
 
-// Filter returns whether the given transaction can be consumed by the legacy
-// pool, specifically, whether it is a Legacy, AccessList or Dynamic transaction.
+// Filter routes non-blob transactions to this pool. The height check runs
+// against the prospective child in ValidateTxBasics, including on reinjection.
 func (pool *LegacyPool) Filter(tx *types.Transaction) bool {
 	return pool.FilterType(tx.Type())
 }
@@ -300,6 +300,8 @@ func (pool *LegacyPool) FilterType(kind byte) bool {
 	switch kind {
 	case types.LegacyTxType, types.AccessListTxType, types.DynamicFeeTxType, types.SetCodeTxType:
 		return true
+	case types.FrameTxType: // SYSCOIN
+		return pool.chainconfig != nil && pool.chainconfig.NEVMFramesBlock != nil
 	default:
 		return false
 	}
@@ -422,7 +424,7 @@ func (pool *LegacyPool) SetGasTip(tip *big.Int) {
 	// If the min miner fee increased, remove transactions below the new threshold
 	if newTip.Cmp(old) > 0 {
 		// pool.priced is sorted by GasFeeCap, so we have to iterate through pool.all instead
-		drop := pool.all.TxsBelowTip(tip)
+		drop := pool.txsBelowTip(tip) // SYSCOIN: include the aggregate Frame cap.
 		for _, tx := range drop {
 			pool.removeTx(tx.Hash(), false, true)
 		}
@@ -555,7 +557,8 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 			1<<types.LegacyTxType |
 			1<<types.AccessListTxType |
 			1<<types.DynamicFeeTxType |
-			1<<types.SetCodeTxType,
+			1<<types.SetCodeTxType |
+			1<<types.FrameTxType, // SYSCOIN
 		MaxSize: txMaxSize,
 		MinTip:  pool.gasTip.Load().ToBig(),
 	}
@@ -565,12 +568,21 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 // validateTx checks whether a transaction is valid according to the consensus
 // rules and adheres to some heuristic limits of the local node (price and size).
 func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
+	// SYSCOIN: reinjections bypass Add and the head may have changed since
+	// its preliminary check. Keep approval and pricing on the same parent.
+	if tx.Type() == types.FrameTxType {
+		if err := pool.ValidateTxBasics(tx); err != nil {
+			return err
+		}
+	}
 	// SYSCOIN BEGIN: Include queued-prefix costs in upstream stateful validation.
 	// Charge the queued prefix through the candidate nonce. Higher-nonce
 	// transactions can be pruned after a successful insertion, allowing a
 	// lower nonce to fill a gap without trusting a prior batch boundary.
 	opts := &txpool.ValidationOptionsWithState{
-		State: pool.currentState,
+		State:  pool.currentState,
+		Config: pool.chainconfig,
+		Head:   pool.currentHead.Load(),
 
 		FirstNonceGap:    nil, // Pool allows arbitrary arrival order, don't invalidate nonce gaps
 		UsedAndLeftSlots: nil, // Pool has own mechanism to limit the number of transactions
@@ -1448,9 +1460,16 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 	if len(events) > 0 {
 		var txs []*types.Transaction
 		for _, set := range events {
-			txs = append(txs, set.Flatten()...)
+			// SYSCOIN: suppress Frames retired by the reset before publication.
+			for _, tx := range set.Flatten() {
+				if tx.Type() != types.FrameTxType || pool.Has(tx.Hash()) {
+					txs = append(txs, tx)
+				}
+			}
 		}
-		pool.txFeed.Send(core.NewTxsEvent{Txs: txs})
+		if len(txs) != 0 {
+			pool.txFeed.Send(core.NewTxsEvent{Txs: txs})
+		}
 	}
 }
 
@@ -1546,11 +1565,33 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 	pool.currentHead.Store(newHead)
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
+	// SYSCOIN: replay approvals against the new parent.
+	if pool.chainconfig.NEVMFramesBlock != nil {
+		pool.revalidateFrames()
+	}
 
 	// Inject any transactions discarded due to reorgs
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))
 	core.SenderCacher().Recover(pool.signer, reinject)
 	pool.addTxsLocked(reinject, make([]error, len(reinject)))
+}
+
+// SYSCOIN: an approval may cease to be valid without any change in the
+// sender's balance or nonce. Recheck pending and queued Frames before
+// promotion, without holding the lookup lock during account execution.
+func (pool *LegacyPool) revalidateFrames() {
+	var frames types.Transactions
+	pool.all.Range(func(_ common.Hash, tx *types.Transaction) bool {
+		if tx.Type() == types.FrameTxType {
+			frames = append(frames, tx)
+		}
+		return true
+	})
+	for _, tx := range frames {
+		if err := pool.validateTx(tx); err != nil {
+			pool.removeTx(tx.Hash(), false, true)
+		}
+	}
 }
 
 // promoteExecutables moves transactions that have become processable from the
@@ -1913,11 +1954,11 @@ func (t *lookup) Clear() {
 	t.auths = make(map[common.Address][]common.Hash)
 }
 
-// TxsBelowTip finds all remote transactions below the given tip threshold.
-func (t *lookup) TxsBelowTip(threshold *big.Int) types.Transactions {
+// SYSCOIN: txsBelowTip honors the aggregate Frame budget against the next base fee.
+func (pool *LegacyPool) txsBelowTip(threshold *big.Int) types.Transactions {
 	found := make(types.Transactions, 0, 128)
-	t.Range(func(hash common.Hash, tx *types.Transaction) bool {
-		if tx.GasTipCapIntCmp(threshold) < 0 {
+	pool.all.Range(func(hash common.Hash, tx *types.Transaction) bool {
+		if tx.GasTipCapIntCmp(threshold) < 0 || (tx.Type() == types.FrameTxType && pool.ValidateTxBasics(tx) != nil) {
 			found = append(found, tx)
 		}
 		return true

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	gomath "math"
 	"math/big"
+	"slices" // SYSCOIN
 	"strings"
 	"time"
 
@@ -286,6 +287,9 @@ func (api *TxPoolAPI) Inspect() map[string]map[string]map[string]string {
 
 	// Define a formatter to flatten a transaction into a string
 	format := func(tx *types.Transaction) string {
+		if tx.Type() == types.FrameTxType { // SYSCOIN: a Frame has no top-level destination.
+			return fmt.Sprintf("Frame: %v wei + up to %v wei fee", tx.Value(), frameMaxFee(tx))
+		}
 		if to := tx.To(); to != nil {
 			return fmt.Sprintf("%s: %v wei + %v gas × %v wei", tx.To().Hex(), tx.Value(), tx.Gas(), tx.GasPrice())
 		}
@@ -1298,12 +1302,20 @@ func RPCMarshalBlock(block *types.Block, inclTx bool, fullTx bool, config *param
 		formatTx := func(idx int, tx *types.Transaction) interface{} {
 			return tx.Hash()
 		}
+		txs := block.Transactions()
 		if fullTx {
+			// SYSCOIN: a Frame proof needs every transaction trie leaf, including
+			// ordinary siblings. Avoid per-transaction RPCs and keep the existing
+			// response size for blocks without Frames.
+			withRaw := slices.ContainsFunc(txs, func(tx *types.Transaction) bool { return tx.Type() == types.FrameTxType })
 			formatTx = func(idx int, tx *types.Transaction) interface{} {
-				return newRPCTransactionFromBlockIndex(block, uint64(idx), config)
+				out := newRPCTransactionFromBlockIndex(block, uint64(idx), config)
+				if withRaw && tx.Type() != types.FrameTxType {
+					out.Raw, _ = tx.WithoutBlobTxSidecar().MarshalBinary()
+				}
+				return out
 			}
 		}
-		txs := block.Transactions()
 		transactions := make([]interface{}, len(txs))
 		for i, tx := range txs {
 			transactions[i] = formatTx(i, tx)
@@ -1324,6 +1336,12 @@ func RPCMarshalBlock(block *types.Block, inclTx bool, fullTx bool, config *param
 
 // RPCTransaction represents a transaction that will serialize to the RPC representation of a transaction
 type RPCTransaction struct {
+	// SYSCOIN: proof bytes and the multi-call Frame projection.
+	Raw                 hexutil.Bytes                `json:"raw,omitempty"`
+	FrameProfile        string                       `json:"frameProfile,omitempty"`
+	Sender              *common.Address              `json:"sender,omitempty"`
+	MaxTotalFee         *hexutil.Big                 `json:"maxTotalFee,omitempty"`
+	Frames              []types.Frame                `json:"frames,omitempty"`
 	BlockHash           *common.Hash                 `json:"blockHash"`
 	BlockNumber         *hexutil.Big                 `json:"blockNumber"`
 	BlockTimestamp      *hexutil.Uint64              `json:"blockTimestamp"`
@@ -1426,6 +1444,22 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 		}
 		result.MaxFeePerBlobGas = (*hexutil.Big)(tx.BlobGasFeeCap())
 		result.BlobVersionedHashes = tx.BlobHashes()
+
+	case types.FrameTxType: // SYSCOIN
+		envelope := tx.FrameTx()
+		result.Raw, _ = tx.MarshalBinary()
+		result.FrameProfile = nevmFrameProfile
+		result.From, result.Sender = envelope.Sender, &envelope.Sender
+		result.ChainID = (*hexutil.Big)(envelope.ChainID)
+		result.MaxTotalFee = (*hexutil.Big)(envelope.MaxFee)
+		result.GasFeeCap = (*hexutil.Big)(tx.GasFeeCap())
+		result.GasTipCap = (*hexutil.Big)(envelope.Tip)
+		result.Frames = envelope.Frames
+		if baseFee != nil && blockHash != (common.Hash{}) {
+			result.GasPrice = (*hexutil.Big)(effectiveGasPrice(tx, baseFee))
+		} else {
+			result.GasPrice = result.GasFeeCap
+		}
 
 	case types.SetCodeTxType:
 		al := tx.AccessList()
@@ -1899,6 +1933,16 @@ func MarshalReceipt(receipt *types.Receipt, blockHash common.Hash, blockNumber u
 		fields["logs"] = []*types.Log{}
 	}
 
+	// SYSCOIN: keep the actual payer and the per-frame log bindings visible.
+	if tx.Type() == types.FrameTxType {
+		fields["payer"] = receipt.Payer
+		fields["frameReceipts"] = receipt.FrameReceipts
+		if receipt.FrameFeePaid != nil {
+			fields["frameFeePaid"] = (*hexutil.Big)(receipt.FrameFeePaid)
+			fields["frameFeeAsset"] = map[string]string{"kind": nevmFrameFeeKind}
+		}
+	}
+
 	if tx.Type() == types.BlobTxType {
 		fields["blobGasUsed"] = hexutil.Uint64(receipt.BlobGasUsed)
 		fields["blobGasPrice"] = (*hexutil.Big)(receipt.BlobGasPrice)
@@ -1928,7 +1972,11 @@ func (api *TransactionAPI) sign(addr common.Address, tx *types.Transaction) (*ty
 func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction) (common.Hash, error) {
 	// If the transaction fee cap is already specified, ensure the
 	// fee of the given transaction is _reasonable_.
-	if err := checkTxFee(tx.GasPrice(), tx.Gas(), b.RPCTxFeeCap()); err != nil {
+	if tx.Type() == types.FrameTxType { // SYSCOIN: the signed fee limit need not divide evenly by gas.
+		if err := checkFrameFee(tx, b.RPCTxFeeCap()); err != nil {
+			return common.Hash{}, err
+		}
+	} else if err := checkTxFee(tx.GasPrice(), tx.Gas(), b.RPCTxFeeCap()); err != nil {
 		return common.Hash{}, err
 	}
 	if !b.UnprotectedAllowed() && !tx.Protected() {
@@ -1946,7 +1994,9 @@ func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction) (c
 		return common.Hash{}, err
 	}
 
-	if tx.To() == nil {
+	if tx.Type() == types.FrameTxType { // SYSCOIN
+		log.Info("Submitted Frame transaction", "hash", tx.Hash().Hex(), "from", from, "nonce", tx.Nonce(), "value", tx.Value(), "maxTotalFee", frameMaxFee(tx))
+	} else if tx.To() == nil {
 		addr := crypto.CreateAddress(from, tx.Nonce())
 		log.Info("Submitted contract creation", "hash", tx.Hash().Hex(), "from", from, "nonce", tx.Nonce(), "contract", addr.Hex(), "value", tx.Value())
 	} else {
@@ -2277,6 +2327,9 @@ func (api *TransactionAPI) Resend(ctx context.Context, sendArgs TransactionArgs,
 		return common.Hash{}, err
 	}
 	for _, p := range pending {
+		if p.Type() == types.FrameTxType { // SYSCOIN: an ECDSA resend cannot authorize a Frame envelope.
+			continue
+		}
 		wantSigHash := api.signer.Hash(matchTx)
 		pFrom, err := types.Sender(api.signer, p)
 		if err == nil && pFrom == sendArgs.from() && api.signer.Hash(p) == wantSigHash {

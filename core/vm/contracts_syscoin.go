@@ -47,6 +47,9 @@ var (
 	PrecompiledAddressesRollux       []common.Address
 	PrecompiledAddressesNexus        []common.Address
 	precompiledAddressesProofReceipt []common.Address
+	// SYSCOIN: the vault view and proof receipt activate independently.
+	precompiledContractsFrames, precompiledContractsFramesReceipt PrecompiledContracts
+	precompiledAddressesFrames, precompiledAddressesFramesReceipt []common.Address
 )
 
 func init() {
@@ -64,6 +67,16 @@ func init() {
 	PrecompiledAddressesRollux = slices.Collect(maps.Keys(PrecompiledContractsRollux))
 	PrecompiledAddressesNexus = slices.Collect(maps.Keys(PrecompiledContractsNexus))
 	precompiledAddressesProofReceipt = slices.Collect(maps.Keys(precompiledContractsProofReceipt))
+	// SYSCOIN: include the vault view in both fork-specific warm sets.
+	precompiledContractsFrames, precompiledAddressesFrames = withFrameDeposit(PrecompiledContractsNexus)
+	precompiledContractsFramesReceipt, precompiledAddressesFramesReceipt = withFrameDeposit(precompiledContractsProofReceipt)
+}
+
+// SYSCOIN: mutate only a private copy, preserving historical Nexus execution.
+func withFrameDeposit(base PrecompiledContracts) (PrecompiledContracts, []common.Address) {
+	contracts := maps.Clone(base)
+	contracts[frameDepositAddress] = frameDeposit{}
+	return contracts, slices.Collect(maps.Keys(contracts))
 }
 
 var (

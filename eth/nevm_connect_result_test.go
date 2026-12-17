@@ -145,7 +145,7 @@ func TestNEVMConnectWireContract(t *testing.T) {
 		if command == "\x0fconnect-pair-v1" {
 			want = "connect-pair-v1"
 		} else if command == "\x0aconnect-v1" {
-			want = "connect-v1"
+			want = "connect-pair-v1-required"
 		} else if command == "\x0apayload-v1" {
 			want = "payload-v1"
 		}
@@ -155,17 +155,24 @@ func TestNEVMConnectWireContract(t *testing.T) {
 	}
 	pair := makeNEVMConnect(blocks[0], common.HexToHash("0x123456").Bytes())
 	payload := nevmConnectTestPayload(t, pair)
-	// Also exercise an empty body directly at the deserialization boundary.
-	if got := (&ZMQRep{eth: eth}).handleNEVMConnect(nil); got != "error:EOF" {
+	// SYSCOIN: Old block delivery cannot change the pair before a positioned retry.
+	if got := reply("nevmconnect", payload); got != "unknown-topic" {
+		t.Fatalf("old import returned %q", got)
+	}
+	if eth.blockchain.CurrentBlock().Number.Uint64() != 0 || len(eth.blockConnectBuffer) != 0 || len(eth.blockchain.ReadSYSHash(1)) != 0 {
+		t.Fatal("unpaired delivery changed the import state")
+	}
+	// Exercise an empty body after the position prefix has been decoded.
+	if got := (&ZMQRep{eth: eth}).handleNEVMConnectPair(nevmTestPositionedPayload(1, common.Hash{}, nil)); got != "error:EOF" {
 		t.Fatalf("empty payload failure returned %q", got)
 	}
 	for _, input := range [][]byte{[]byte("invalid:untrusted-payload"), payload[:len(payload)/2]} {
-		if got := (&ZMQRep{}).handleNEVMConnect(input); !strings.HasPrefix(got, "error:") {
+		if got := (&ZMQRep{eth: eth}).handleNEVMConnectPair(nevmTestPositionedPayload(1, common.Hash{}, input)); !strings.HasPrefix(got, "error:") {
 			t.Fatalf("payload failure returned %q", got)
 		}
 	}
 	for i := 0; i < 2; i++ {
-		if got := reply("nevmconnect", payload); got != "connected" {
+		if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, payload)); got != "connected" {
 			t.Fatalf("valid connect/retry %d: %q", i, got)
 		}
 	}
@@ -188,7 +195,7 @@ func TestNEVMConnectWireHeaderInvalidPair(t *testing.T) {
 			}
 			pair := makeNEVMConnect(blocks[0], sysHash)
 			reply := nevmConnectTestReply(t, eth)
-			if got := reply("nevmconnect", nevmConnectTestPayload(t, pair)); got != nevmConnectTestInvalidReply(pair) {
+			if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, pair))); got != nevmConnectTestInvalidReply(pair) {
 				t.Fatalf("header rejection returned %q, want %q", got, nevmConnectTestInvalidReply(pair))
 			}
 			if eth.blockchain.CurrentBlock().Number.Uint64() != 0 || len(eth.blockConnectBuffer) != 0 {
@@ -215,7 +222,11 @@ func TestNEVMConnectBufferedFailureIdentifiesEarlierPair(t *testing.T) {
 		if i == 2 {
 			want = nevmConnectTestInvalidReply(pairs[1])
 		}
-		if got := reply("nevmconnect", nevmConnectTestPayload(t, pairs[i])); got != want {
+		var parent common.Hash
+		if i > 0 {
+			parent = common.BytesToHash([]byte(pairs[i-1].Sysblockhash))
+		}
+		if got := reply("nevmconnectpair", nevmTestPositionedPayload(uint64(i+1), parent, nevmConnectTestPayload(t, pairs[i]))); got != want {
 			t.Fatalf("connect %d returned %q, want %q", i, got, want)
 		}
 	}
@@ -240,15 +251,15 @@ func TestNEVMConnectCandidateUnmarkedErrorsRemainOperational(t *testing.T) {
 	verifier := &nevmHeaderResultEngine{Engine: engine}
 	eth.engine = verifier
 	comms := &ZMQRep{eth: eth}
-	payload := nevmConnectTestPayload(t, makeNEVMConnect(blocks[0], nil))
+	payload := nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, makeNEVMConnect(blocks[0], nil)))
 	for _, err := range []error{consensus.ErrUnknownAncestor, consensus.ErrFutureBlock, consensus.ErrPrunedAncestor, errors.New("invalid header"), errors.New("local state unavailable")} {
 		verifier.err = err
-		if got := comms.handleNEVMConnect(payload); got != "error:"+err.Error() {
+		if got := comms.handleNEVMConnectPair(payload); got != "error:"+err.Error() {
 			t.Fatalf("unmarked header failure %v returned %q", err, got)
 		}
 	}
 	verifier.err = nil
-	if got := comms.handleNEVMConnect(payload); got != "connected" {
+	if got := comms.handleNEVMConnectPair(payload); got != "connected" {
 		t.Fatalf("valid candidate returned %q", got)
 	}
 	if eth.blockchain.CurrentBlock().Number.Uint64() != 0 || len(eth.blockConnectBuffer) != 0 {
@@ -282,7 +293,7 @@ func TestNEVMConnectStorageFailureWireRetry(t *testing.T) {
 	db.mu.Lock()
 	db.afterWrite = func() { db.fail = writeErr }
 	db.mu.Unlock()
-	if got := reply("nevmconnect", payload); !strings.HasPrefix(got, "error:") || !strings.Contains(got, writeErr.Error()) {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, payload)); !strings.HasPrefix(got, "error:") || !strings.Contains(got, writeErr.Error()) {
 		t.Fatalf("storage failure returned %q", got)
 	}
 	db.mu.Lock()
@@ -295,7 +306,7 @@ func TestNEVMConnectStorageFailureWireRetry(t *testing.T) {
 	if chain.CurrentBlock().Number.Uint64() != 0 || rawdb.ReadHeadBlockHash(db) != blocks[0].ParentHash() || len(chain.ReadSYSHash(1)) != 0 || buffered != 0 {
 		t.Fatal("failed connect published a pair or retained its failed candidate")
 	}
-	if got := reply("nevmconnect", payload); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, payload)); got != "connected" {
 		t.Fatalf("same candidate retry returned %q", got)
 	}
 	if chain.CurrentBlock().Hash() != pair.Block.Hash() || !bytes.Equal(chain.ReadSYSHash(1), []byte(pair.Sysblockhash)) {
@@ -314,7 +325,7 @@ func TestNEVMConnectDataHashIndexReadFailureWireRetry(t *testing.T) {
 	prev := makeNEVMConnect(blocks[0], common.HexToHash("0x101").Bytes())
 	dataHash := common.HexToHash("0xda")
 	prev.VersionHashes = []*common.Hash{&dataHash}
-	if got := reply("nevmconnect", nevmConnectTestPayload(t, prev)); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(1, common.Hash{}, nevmConnectTestPayload(t, prev))); got != "connected" {
 		t.Fatalf("previous pair: %q", got)
 	}
 	indexKey := []byte("datahash-index-state")
@@ -328,7 +339,7 @@ func TestNEVMConnectDataHashIndexReadFailureWireRetry(t *testing.T) {
 	db.readMu.Lock()
 	db.readKey, db.readErr = indexKey, readErr
 	db.readMu.Unlock()
-	got := reply("nevmconnect", payload)
+	got := reply("nevmconnectpair", nevmTestPositionedPayload(2, common.BytesToHash([]byte(prev.Sysblockhash)), payload))
 	db.readMu.Lock()
 	hits := db.readHits
 	db.readKey, db.readErr = nil, nil
@@ -343,7 +354,7 @@ func TestNEVMConnectDataHashIndexReadFailureWireRetry(t *testing.T) {
 	if index, err := db.Get(indexKey); err != nil || !bytes.Equal(index, prevIndex) || len(rawdb.ReadDataHash(db, dataHash)) == 0 {
 		t.Fatalf("previous DA index or membership changed: index=%x err=%v", index, err)
 	}
-	if got := reply("nevmconnect", payload); got != "connected" {
+	if got := reply("nevmconnectpair", nevmTestPositionedPayload(2, common.BytesToHash([]byte(prev.Sysblockhash)), payload)); got != "connected" {
 		t.Fatalf("same empty-DA candidate retry: %q", got)
 	}
 	if eth.blockchain.CurrentBlock().Hash() != next.Block.Hash() || rawdb.ReadHeadBlockHash(db) != next.Block.Hash() ||

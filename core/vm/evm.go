@@ -122,6 +122,10 @@ type TxContext struct {
 //
 // The EVM should never be reused and is not thread safe.
 type EVM struct {
+	// SYSCOIN: keep transaction-local authority separate from the shared fork table.
+	frame      *FrameContext
+	frameTable *JumpTable
+
 	// Context provides auxiliary blockchain related information
 	Context BlockContext
 	TxContext
@@ -283,6 +287,8 @@ func (evm *EVM) SetStateDB(statedb *state.StateDB) {
 // SetTxContext resets the EVM with a new transaction context.
 // This is not threadsafe and should only be done very cautiously.
 func (evm *EVM) SetTxContext(txCtx TxContext) {
+	// SYSCOIN: a reused EVM cannot inherit a previous transaction's approvals.
+	evm.frame = nil
 	evm.TxContext = txCtx
 
 	// Reset the per-tx jumpdest map
@@ -328,13 +334,20 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	if evm.depth > int(params.CallCreateDepth) {
 		return nil, gas, ErrDepth
 	}
-	syscall := isSystemCall(caller)
+	// SYSCOIN: an authorized Frame transfer is always an ordinary value transfer.
+	syscall := evm.frame == nil && isSystemCall(caller)
 
 	// Fail if we're trying to transfer more than the available balance.
 	if !syscall && !value.IsZero() && !evm.Context.CanTransfer(evm.StateDB, caller, value) {
 		return nil, gas, ErrInsufficientBalance
 	}
 	snapshot := evm.StateDB.Snapshot()
+	// SYSCOIN: capture Frame authority and slot credits at the same journal boundary.
+	frameSnapshot := evm.frame.Snapshot()
+	if evm.frame != nil && !value.IsZero() && evm.StateDB.Empty(addr) && !evm.frame.useStateGas(FrameNewAccountStateGas) {
+		evm.StateDB.RevertToSnapshot(snapshot)
+		return nil, gas.ExitHalt(), ErrOutOfGas
+	}
 	p, isPrecompile := evm.precompile(addr)
 	if !evm.StateDB.Exist(addr) {
 		if !isPrecompile && evm.chainRules.IsEIP158 && value.IsZero() {
@@ -348,6 +361,8 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	// to ensure the state clearing mechanism is applied.
 	if !syscall {
 		evm.Context.Transfer(evm.StateDB, caller, addr, value, &evm.chainRules)
+		// SYSCOIN: emit the transfer before child logs, inside the same snapshot.
+		evm.frameTransfer(caller, addr, value)
 	}
 
 	if isPrecompile {
@@ -360,7 +375,9 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 		} else {
 			// The contract is a scoped environment for this execution context only.
 			contract := NewContract(caller, addr, value, gas, evm.jumpDests)
-			contract.IsSystemCall = isSystemCall(caller)
+			contract.IsSystemCall = syscall
+			// SYSCOIN: only a direct entry to the active vault has deposit ancestry.
+			contract.frameVaultEntry = evm.frame != nil && evm.depth == 0 && addr == evm.chainConfig.VaultManagerV2
 			contract.SetCallCode(evm.resolveCodeHash(addr), code)
 			ret, err = evm.Run(contract, input, false)
 			gas = contract.Gas
@@ -371,6 +388,8 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	exitGas := gas.Exit(err)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
+		// SYSCOIN: undo approvals and state charges of a failed child call.
+		evm.frame.Revert(frameSnapshot)
 		evm.traceFrameExit(gas, exitGas, err)
 	}
 	return ret, exitGas, err
@@ -400,6 +419,8 @@ func (evm *EVM) CallCode(caller common.Address, addr common.Address, input []byt
 		return nil, gas, ErrInsufficientBalance
 	}
 	snapshot := evm.StateDB.Snapshot()
+	// SYSCOIN: capture Frame authority and slot credits at the same journal boundary.
+	frameSnapshot := evm.frame.Snapshot()
 
 	// It is allowed to call precompiles, even via delegatecall
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
@@ -417,6 +438,8 @@ func (evm *EVM) CallCode(caller common.Address, addr common.Address, input []byt
 	exitGas := gas.Exit(err)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
+		// SYSCOIN: undo approvals and state charges of a failed child call.
+		evm.frame.Revert(frameSnapshot)
 		evm.traceFrameExit(gas, exitGas, err)
 	}
 	return ret, exitGas, err
@@ -428,6 +451,12 @@ func (evm *EVM) CallCode(caller common.Address, addr common.Address, input []byt
 // DelegateCall differs from CallCode in the sense that it executes the given address'
 // code with the caller as context and the caller is set to the caller of the caller.
 func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address, addr common.Address, input []byte, gas GasBudget, value *uint256.Int) (ret []byte, result GasBudget, err error) {
+	// SYSCOIN: a host call has no authenticated deposit ancestry.
+	return evm.delegateCall(originCaller, caller, addr, input, gas, value, false)
+}
+
+// SYSCOIN: only EVM opcodes supply the actual executing vault context.
+func (evm *EVM) delegateCall(originCaller common.Address, caller common.Address, addr common.Address, input []byte, gas GasBudget, value *uint256.Int, frameVaultEntry bool) (ret []byte, result GasBudget, err error) {
 	// Invoke tracer hooks that signal entering/exiting a call frame
 	if evm.Config.Tracer != nil {
 		// DELEGATECALL inherits value from parent call
@@ -441,12 +470,16 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 		return nil, gas, ErrDepth
 	}
 	snapshot := evm.StateDB.Snapshot()
+	// SYSCOIN: capture Frame authority and slot credits at the same journal boundary.
+	frameSnapshot := evm.frame.Snapshot()
 
 	// It is allowed to call precompiles, even via delegatecall
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
 		ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
 	} else {
 		contract := NewContract(originCaller, caller, value, gas, evm.jumpDests)
+		// SYSCOIN: preserve the proxy context only across an unchanged delegation.
+		contract.frameVaultEntry = frameVaultEntry
 		contract.SetCallCode(evm.resolveCodeHash(addr), evm.resolveCode(addr))
 		ret, err = evm.Run(contract, input, false)
 		gas = contract.Gas
@@ -456,6 +489,8 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 	exitGas := gas.Exit(err)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
+		// SYSCOIN: undo approvals and state charges of a failed child call.
+		evm.frame.Revert(frameSnapshot)
 		evm.traceFrameExit(gas, exitGas, err)
 	}
 	return ret, exitGas, err
@@ -466,6 +501,12 @@ func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address,
 // Opcodes that attempt to perform such modifications will result in exceptions
 // instead of performing the modifications.
 func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []byte, gas GasBudget) (ret []byte, result GasBudget, err error) {
+	// SYSCOIN: a host call has no authenticated deposit ancestry.
+	return evm.staticCall(caller, addr, input, gas, nil)
+}
+
+// SYSCOIN: only EVM opcodes supply the actual executing vault context.
+func (evm *EVM) staticCall(caller common.Address, addr common.Address, input []byte, gas GasBudget, parent *Contract) (ret []byte, result GasBudget, err error) {
 	// Invoke tracer hooks that signal entering/exiting a call frame
 	if evm.Config.Tracer != nil {
 		evm.captureBegin(evm.depth, STATICCALL, caller, addr, input, gas, nil)
@@ -483,6 +524,8 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	// then certain tests start failing; stRevertTest/RevertPrecompiledTouchExactOOG.json.
 	// We could change this, but for now it's left for legacy reasons
 	snapshot := evm.StateDB.Snapshot()
+	// SYSCOIN: capture Frame authority and slot credits at the same journal boundary.
+	frameSnapshot := evm.frame.Snapshot()
 
 	// We do an AddBalance of zero here, just in order to trigger a touch.
 	// This doesn't matter on Mainnet, where all empties are gone at the time of Byzantium,
@@ -491,6 +534,10 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	evm.StateDB.AddBalance(addr, new(uint256.Int), tracing.BalanceChangeTouchAccount)
 
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
+		// SYSCOIN: only STATICCALL conveys the executing caller, never a supplied identity.
+		if _, ok := p.(frameDeposit); ok && parent != nil && caller == parent.Address() {
+			p = frameDeposit{evm: evm, parent: parent}
+		}
 		ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
 	} else {
 		contract := NewContract(caller, addr, new(uint256.Int), gas, evm.jumpDests)
@@ -503,6 +550,8 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 	exitGas := gas.Exit(err)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
+		// SYSCOIN: undo approvals and state charges of a failed child call.
+		evm.frame.Revert(frameSnapshot)
 		evm.traceFrameExit(gas, exitGas, err)
 	}
 	return ret, exitGas, err
@@ -652,6 +701,12 @@ func (evm *EVM) create(caller common.Address, code []byte, gas GasBudget, value 
 	// It might be possible the contract code is deployed to a pre-existent
 	// account with non-zero balance.
 	snapshot := evm.StateDB.Snapshot()
+	// SYSCOIN: capture Frame authority and slot credits at the same journal boundary.
+	frameSnapshot := evm.frame.Snapshot()
+	if evm.frame != nil && evm.StateDB.Empty(address) && !evm.frame.useStateGas(FrameNewAccountStateGas) {
+		evm.StateDB.RevertToSnapshot(snapshot)
+		return nil, common.Address{}, gas.ExitHalt(), ErrOutOfGas
+	}
 	if !evm.StateDB.Exist(address) {
 		evm.StateDB.CreateAccount(address)
 	}
@@ -665,6 +720,8 @@ func (evm *EVM) create(caller common.Address, code []byte, gas GasBudget, value 
 		evm.StateDB.SetNonce(address, 1, tracing.NonceChangeNewContract)
 	}
 	evm.Context.Transfer(evm.StateDB, caller, address, value, &evm.chainRules)
+	// SYSCOIN: emit the transfer before child logs, inside the same snapshot.
+	evm.frameTransfer(caller, address, value)
 
 	// Initialise a new contract and set the code that is to be used by the EVM.
 	// The contract is a scoped environment for this execution context only.
@@ -681,6 +738,8 @@ func (evm *EVM) create(caller common.Address, code []byte, gas GasBudget, value 
 	// state and gas is preserved (i.e., treated as success).
 	if err != nil && (evm.chainRules.IsHomestead || err != ErrCodeStoreOutOfGas) {
 		evm.StateDB.RevertToSnapshot(snapshot)
+		// SYSCOIN: undo approvals and state charges of a failed child call.
+		evm.frame.Revert(frameSnapshot)
 
 		exit := contract.Gas.Exit(err)
 		evm.traceFrameExit(contract.Gas, exit, err)
@@ -721,6 +780,14 @@ func (evm *EVM) initNewContract(contract *Contract, address common.Address) ([]b
 		}
 	} else {
 		createDataCost := uint64(len(ret)) * params.CreateDataGas
+		// SYSCOIN: runtime bytes spend the signed Frame state limit independently
+		// of the execution gas for hashing. Amsterdam remains inactive.
+		if evm.frame != nil {
+			if !evm.frame.useStateGas(uint64(len(ret)) * 1530) {
+				return ret, ErrCodeStoreOutOfGas
+			}
+			createDataCost = toWordSize(uint64(len(ret))) * params.Keccak256WordGas
+		}
 		if !contract.chargeExecution(createDataCost, evm.Config.Tracer, tracing.GasChangeCallCodeStorage) {
 			return ret, ErrCodeStoreOutOfGas
 		}
