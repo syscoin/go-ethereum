@@ -18,6 +18,7 @@ package core
 
 import (
 	"math/big"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
@@ -36,6 +37,10 @@ type ChainContext interface {
 
 	// Engine retrieves the chain's consensus engine.
 	Engine() consensus.Engine
+	// SYSCOIN: expose the NEVM lookups used by the historical opcode and precompiles.
+	ReadSYSHash(uint64) []byte
+	ReadDataHash(common.Hash) []byte
+	GetNEVMAddress(common.Address) []byte
 }
 
 // NewEVMBlockContext creates a new context for use in the EVM.
@@ -67,7 +72,7 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		slotNum = *header.SlotNumber
 	}
 
-	return vm.BlockContext{
+	ctx := vm.BlockContext{
 		CanTransfer:      CanTransfer,
 		Transfer:         Transfer,
 		GetHash:          GetHashFn(header, chain),
@@ -81,7 +86,13 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		Random:           random,
 		SlotNum:          slotNum,
 		CostPerStateByte: params.CostPerStateByte,
+		// SYSCOIN: pass the selected chain callbacks to NEVM execution.
+		ReadSYSHash:    ReadSYSHashFn(chain),
+		ReadDataHash:   ReadDataHashFn(chain),
+		GetNEVMAddress: GetNEVMAddressFn(chain),
 	}
+	bindBTCCheckpoints(&ctx, header, chain)
+	return ctx
 }
 
 // NewEVMTxContext creates a new transaction context for a single transaction.
@@ -130,6 +141,58 @@ func GetHashFn(ref *types.Header, chain ChainContext) func(n uint64) common.Hash
 			}
 		}
 		return common.Hash{}
+	}
+}
+
+// SYSCOIN: SYSBLOCKHASH reads the paired Core block by height.
+func ReadSYSHashFn(chain ChainContext) func(n uint64) []byte {
+	return func(n uint64) []byte {
+		return chain.ReadSYSHash(n)
+	}
+}
+
+// SYSCOIN: all three BTC precompiles must use the same checkpoint horizon.
+// Look it up lazily because most blocks never read BTC metadata.
+func bindBTCCheckpoints(ctx *vm.BlockContext, header *types.Header, chain ChainContext) {
+	reader, ok := chain.(interface {
+		BTCCheckpointIndex(common.Hash) uint64
+		ReadBTCCheckpointLastIndex() uint64
+		ReadBTCCheckpointHashByIndex(uint64) []byte
+	})
+	if !ok {
+		return
+	}
+	limit := reader.ReadBTCCheckpointLastIndex
+	if historical, ok := chain.(interface{ ReadBTCCheckpointLastIndexAt(*types.Header) uint64 }); ok {
+		limit = sync.OnceValue(func() uint64 { return historical.ReadBTCCheckpointLastIndexAt(header) })
+	}
+	ctx.BTCCheckpointLastIndex = limit
+	ctx.BTCCheckpointIndex = func(hash common.Hash) uint64 {
+		index := reader.BTCCheckpointIndex(hash)
+		if index > limit() {
+			return 0
+		}
+		return index
+	}
+	ctx.BTCCheckpointHashByIndex = func(index uint64) []byte {
+		if index == 0 || index > limit() {
+			return nil
+		}
+		return reader.ReadBTCCheckpointHashByIndex(index)
+	}
+}
+
+// SYSCOIN: the DA lookup must use this EVM instance's chain context.
+func ReadDataHashFn(chain ChainContext) func(hash common.Hash) []byte {
+	return func(hash common.Hash) []byte {
+		return chain.ReadDataHash(hash)
+	}
+}
+
+// SYSCOIN: resolve addresses with the same chain context as the block.
+func GetNEVMAddressFn(chain ChainContext) func(address common.Address) []byte {
+	return func(address common.Address) []byte {
+		return chain.GetNEVMAddress(address)
 	}
 }
 

@@ -499,6 +499,11 @@ func importHistory(ctx *cli.Context) error {
 			network = "mainnet"
 		case ctx.Bool(utils.SepoliaFlag.Name):
 			network = "sepolia"
+		// SYSCOIN: Era filenames are keyed by the selected NEVM network.
+		case ctx.Bool(utils.SyscoinFlag.Name):
+			network = "syscoin"
+		case ctx.Bool(utils.TanenbaumFlag.Name):
+			network = "tanenbaum"
 		case ctx.Bool(utils.HoodiFlag.Name):
 			network = "hoodi"
 		}

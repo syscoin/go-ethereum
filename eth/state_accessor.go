@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -256,6 +257,10 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 			release()
 		}
 	}()
+	// SYSCOIN: reproduce the vault cutover before the transaction prefix.
+	if eth.blockchain.Config().IsSyscoin(block.Number()) {
+		misc.ApplyBlockHardForks(eth.blockchain.Config(), block.Number(), statedb)
+	}
 	vmctx := core.NewEVMBlockContext(block.Header(), eth.blockchain, nil)
 	evm := vm.NewEVM(vmctx, statedb, eth.blockchain.Config(), vm.Config{})
 	defer evm.Release()

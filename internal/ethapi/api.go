@@ -81,9 +81,29 @@ func (api *EthereumAPI) GasPrice(ctx context.Context) (*hexutil.Big, error) {
 		return nil, err
 	}
 	if head := api.b.CurrentHeader(); head.BaseFee != nil {
-		tipcap.Add(tipcap, head.BaseFee)
+		tipcap = legacyGasPriceWithSyscoinFloorHeadroom(api.b.ChainConfig(), head, tipcap, api.b.MinerGasTipFloor())
 	}
 	return (*hexutil.Big)(tipcap), err
+}
+
+func legacyGasPriceWithSyscoinFloorHeadroom(config *params.ChainConfig, head *types.Header, tipcap, minTip *big.Int) *big.Int {
+	baseFee := head.BaseFee
+	if config.IsSyscoin(head.Number) && tipcap.Cmp(minTip) == 0 && baseFee.Cmp(minTip) < 0 {
+		// SYSCOIN: legacy eth_gasPrice callers such as Foundry --legacy need
+		// low-base-fee headroom. Treat the miner tip floor as the base-fee floor
+		// for this suggestion, so large same-price batches do not flip below the
+		// miner floor as base fee walks up from tiny testnet values.
+		baseFee = syscoinNextBaseFeeFromFloor(config, minTip)
+	}
+	return new(big.Int).Add(tipcap, baseFee)
+}
+
+func syscoinNextBaseFeeFromFloor(config *params.ChainConfig, floor *big.Int) *big.Int {
+	change := new(big.Int).Div(floor, new(big.Int).SetUint64(config.BaseFeeChangeDenominator()))
+	if change.Cmp(common.Big1) < 0 {
+		change = common.Big1
+	}
+	return new(big.Int).Add(floor, change)
 }
 
 // MaxPriorityFeePerGas returns a suggestion for a gas tip cap for dynamic fee transactions.
@@ -704,6 +724,13 @@ func (api *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash rp
 // ChainContextBackend provides methods required to implement ChainContext.
 type ChainContextBackend interface {
 	Engine() consensus.Engine
+	// SYSCOIN
+	ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error)
+	BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error)
+	ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error)
+	ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error)
+	ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error)
+	GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error)
 	HeaderByNumber(context.Context, rpc.BlockNumber) (*types.Header, error)
 	HeaderByHash(context.Context, common.Hash) (*types.Header, error)
 	CurrentHeader() *types.Header
@@ -713,13 +740,37 @@ type ChainContextBackend interface {
 // ChainContext is an implementation of core.ChainContext. It's main use-case
 // is instantiating a vm.BlockContext without having access to the BlockChain object.
 type ChainContext struct {
-	b   ChainContextBackend
-	ctx context.Context
+	// SYSCOIN: synthetic headers and execution overrides have no Core pairing.
+	pairedParent bool
+	pairedHeader *types.Header
+	b            ChainContextBackend
+	ctx          context.Context
 }
 
 // NewChainContext creates a new ChainContext object.
 func NewChainContext(ctx context.Context, backend ChainContextBackend) *ChainContext {
 	return &ChainContext{ctx: ctx, b: backend}
+}
+
+// NewReplayChainContext reads the BTC checkpoint state before the incoming
+// block. Its Core pairing is published only after its transactions execute.
+func NewReplayChainContext(ctx context.Context, backend ChainContextBackend) *ChainContext {
+	return &ChainContext{ctx: ctx, b: backend, pairedParent: true}
+}
+
+func callChainContext(ctx context.Context, b ChainContextBackend, selector rpc.BlockNumberOrHash, header *types.Header) *ChainContext {
+	n, ok := selector.Number()
+	return &ChainContext{ctx: ctx, b: b, pairedParent: ok && n == rpc.PendingBlockNumber, pairedHeader: header}
+}
+
+func (context *ChainContext) pairedBlock(header *types.Header) (uint64, common.Hash) {
+	if context.pairedHeader != nil {
+		header = context.pairedHeader
+	}
+	if context.pairedParent && header.Number.Sign() != 0 {
+		return header.Number.Uint64() - 1, header.ParentHash
+	}
+	return header.Number.Uint64(), header.Hash()
 }
 
 func (context *ChainContext) Engine() consensus.Engine {
@@ -734,6 +785,71 @@ func (context *ChainContext) GetHeader(hash common.Hash, number uint64) *types.H
 		return nil
 	}
 	return header
+}
+
+// SYSCOIN
+func (context *ChainContext) ReadSYSHash(n uint64) []byte {
+	sysBlockHash, err := context.b.ReadSYSHash(context.ctx, rpc.BlockNumber(n))
+	if err != nil {
+		return nil
+	}
+	return sysBlockHash
+}
+func (context *ChainContext) BTCCheckpointIndex(hash common.Hash) uint64 {
+	idx, err := context.b.BTCCheckpointIndex(context.ctx, hash)
+	if err != nil {
+		return 0
+	}
+	return idx
+}
+func (context *ChainContext) ReadBTCCheckpointLastIndex() uint64 {
+	idx, err := context.b.ReadBTCCheckpointLastIndex(context.ctx)
+	if err != nil {
+		return 0
+	}
+	return idx
+}
+
+// SYSCOIN: backends with a historical index must never substitute today's
+// checkpoint if the selected block disappeared or the read failed.
+func (context *ChainContext) ReadBTCCheckpointLastIndexAt(header *types.Header) uint64 {
+	number, block := context.pairedBlock(header)
+	index, err := readBTCCheckpointLastIndexAt(context.ctx, context.b, number, block)
+	if err != nil {
+		return 0
+	}
+	return index
+}
+
+func readBTCCheckpointLastIndexAt(ctx context.Context, b ChainContextBackend, number uint64, block common.Hash) (uint64, error) {
+	if reader, ok := b.(interface {
+		ReadBTCCheckpointLastIndexAt(context.Context, uint64, common.Hash) (uint64, error)
+	}); ok {
+		return reader.ReadBTCCheckpointLastIndexAt(ctx, number, block)
+	}
+	return b.ReadBTCCheckpointLastIndex(ctx)
+}
+
+func (context *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
+	hashBytes, err := context.b.ReadBTCCheckpointHashByIndex(context.ctx, idx)
+	if err != nil {
+		return nil
+	}
+	return hashBytes
+}
+func (context *ChainContext) ReadDataHash(hash common.Hash) []byte {
+	dataHash, err := context.b.ReadDataHash(context.ctx, hash)
+	if err != nil {
+		return nil
+	}
+	return dataHash
+}
+func (context *ChainContext) GetNEVMAddress(address common.Address) []byte {
+	collateralHeight, err := context.b.GetNEVMAddress(context.ctx, address)
+	if err != nil {
+		return nil
+	}
+	return collateralHeight
 }
 
 func (context *ChainContext) Config() *params.ChainConfig {
@@ -754,8 +870,8 @@ func (context *ChainContext) GetHeaderByHash(hash common.Hash) *types.Header {
 	return header
 }
 
-func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
-	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
+func doCall(ctx context.Context, b Backend, chain *ChainContext, args TransactionArgs, state *state.StateDB, header *types.Header, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
+	blockCtx := core.NewEVMBlockContext(header, chain, nil)
 	if blockOverrides != nil {
 		if err := blockOverrides.Apply(&blockCtx); err != nil {
 			return nil, err
@@ -848,7 +964,7 @@ func DoCall(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash 
 	if state == nil || err != nil {
 		return nil, err
 	}
-	return doCall(ctx, b, args, state, header, overrides, blockOverrides, timeout, globalGasCap)
+	return doCall(ctx, b, callChainContext(ctx, b, blockNrOrHash, header), args, state, header, overrides, blockOverrides, timeout, globalGasCap)
 }
 
 // Call executes the given transaction on the state for the given block number.
@@ -907,6 +1023,7 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 		return nil, err
 	}
 	sim := &simulator{
+		selector:       *blockNrOrHash,
 		b:              api.b,
 		state:          state,
 		base:           base,
@@ -929,7 +1046,8 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 	if state == nil || err != nil {
 		return 0, err
 	}
-	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
+	chain := callChainContext(ctx, b, blockNrOrHash, header)
+	blockCtx := core.NewEVMBlockContext(header, chain, nil)
 	if blockOverrides != nil {
 		if err := blockOverrides.Apply(&blockCtx); err != nil {
 			return 0, err
@@ -948,7 +1066,7 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 	}
 	opts := &gasestimator.Options{
 		Config:      b.ChainConfig(),
-		Chain:       NewChainContext(ctx, b),
+		Chain:       chain,
 		Header:      header,
 		State:       state,
 		BlobBaseFee: blobBaseFee,
@@ -1381,7 +1499,7 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		nonce := hexutil.Uint64(db.GetNonce(args.from()))
 		args.Nonce = &nonce
 	}
-	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
+	blockCtx := core.NewEVMBlockContext(header, callChainContext(ctx, b, blockNrOrHash, header), nil)
 	if err = args.CallDefaults(b.RPCGasCap(), blockCtx.BaseFee, b.ChainConfig().ChainID); err != nil {
 		return nil, 0, nil, err
 	}
@@ -1435,7 +1553,7 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		// Apply the transaction with the access list tracer
 		tracer := logger.NewAccessListTracer(accessList, addressesToExclude)
 		config := vm.Config{Tracer: tracer.Hooks(), NoBaseFee: true}
-		evm := b.GetEVM(ctx, statedb, header, &config, nil)
+		evm := b.GetEVM(ctx, statedb, header, &config, &blockCtx)
 
 		// Lower the basefee to 0 to avoid breaking EVM
 		// invariants (basefee < feecap).

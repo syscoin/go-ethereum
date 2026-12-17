@@ -23,6 +23,23 @@ import (
 // LookupInstructionSet returns the instruction set for the fork configured by
 // the rules.
 func LookupInstructionSet(rules params.Rules) (JumpTable, error) {
+	// SYSCOIN: tools need the same fork-specific table as NewEVM. Build
+	// independent tables so callers cannot mutate the consensus tables.
+	switch {
+	case rules.IsLiberty:
+		return newLibertyInstructionSet(), nil
+	case rules.IsSyscoin && rules.IsShanghai:
+		return newSyscoinShanghaiInstructionSet(), nil
+	case rules.IsSyscoin:
+		table, err := ethereumInstructionSet(rules)
+		return withSYSBlockhash(table), err
+	}
+	return ethereumInstructionSet(rules)
+}
+
+// SYSCOIN: keep the generated dispatch's linear Ethereum fork history separate
+// from NEVM's table-only branches.
+func ethereumInstructionSet(rules params.Rules) (JumpTable, error) {
 	switch {
 	case rules.IsBogota:
 		return newBogotaInstructionSet(), nil

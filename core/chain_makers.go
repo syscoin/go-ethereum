@@ -377,9 +377,8 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 				}
 			}
 		}
-		if config.DAOForkSupport && config.DAOForkBlock != nil && config.DAOForkBlock.Cmp(b.header.Number) == 0 {
-			misc.ApplyDAOHardFork(statedb)
-		}
+		// SYSCOIN: generation must apply the same fork transitions as block processing.
+		misc.ApplyBlockHardForks(config, b.header.Number, statedb)
 		if config.IsPrague(b.header.Number, b.header.Time) {
 			// EIP-2935
 			blockContext := NewEVMBlockContext(b.header, cm, &b.header.Coinbase)
@@ -421,7 +420,8 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 			Uncles:       b.uncles,
 			Withdrawals:  b.withdrawals,
 		}
-		if !config.IsShanghai(b.header.Number, b.header.Time) {
+		// SYSCOIN: Shanghai did not introduce a withdrawals root on NEVM.
+		if config.IsSyscoin(b.header.Number) || !config.IsShanghai(b.header.Number, b.header.Time) {
 			if body.Withdrawals != nil {
 				panic("unexpected withdrawal before shanghai")
 			}
@@ -532,7 +532,8 @@ func (cm *chainMaker) makeHeader(parent *types.Block, engine consensus.Engine) *
 			header.GasLimit = CalcGasLimit(parentGasLimit, parentGasLimit)
 		}
 	}
-	if cm.config.IsCancun(header.Number, header.Time) {
+	// SYSCOIN
+	if !cm.config.IsSyscoin(header.Number) && cm.config.IsCancun(header.Number, header.Time) {
 		excessBlobGas := eip4844.CalcExcessBlobGas(cm.config, parentHeader, time)
 		header.ExcessBlobGas = &excessBlobGas
 		header.BlobGasUsed = new(uint64)
@@ -662,4 +663,15 @@ func (cm *chainMaker) GetHeader(hash common.Hash, number uint64) *types.Header {
 
 func (cm *chainMaker) GetBlock(hash common.Hash, number uint64) *types.Block {
 	return cm.blockByNumber(number)
+}
+
+// SYSCOIN
+func (cm *chainMaker) ReadSYSHash(uint64) []byte {
+	return []byte{}
+}
+func (cm *chainMaker) ReadDataHash(common.Hash) []byte {
+	return []byte{}
+}
+func (cm *chainMaker) GetNEVMAddress(common.Address) []byte {
+	return []byte{}
 }

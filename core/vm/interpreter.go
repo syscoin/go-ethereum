@@ -130,7 +130,9 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 	// The generated fast path resolves its fork gates at generate time, so it
 	// cannot see table changes made by ExtraEips. Those configs run the table
 	// loop, as do tracing and the differential test via forceTableLoop.
-	if evm.forceTableLoop || len(evm.Config.ExtraEips) > 0 || evm.Config.Tracer != nil {
+	// SYSCOIN: the generated Ethereum dispatch has neither SYSBLOCKHASH
+	// nor NEVM Shanghai/Liberty semantics. Always use the selected table.
+	if evm.chainRules.IsSyscoin || evm.chainRules.IsLiberty || evm.forceTableLoop || len(evm.Config.ExtraEips) > 0 || evm.Config.Tracer != nil {
 		return evm.execTraced(scope)
 	}
 	return evm.execUntraced(scope)

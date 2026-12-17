@@ -34,6 +34,11 @@ import (
 	"github.com/ethereum/go-ethereum/rlp"
 )
 
+const (
+	// SYSCOIN
+	DataBlockLimit = 50001
+)
+
 // ReadCanonicalHash retrieves the hash assigned to a canonical block number.
 func ReadCanonicalHash(db ethdb.Reader, number uint64) common.Hash {
 	var data []byte
@@ -784,6 +789,190 @@ func writeAncientBlock(op ethdb.AncientWriteOp, block *types.Block, header *type
 		}
 	}
 	return nil
+}
+
+// SYSCOIN
+// Add or Update a mapping
+func StoreNEVMAddress(db ethdb.KeyValueWriter, addr common.Address, height []byte) {
+	if err := db.Put(nevmAddressKey(addr), height); err != nil {
+		log.Crit("Failed to store nevmAddressKey", "err", err)
+	}
+}
+
+// Remove a mapping
+func RemoveNEVMAddress(db ethdb.KeyValueWriter, addr common.Address) {
+	if err := db.Delete(nevmAddressKey(addr)); err != nil {
+		log.Crit("Failed to store nevmAddressKey", "err", err)
+	}
+}
+
+// Get height directly by address
+func GetNEVMAddress(db ethdb.Reader, addr common.Address) []byte {
+	data, err := db.Get(nevmAddressKey(addr))
+	if err != nil {
+		return []byte{}
+	}
+	if len(data) != 4 {
+		return []byte{}
+	}
+	return data
+}
+
+func WriteSYSHash(db ethdb.KeyValueWriter, sysBlockhash string, n uint64) {
+	if err := db.Put(blockNumToSysKey(n), []byte(sysBlockhash)); err != nil {
+		log.Crit("Failed to store blockNumToSysKey", "err", err)
+	}
+}
+
+func DeleteSYSHash(db ethdb.KeyValueWriter, n uint64) {
+	if err := db.Delete(blockNumToSysKey(n)); err != nil {
+		log.Crit("Failed to delete blockNumToSysKey", "err", err)
+	}
+}
+
+func ReadDataHashesRLP(db ethdb.Reader, number uint64) rlp.RawValue {
+	var data []byte
+	data, _ = db.Get(dataHashesKey(number))
+	return data
+}
+
+// ReadRawDataHashes retrieves all the data hashes belonging to a block.
+func ReadRawDataHashes(db ethdb.Reader, number uint64) []*common.Hash {
+	// Retrieve the flattened datahash slice
+	data := ReadDataHashesRLP(db, number)
+	if len(data) == 0 {
+		return nil
+	}
+	dataHashes := []*common.Hash{}
+	if err := rlp.DecodeBytes(data, &dataHashes); err != nil {
+		log.Error("Invalid datahash array RLP", "number", number, "err", err)
+		return nil
+	}
+	return dataHashes
+}
+
+func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataHashes []*common.Hash) {
+	// prune older data hashes after a safe amount of blocks
+	if n > DataBlockLimit {
+		DeleteDataHashes(dbw, dbr, n-DataBlockLimit)
+	}
+	if len(dataHashes) == 0 {
+		return
+	}
+	bytes, err := rlp.EncodeToBytes(dataHashes)
+	if err != nil {
+		log.Crit("Failed to encode block dataHashes", "err", err)
+	}
+	// Store the flattened datahash slice
+	if err := dbw.Put(dataHashesKey(n), bytes); err != nil {
+		log.Crit("Failed to store block dataHashes", "err", err)
+	}
+	for _, dataHash := range dataHashes {
+		if err := dbw.Put(dataHashKey(*dataHash), []byte{0}); err != nil {
+			log.Crit("Failed to write dataHash", "err", err)
+		}
+	}
+}
+func DeleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) []*common.Hash {
+	dataHashes := ReadRawDataHashes(dbr, n)
+	if len(dataHashes) == 0 {
+		return nil
+	}
+	for _, dataHash := range dataHashes {
+		if err := dbw.Delete(dataHashKey(*dataHash)); err != nil {
+			log.Crit("Failed to delete dataHashKey", "err", err)
+		}
+	}
+	if err := dbw.Delete(dataHashesKey(n)); err != nil {
+		log.Crit("Failed to delete dataHashesKey", "err", err)
+	}
+	return dataHashes
+}
+func ReadSYSHash(db ethdb.Reader, n uint64) []byte {
+	data, err := db.Get(blockNumToSysKey(n))
+	if data == nil || err != nil {
+		return []byte{}
+	}
+	return data
+}
+
+// SYSCOIN
+// BTC checkpoint index helpers.
+func ReadBTCCheckpointLastIndex(db ethdb.Reader) uint64 {
+	data, err := db.Get(btcCheckpointLastKey)
+	if data == nil || err != nil || len(data) != 8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(data)
+}
+func WriteBTCCheckpointLastIndex(db ethdb.KeyValueWriter, idx uint64) {
+	var enc [8]byte
+	binary.BigEndian.PutUint64(enc[:], idx)
+	if err := db.Put(btcCheckpointLastKey, enc[:]); err != nil {
+		log.Crit("Failed to store btcCheckpointLastKey", "err", err)
+	}
+}
+func ReadBTCCheckpointIndexByHash(db ethdb.Reader, btcHash common.Hash) uint64 {
+	data, err := db.Get(btcCheckpointH2IKey(btcHash))
+	if data == nil || err != nil || len(data) != 8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(data)
+}
+func WriteBTCCheckpointIndexByHash(db ethdb.KeyValueWriter, btcHash common.Hash, idx uint64) {
+	var enc [8]byte
+	binary.BigEndian.PutUint64(enc[:], idx)
+	if err := db.Put(btcCheckpointH2IKey(btcHash), enc[:]); err != nil {
+		log.Crit("Failed to store btcCheckpointH2IKey", "err", err)
+	}
+}
+func DeleteBTCCheckpointIndexByHash(db ethdb.KeyValueWriter, btcHash common.Hash) {
+	if err := db.Delete(btcCheckpointH2IKey(btcHash)); err != nil {
+		log.Crit("Failed to delete btcCheckpointH2IKey", "err", err)
+	}
+}
+func ReadBTCCheckpointHashByIndex(db ethdb.Reader, idx uint64) []byte {
+	data, err := db.Get(btcCheckpointI2HKey(idx))
+	if data == nil || err != nil {
+		return []byte{}
+	}
+	return data
+}
+func WriteBTCCheckpointHashByIndex(db ethdb.KeyValueWriter, idx uint64, btcHash common.Hash) {
+	if err := db.Put(btcCheckpointI2HKey(idx), btcHash.Bytes()); err != nil {
+		log.Crit("Failed to store btcCheckpointI2HKey", "err", err)
+	}
+}
+func DeleteBTCCheckpointHashByIndex(db ethdb.KeyValueWriter, idx uint64) {
+	if err := db.Delete(btcCheckpointI2HKey(idx)); err != nil {
+		log.Crit("Failed to delete btcCheckpointI2HKey", "err", err)
+	}
+}
+func ReadBTCCheckpointIndexByBlockNumber(db ethdb.Reader, n uint64) uint64 {
+	data, err := db.Get(blockNumToBtcCheckpointIndexKey(n))
+	if data == nil || err != nil || len(data) != 8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(data)
+}
+func WriteBTCCheckpointIndexByBlockNumber(db ethdb.KeyValueWriter, n uint64, idx uint64) {
+	var enc [8]byte
+	binary.BigEndian.PutUint64(enc[:], idx)
+	if err := db.Put(blockNumToBtcCheckpointIndexKey(n), enc[:]); err != nil {
+		log.Crit("Failed to store blockNumToBtcCheckpointIndexKey", "err", err)
+	}
+}
+func DeleteBTCCheckpointIndexByBlockNumber(db ethdb.KeyValueWriter, n uint64) {
+	if err := db.Delete(blockNumToBtcCheckpointIndexKey(n)); err != nil {
+		log.Crit("Failed to delete blockNumToBtcCheckpointIndexKey", "err", err)
+	}
+}
+func ReadDataHash(db ethdb.Reader, hash common.Hash) []byte {
+	data, err := db.Get(dataHashKey(hash))
+	if data == nil || err != nil {
+		return []byte{}
+	}
+	return hash.Bytes()
 }
 
 // WriteAncientHeaderChain writes the supplied headers along with nil block

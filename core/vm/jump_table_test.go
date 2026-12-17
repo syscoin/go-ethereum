@@ -19,6 +19,8 @@ package vm
 import (
 	"testing"
 
+	// SYSCOIN: assert the NEVM fork selections independently.
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,4 +34,27 @@ func TestJumpTableCopy(t *testing.T) {
 	deepCopy[SLOAD].constantGas = 100
 	require.Equal(t, uint64(100), deepCopy[SLOAD].constantGas)
 	require.Equal(t, uint64(0), tbl[SLOAD].constantGas)
+}
+
+// SYSCOIN: Liberty must not inherit blob opcodes.
+func TestLibertyInstructionSetEnablesOnlyTransientAndMcopy(t *testing.T) {
+	tbl := newLibertyInstructionSet()
+
+	require.True(t, tbl[TLOAD].HasCost(), "TLOAD must be enabled at Liberty")
+	require.True(t, tbl[TSTORE].HasCost(), "TSTORE must be enabled at Liberty")
+	require.True(t, tbl[MCOPY].HasCost(), "MCOPY must be enabled at Liberty")
+
+	// Keep Cancun blob opcodes disabled for Liberty-only activation.
+	require.False(t, tbl[BLOBHASH].HasCost(), "BLOBHASH must remain disabled at Liberty")
+	require.False(t, tbl[BLOBBASEFEE].HasCost(), "BLOBBASEFEE must remain disabled at Liberty")
+}
+
+// SYSCOIN: Nexus predates the transient storage fork.
+func TestNexusInstructionSetDoesNotEnableLibertyOpcodes(t *testing.T) {
+	tbl, err := LookupInstructionSet(params.Rules{IsSyscoin: true, IsNexus: true, IsShanghai: true})
+	require.NoError(t, err)
+
+	require.False(t, tbl[TLOAD].HasCost(), "TLOAD must remain disabled before Liberty")
+	require.False(t, tbl[TSTORE].HasCost(), "TSTORE must remain disabled before Liberty")
+	require.False(t, tbl[MCOPY].HasCost(), "MCOPY must remain disabled before Liberty")
 }

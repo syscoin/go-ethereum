@@ -236,6 +236,11 @@ func getGenesisState(db ethdb.Database, blockhash common.Hash) (alloc types.Gene
 		genesis = DefaultGenesisBlock()
 	case params.SepoliaGenesisHash:
 		genesis = DefaultSepoliaGenesisBlock()
+	// SYSCOIN
+	case params.SyscoinGenesisHash:
+		genesis = DefaultSyscoinGenesisBlock()
+	case params.TanenbaumGenesisHash:
+		genesis = DefaultTanenbaumGenesisBlock()
 	case params.HoodiGenesisHash:
 		genesis = DefaultHoodiGenesisBlock()
 	}
@@ -458,6 +463,11 @@ func (g *Genesis) chainConfigOrDefault(ghash common.Hash, stored *params.ChainCo
 		return params.MainnetChainConfig
 	case ghash == params.SepoliaGenesisHash:
 		return params.SepoliaChainConfig
+	// SYSCOIN
+	case ghash == params.SyscoinGenesisHash:
+		return params.SyscoinChainConfig
+	case ghash == params.TanenbaumGenesisHash:
+		return params.TanenbaumChainConfig
 	case ghash == params.HoodiGenesisHash:
 		return params.HoodiChainConfig
 	default:
@@ -518,11 +528,13 @@ func (g *Genesis) toBlockWithRoot(root common.Hash) *types.Block {
 	)
 	if conf := g.Config; conf != nil {
 		num := big.NewInt(int64(g.Number))
-		if conf.IsShanghai(num, g.Timestamp) {
+		// SYSCOIN
+		if !conf.IsSyscoin(num) && conf.IsShanghai(num, g.Timestamp) {
 			head.WithdrawalsHash = &types.EmptyWithdrawalsHash
 			withdrawals = make([]*types.Withdrawal, 0)
 		}
-		if conf.IsCancun(num, g.Timestamp) {
+		// SYSCOIN
+		if !conf.IsSyscoin(num) && conf.IsCancun(num, g.Timestamp) {
 			// EIP-4788: The parentBeaconBlockRoot of the genesis block is always
 			// the zero hash. This is because the genesis block does not have a parent
 			// by definition.
@@ -542,7 +554,8 @@ func (g *Genesis) toBlockWithRoot(root common.Hash) *types.Block {
 				head.ExcessBlobGas = g.ExcessBlobGas
 			}
 		}
-		if conf.IsPrague(num, g.Timestamp) {
+		// SYSCOIN
+		if !conf.IsSyscoin(num) && conf.IsPrague(num, g.Timestamp) {
 			head.RequestsHash = &types.EmptyRequestsHash
 		}
 		if conf.IsAmsterdam(num, g.Timestamp) {
@@ -629,6 +642,28 @@ func DefaultGenesisBlock() *Genesis {
 		GasLimit:   5000,
 		Difficulty: big.NewInt(17179869184),
 		Alloc:      decodePrealloc(mainnetAllocData),
+	}
+}
+
+// SYSCOIN
+func DefaultSyscoinGenesisBlock() *Genesis {
+	return &Genesis{
+		Config:     params.SyscoinChainConfig,
+		Timestamp:  0x60d7aef6,
+		ExtraData:  hexutil.MustDecode("0x00"),
+		GasLimit:   0x7A1200,
+		Difficulty: big.NewInt(1),
+		Alloc:      decodePrealloc(syscoinAllocData),
+	}
+}
+func DefaultTanenbaumGenesisBlock() *Genesis {
+	return &Genesis{
+		Config:     params.TanenbaumChainConfig,
+		Timestamp:  0x60d6aef5,
+		ExtraData:  hexutil.MustDecode("0x00"),
+		GasLimit:   0x7A1200,
+		Difficulty: big.NewInt(1),
+		Alloc:      decodePrealloc(syscoinAllocData),
 	}
 }
 

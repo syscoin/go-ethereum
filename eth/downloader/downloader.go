@@ -105,8 +105,10 @@ type Downloader struct {
 	moder *syncModer    // Sync mode management, deliver the appropriate sync mode choice for each cycle
 
 	// Event feed for downloader events
-	feed  event.FeedOf[SyncEvent]
-	scope event.SubscriptionScope
+	feed         event.FeedOf[SyncEvent]
+	networkFeed  event.FeedOf[StartNetworkEvent] // SYSCOIN: Core controls NEVM networking independently of chain sync.
+	scope        event.SubscriptionScope
+	eventsClosed atomic.Bool // SYSCOIN: network notifications outlive peer sync
 
 	queue *queue   // Scheduler for selecting the hashes to download
 	peers *peerSet // Set of active peers from which download can proceed
@@ -458,7 +460,43 @@ func (d *Downloader) ConfigSyncMode() SyncMode {
 
 // SubscribeSyncEvents creates a subscription for downloader sync events
 func (d *Downloader) SubscribeSyncEvents(ch chan<- SyncEvent) event.Subscription {
-	return d.scope.Track(d.feed.Subscribe(ch))
+	return d.trackSubscription(d.feed.Subscribe(ch))
+}
+
+// SYSCOIN: Core can complete local replay without a downloader sync cycle.
+func (d *Downloader) Peers() *peerSet { return d.peers }
+
+func (d *Downloader) DoneEvent() {
+	d.feed.Send(SyncEvent{Type: SyncCompleted, Mode: d.getMode(), Latest: d.blockchain.CurrentHeader()})
+}
+
+// SubscribeStartNetworkEvents registers the NEVM networking listener.
+func (d *Downloader) SubscribeStartNetworkEvents(ch chan<- StartNetworkEvent) event.Subscription {
+	return d.trackSubscription(d.networkFeed.Subscribe(ch))
+}
+
+// StartNetworkEvent signals that Core is ready for NEVM networking.
+func (d *Downloader) StartNetworkEvent() error {
+	if d.eventsClosed.Load() {
+		return errCanceled
+	}
+	d.networkFeed.Send(StartNetworkEvent{})
+	return nil
+}
+
+// SYSCOIN: A late listener must not leave a blocking channel in either feed.
+func (d *Downloader) trackSubscription(sub event.Subscription) event.Subscription {
+	tracked := d.scope.Track(sub)
+	if tracked == nil {
+		sub.Unsubscribe()
+	}
+	return tracked
+}
+
+// CloseNEVMSubscriptions unblocks sends before joining the NEVM listener.
+func (d *Downloader) CloseNEVMSubscriptions() {
+	d.eventsClosed.Store(true)
+	d.scope.Close()
 }
 
 // syncToHead starts a block synchronization based on the hash chain from
@@ -713,9 +751,13 @@ func (d *Downloader) Cancel() {
 // Terminate interrupts the downloader, canceling all pending operations.
 // The downloader cannot be reused after calling Terminate.
 func (d *Downloader) Terminate() {
-	// Unsubscribe all subscriptions registered from downloader
-	d.scope.Close()
+	d.CloseNEVMSubscriptions()
+	d.DisableNEVMSync()
+}
 
+// DisableNEVMSync stops peer sync at SYSCOIN startup. Core still needs the
+// downloader's feeds to advertise network start and local replay completion.
+func (d *Downloader) DisableNEVMSync() {
 	// Close the termination channel (make sure double close is allowed)
 	d.quitLock.Lock()
 	select {

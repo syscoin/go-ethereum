@@ -62,6 +62,10 @@ func TestDefaults(t *testing.T) {
 	if cfg.GetHashFn == nil {
 		t.Error("expected time to be non nil")
 	}
+	// SYSCOIN: local simulations have no live Core provider.
+	if cfg.ReadSYSHashFn == nil || cfg.ReadDataHashFn == nil || cfg.GetNEVMAddressFn == nil {
+		t.Error("missing NEVM metadata callback")
+	}
 	if cfg.BlockNumber == nil {
 		t.Error("expected block number to be non nil")
 	}
@@ -323,6 +327,16 @@ func (d *dummyChain) GetHeader(h common.Hash, n uint64) *types.Header {
 	return fakeHeader(n, parentHash)
 }
 
+// SYSCOIN: the fixture implements the NEVM ChainContext.
+func (d *dummyChain) ReadSYSHash(uint64) []byte {
+	return []byte{}
+}
+func (d *dummyChain) ReadDataHash(common.Hash) []byte {
+	return []byte{}
+}
+func (d *dummyChain) GetNEVMAddress(common.Address) []byte {
+	return []byte{}
+}
 func (d *dummyChain) Config() *params.ChainConfig {
 	return nil
 }
@@ -389,6 +403,10 @@ func TestBlockhash(t *testing.T) {
 	ret, _, err := Execute(data, input, &Config{
 		GetHashFn:   core.GetHashFn(header, chain),
 		BlockNumber: new(big.Int).Set(header.Number),
+		// SYSCOIN: use the same mock chain for all hash lookups.
+		ReadSYSHashFn:    core.ReadSYSHashFn(chain),
+		ReadDataHashFn:   core.ReadDataHashFn(chain),
+		GetNEVMAddressFn: core.GetNEVMAddressFn(chain),
 	})
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)

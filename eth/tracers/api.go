@@ -31,6 +31,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -86,6 +87,13 @@ type Backend interface {
 	ChainDb() ethdb.Database
 	StateAtBlock(ctx context.Context, block *types.Block, base *state.StateDB, readOnly bool, preferDisk bool) (*state.StateDB, StateReleaseFunc, error)
 	StateAtTransaction(ctx context.Context, block *types.Block, txIndex int) (*types.Transaction, vm.BlockContext, *state.StateDB, StateReleaseFunc, error)
+	// SYSCOIN
+	ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error)
+	BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error)
+	ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error)
+	ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error)
+	ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error)
+	GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error)
 }
 
 // API is the collection of tracing APIs exposed over the private debugging endpoint.
@@ -101,7 +109,30 @@ func NewAPI(backend Backend) *API {
 // chainContext constructs the context reader which is used by the evm for reading
 // the necessary chain context.
 func (api *API) chainContext(ctx context.Context) core.ChainContext {
-	return ethapi.NewChainContext(ctx, api.backend)
+	return ethapi.NewReplayChainContext(ctx, api.backend)
+}
+
+// SYSCOIN
+func (api *API) ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error) {
+	sysBlockHash, err := api.backend.ReadSYSHash(ctx, number)
+	if err != nil {
+		return nil, err
+	}
+	return sysBlockHash, nil
+}
+func (api *API) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
+	dataHash, err := api.backend.ReadDataHash(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	return dataHash, nil
+}
+func (api *API) GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error) {
+	collateralHeight, err := api.backend.GetNEVMAddress(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	return collateralHeight, nil
 }
 
 // blockByNumber is the wrapper of the chain access function offered by the backend.
@@ -368,6 +399,10 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 				failed = err
 				break
 			}
+			// SYSCOIN: replay the same scheduled vault migration as block import.
+			if api.backend.ChainConfig().IsSyscoin(next.Number()) {
+				misc.ApplyBlockHardForks(api.backend.ChainConfig(), next.Number(), statedb)
+			}
 			// Insert block's parent beacon block root in the state
 			// as per EIP-4788.
 			context := core.NewEVMBlockContext(next.Header(), api.chainContext(ctx), nil)
@@ -522,6 +557,10 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		evm         = vm.NewEVM(vmctx, statedb, chainConfig, vm.Config{})
 	)
 	defer evm.Release()
+	// SYSCOIN: intermediate roots include any migration at this height.
+	if chainConfig.IsSyscoin(block.Number()) {
+		misc.ApplyBlockHardForks(chainConfig, block.Number(), statedb)
+	}
 	// Run pre-execution system calls
 	core.PreExecution(ctx, block.BeaconRoot(), parent.Header(), chainConfig, evm, block.Number(), block.Time())
 
@@ -577,6 +616,10 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 	}
 	defer release()
 
+	// SYSCOIN: replay the same scheduled vault migration as block import.
+	if api.backend.ChainConfig().IsSyscoin(block.Number()) {
+		misc.ApplyBlockHardForks(api.backend.ChainConfig(), block.Number(), statedb)
+	}
 	blockCtx := core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
 	evm := vm.NewEVM(blockCtx, statedb, api.backend.ChainConfig(), vm.Config{})
 	defer evm.Release()
@@ -749,6 +792,10 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		// Note: This copies the config, to not screw up the main config
 		chainConfig, canon = overrideConfig(chainConfig, config.Overrides)
 	}
+	// SYSCOIN: replay the same scheduled vault migration as block import.
+	if chainConfig.IsSyscoin(block.Number()) {
+		misc.ApplyBlockHardForks(chainConfig, block.Number(), statedb)
+	}
 	evm := vm.NewEVM(vmctx, statedb, chainConfig, vm.Config{})
 	defer evm.Release()
 
@@ -919,7 +966,15 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 	defer release()
 
 	h := block.Header()
-	blockContext := core.NewEVMBlockContext(h, api.chainContext(ctx), nil)
+	// SYSCOIN: a plain trace call uses post-block state. A transaction
+	// prefix runs before the block publishes its BTC checkpoint.
+	var chain core.ChainContext
+	if config == nil || config.TxIndex == nil {
+		chain = ethapi.NewChainContext(ctx, api.backend)
+	} else {
+		chain = api.chainContext(ctx)
+	}
+	blockContext := core.NewEVMBlockContext(h, chain, nil)
 
 	// Apply the customization rules if required.
 	if config != nil {
@@ -931,8 +986,11 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 			// --
 			// Modify the parent hash and number so that downstream, blockContext's
 			// GetHash function can correctly return n.
-			h.ParentHash = h.Hash()
-			h.Number.Add(h.Number, big.NewInt(1))
+			// SYSCOIN: only BLOCKHASH should see the synthetic child.
+			child := block.Header()
+			child.ParentHash = h.Hash()
+			child.Number.Add(child.Number, big.NewInt(1))
+			blockContext.GetHash = core.GetHashFn(child, chain)
 		}
 		if err := config.BlockOverrides.Apply(&blockContext); err != nil {
 			return nil, err
@@ -1082,6 +1140,23 @@ func overrideConfig(original *params.ChainConfig, override *params.ChainConfig) 
 	}
 	if timestamp := override.OsakaTime; timestamp != nil {
 		copy.OsakaTime = timestamp
+		canon = false
+	}
+	// SYSCOIN: permit a vault cutover override for debug_standardTraceBlockToFile.
+	if block := override.NexusBlock; block != nil {
+		copy.NexusBlock = block
+		canon = false
+	}
+	if block := override.LibertyBlock; block != nil {
+		copy.LibertyBlock = block
+		canon = false
+	}
+	if block := override.VaultMigrationBlock; block != nil {
+		copy.VaultMigrationBlock = block
+		canon = false
+	}
+	if override.VaultManagerV2 != (common.Address{}) {
+		copy.VaultManagerV2 = override.VaultManagerV2
 		canon = false
 	}
 

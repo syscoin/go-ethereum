@@ -20,20 +20,27 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time" // SYSCOIN
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 )
 
 // Proof-of-stake protocol constants.
 var (
 	beaconDifficulty = common.Big0          // The default block difficulty in the beacon consensus
 	beaconNonce      = types.EncodeNonce(0) // The default block nonce in the beacon consensus
+	// SYSCOIN
+	SyscoinBlockReward            = uint256.NewInt(10550000000000000000) // 10.55 Block reward for successfully mining a block upward from Syscoin
+	allowedFutureBlockTimeSeconds = int64(150)                           // Max seconds from current time allowed for blocks, before they're considered future blocks
+
 )
 
 // Various error messages to mark blocks invalid. These should be private to
@@ -103,11 +110,12 @@ func (beacon *Beacon) VerifyHeader(chain consensus.ChainHeaderReader, header *ty
 	if parent.Difficulty.Sign() == 0 && header.Difficulty.Sign() > 0 {
 		return consensus.ErrInvalidTerminalBlock
 	}
-	// Check >0 TDs with pre-merge, --0 TDs with post-merge rules
-	if header.Difficulty.Sign() > 0 {
+	// SYSCOIN Check >0 TDs with pre-merge, --0 TDs with post-merge rules
+	if chain.Config().SyscoinBlock == nil && header.Difficulty.Sign() > 0 {
 		return beacon.ethone.VerifyHeader(chain, header)
 	}
-	return beacon.verifyHeader(chain, header, parent)
+	// SYSCOIN
+	return beacon.verifyHeader(chain, header, parent, time.Now().Unix())
 }
 
 // splitHeaders splits the provided header batch into two parts according to
@@ -134,6 +142,10 @@ func (beacon *Beacon) splitHeaders(headers []*types.Header) ([]*types.Header, []
 // a results channel to retrieve the async verifications.
 // VerifyHeaders expect the headers to be ordered and continuous.
 func (beacon *Beacon) VerifyHeaders(chain consensus.ChainHeaderReader, headers []*types.Header) (chan<- struct{}, <-chan error) {
+	// SYSCOIN
+	if chain.Config().SyscoinBlock != nil {
+		return beacon.verifyHeaders(chain, headers, nil)
+	}
 	preHeaders, postHeaders := beacon.splitHeaders(headers)
 	if len(postHeaders) == 0 {
 		return beacon.ethone.VerifyHeaders(chain, headers)
@@ -205,7 +217,8 @@ func (beacon *Beacon) VerifyUncles(chain consensus.ChainReader, block *types.Blo
 //
 // (b) we don't verify if a block is in the future anymore
 // (c) the extradata is limited to 32 bytes
-func (beacon *Beacon) verifyHeader(chain consensus.ChainHeaderReader, header, parent *types.Header) error {
+// SYSCOIN
+func (beacon *Beacon) verifyHeader(chain consensus.ChainHeaderReader, header, parent *types.Header, unixNow int64) error {
 	// Ensure that the header's extra-data section is of a reasonable size
 	if len(header.Extra) > int(params.MaximumExtraDataSize) {
 		return fmt.Errorf("extra-data longer than 32 bytes (%d)", len(header.Extra))
@@ -217,14 +230,32 @@ func (beacon *Beacon) verifyHeader(chain consensus.ChainHeaderReader, header, pa
 	if header.UncleHash != types.EmptyUncleHash {
 		return errInvalidUncleHash
 	}
+	// SYSCOIN
+	syscoin := chain.Config().IsSyscoin(header.Number)
+	if syscoin {
+		if header.Time > uint64(unixNow+allowedFutureBlockTimeSeconds) {
+			return consensus.ErrFutureBlock
+		}
+		// Verify the block's difficulty to ensure it's the default constant
+		if !chain.Config().IsNexus(header.Number) {
+			if header.Difficulty.Cmp(big.NewInt(1)) != 0 {
+				return fmt.Errorf("invalid difficulty: have %v, want %v", header.Difficulty, new(big.Int).SetInt64(1))
+			}
+		} else {
+			if beaconDifficulty.Cmp(header.Difficulty) != 0 {
+				return fmt.Errorf("invalid difficulty: have %v, want %v", header.Difficulty, beaconDifficulty)
+			}
+		}
+	} else {
+		if beaconDifficulty.Cmp(header.Difficulty) != 0 {
+			return fmt.Errorf("invalid difficulty: have %v, want %v", header.Difficulty, beaconDifficulty)
+		}
+	}
 	// Verify the timestamp
 	if header.Time <= parent.Time {
 		return errInvalidTimestamp
 	}
-	// Verify the block's difficulty to ensure it's the default constant
-	if beaconDifficulty.Cmp(header.Difficulty) != 0 {
-		return fmt.Errorf("invalid difficulty: have %v, want %v", header.Difficulty, beaconDifficulty)
-	}
+
 	// Verify that the gas limit is <= 2^63-1
 	if header.GasLimit > params.MaxGasLimit {
 		return fmt.Errorf("invalid gasLimit: have %v, max %v", header.GasLimit, params.MaxGasLimit)
@@ -241,17 +272,18 @@ func (beacon *Beacon) verifyHeader(chain consensus.ChainHeaderReader, header, pa
 	if err := eip1559.VerifyEIP1559Header(chain.Config(), parent, header); err != nil {
 		return err
 	}
-	// Verify existence / non-existence of withdrawalsHash.
+	// SYSCOIN Verify existence / non-existence of withdrawalsHash.
 	shanghai := chain.Config().IsShanghai(header.Number, header.Time)
-	if shanghai && header.WithdrawalsHash == nil {
+	if (!syscoin && shanghai) && header.WithdrawalsHash == nil {
 		return errors.New("missing withdrawalsHash")
 	}
-	if !shanghai && header.WithdrawalsHash != nil {
+	if (syscoin || !shanghai) && header.WithdrawalsHash != nil {
 		return fmt.Errorf("invalid withdrawalsHash: have %x, expected nil", header.WithdrawalsHash)
 	}
 	// Verify the existence / non-existence of cancun-specific header fields
 	cancun := chain.Config().IsCancun(header.Number, header.Time)
-	if !cancun {
+	if !cancun || syscoin {
+		// SYSCOIN: Print guarded blob gas values in validation errors.
 		switch {
 		case header.ExcessBlobGas != nil:
 			return fmt.Errorf("invalid excessBlobGas: have %d, expected nil", *header.ExcessBlobGas)
@@ -297,6 +329,8 @@ func (beacon *Beacon) verifyHeaders(chain consensus.ChainHeaderReader, headers [
 	var (
 		abort   = make(chan struct{})
 		results = make(chan error, len(headers))
+		// SYSCOIN
+		unixNow = time.Now().Unix()
 	)
 	go func() {
 		for i, header := range headers {
@@ -318,7 +352,8 @@ func (beacon *Beacon) verifyHeaders(chain consensus.ChainHeaderReader, headers [
 				}
 				continue
 			}
-			err := beacon.verifyHeader(chain, header, parent)
+			// SYSCOIN
+			err := beacon.verifyHeader(chain, header, parent, unixNow)
 			select {
 			case <-abort:
 				return
@@ -343,6 +378,11 @@ func (beacon *Beacon) Prepare(chain consensus.ChainHeaderReader, header *types.H
 func (beacon *Beacon) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body) {
 	if !beacon.IsPoSHeader(header) {
 		beacon.ethone.Finalize(chain, header, state, body)
+		return
+	}
+	// SYSCOIN: NEVM has a fixed block reward and no withdrawals.
+	if chain.Config().IsSyscoin(header.Number) {
+		state.AddBalance(header.Coinbase, SyscoinBlockReward, tracing.BalanceIncreaseRewardMineBlock)
 	}
 }
 
@@ -389,7 +429,8 @@ func (beacon *Beacon) IsPoSHeader(header *types.Header) bool {
 	if header.Difficulty == nil {
 		panic("IsPoSHeader called with invalid difficulty")
 	}
-	return header.Difficulty.Cmp(beaconDifficulty) == 0
+	// SYSCOIN, 1 or 0 difficulty
+	return header.Difficulty.Cmp(big.NewInt(1)) <= 0
 }
 
 // InnerEngine returns the embedded eth1 consensus engine.

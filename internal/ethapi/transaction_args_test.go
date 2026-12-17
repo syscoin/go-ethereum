@@ -476,6 +476,7 @@ func (b *backendMock) setFork(fork string) error {
 func (b *backendMock) SuggestGasTipCap(ctx context.Context) (*big.Int, error) {
 	return big.NewInt(42), nil
 }
+func (b *backendMock) MinerGasTipFloor() *big.Int               { return big.NewInt(0) } // SYSCOIN
 func (b *backendMock) BlobBaseFee(ctx context.Context) *big.Int { return big.NewInt(42) }
 func (b *backendMock) BaseFee(ctx context.Context) *big.Int     { return big.NewInt(42) }
 
@@ -566,6 +567,26 @@ func (b *backendMock) SubscribeRemovedLogsEvent(ch chan<- core.RemovedLogsEvent)
 }
 
 func (b *backendMock) Engine() consensus.Engine { return nil }
+
+// SYSCOIN
+func (b *backendMock) ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error) {
+	return []byte{}, nil
+}
+func (b *backendMock) BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error) {
+	return 0, nil
+}
+func (b *backendMock) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error) {
+	return 0, nil
+}
+func (b *backendMock) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error) {
+	return []byte{}, nil
+}
+func (b *backendMock) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
+	return []byte{}, nil
+}
+func (b *backendMock) GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error) {
+	return []byte{}, nil
+}
 
 func (b *backendMock) CurrentView() *filtermaps.ChainView           { return nil }
 func (b *backendMock) NewMatcherBackend() filtermaps.MatcherBackend { return nil }

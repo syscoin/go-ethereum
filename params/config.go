@@ -32,6 +32,9 @@ var (
 	MainnetGenesisHash = common.HexToHash("0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3")
 	SepoliaGenesisHash = common.HexToHash("0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9")
 	HoodiGenesisHash   = common.HexToHash("0xbbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b")
+	// SYSCOIN
+	SyscoinGenesisHash   = common.HexToHash("0x2112327cad6deec6ada8bd7e5d33d263b57742a8495f3b641faa326b55b1c666")
+	TanenbaumGenesisHash = common.HexToHash("0x5fb22cd4425cea75d2ddaf5fbafb247bb682f407575c599d954b811214c3617c")
 )
 
 func newUint64(val uint64) *uint64 { return &val }
@@ -41,6 +44,68 @@ var (
 	MainnetChainConfig = readChainSpec("chainspecs/mainnet.json")
 
 	MainnetTerminalTotalDifficulty = MainnetChainConfig.TerminalTotalDifficulty // 58_750_000_000_000_000_000_000
+
+	// SYSCOIN
+	SyscoinChainConfig = &ChainConfig{
+		ChainID:             big.NewInt(57),
+		HomesteadBlock:      big.NewInt(0),
+		DAOForkBlock:        nil,
+		DAOForkSupport:      false,
+		EIP150Block:         big.NewInt(0),
+		EIP155Block:         big.NewInt(0),
+		EIP158Block:         big.NewInt(0),
+		ByzantiumBlock:      big.NewInt(0),
+		ConstantinopleBlock: big.NewInt(0),
+		PetersburgBlock:     big.NewInt(0),
+		IstanbulBlock:       big.NewInt(0),
+		MuirGlacierBlock:    big.NewInt(0),
+		BerlinBlock:         big.NewInt(0),
+		SyscoinBlock:        big.NewInt(0),
+		RolluxBlock:         big.NewInt(268500),
+		ShanghaiBlock:       big.NewInt(268500),
+		NexusBlock:          big.NewInt(692846),
+		// Liberty rules and the Bridge V2 balance migration activate together.
+		// This NEVM block is committed one Core block before the paired Core
+		// manager cutover H=2292816, so F's roots are readable at H.
+		LibertyBlock:            big.NewInt(975316),
+		VaultMigrationBlock:     big.NewInt(975316),
+		VaultManagerV2:          common.HexToAddress("0x28bD37C0926575f2568ea8f297c0745EF16174Ab"),
+		LondonBlock:             big.NewInt(1),
+		TerminalTotalDifficulty: big.NewInt(1),
+		//ShanghaiTime:                  newUint64(1679618404),
+		// SYSCOIN TODO enable later fork such as prague or verkle (make sure to merge which instruction sets into latest one for us)
+		// cancun enables a new signer so we jump to prague or better to ensure we dont need blob signing txs from cancun
+		//CancunTime:                    newUint64(1679618404),
+		Ethash: nil,
+	}
+	TanenbaumChainConfig = &ChainConfig{
+		ChainID:             big.NewInt(5700),
+		HomesteadBlock:      big.NewInt(0),
+		DAOForkBlock:        nil,
+		DAOForkSupport:      false,
+		EIP150Block:         big.NewInt(0),
+		EIP155Block:         big.NewInt(0),
+		EIP158Block:         big.NewInt(0),
+		ByzantiumBlock:      big.NewInt(0),
+		ConstantinopleBlock: big.NewInt(0),
+		PetersburgBlock:     big.NewInt(0),
+		IstanbulBlock:       big.NewInt(0),
+		MuirGlacierBlock:    big.NewInt(0),
+		BerlinBlock:         big.NewInt(0),
+		SyscoinBlock:        big.NewInt(0),
+		RolluxBlock:         big.NewInt(182500),
+		ShanghaiBlock:       big.NewInt(223000),
+		//ShanghaiTime:        newUint64(1675118284),
+		NexusBlock:   big.NewInt(665001),
+		LibertyBlock: big.NewInt(906001), // opcode fork only; already historical
+		// Bridge V2 cutover F, paired with Core testnet H=1786999.
+		VaultMigrationBlock: big.NewInt(947000),
+		VaultManagerV2:      common.HexToAddress("0x28bD37C0926575f2568ea8f297c0745EF16174Ab"),
+		LondonBlock:         big.NewInt(1),
+		//CancunTime:          newUint64(1675118284),
+		TerminalTotalDifficulty: big.NewInt(1),
+		Ethash:                  nil,
+	}
 
 	// SepoliaChainConfig contains the chain parameters to run a node on the Sepolia test network.
 	SepoliaChainConfig = readChainSpec("chainspecs/sepolia.json")
@@ -286,6 +351,9 @@ var NetworkNames = map[string]string{
 	MainnetChainConfig.ChainID.String(): "mainnet",
 	SepoliaChainConfig.ChainID.String(): "sepolia",
 	HoodiChainConfig.ChainID.String():   "hoodi",
+	// SYSCOIN
+	SyscoinChainConfig.ChainID.String():   "syscoin",
+	TanenbaumChainConfig.ChainID.String(): "tanenbaum",
 }
 
 // ChainConfig is the core config which determines the blockchain settings.
@@ -323,7 +391,16 @@ type ChainConfig struct {
 	ArrowGlacierBlock   *big.Int `json:"arrowGlacierBlock,omitempty"`   // Eip-4345 (bomb delay) switch block (nil = no fork, 0 = already activated)
 	GrayGlacierBlock    *big.Int `json:"grayGlacierBlock,omitempty"`    // Eip-5133 (bomb delay) switch block (nil = no fork, 0 = already activated)
 	MergeNetsplitBlock  *big.Int `json:"mergeNetsplitBlock,omitempty"`  // Virtual fork after The Merge to use as a network splitter
-
+	// SYSCOIN
+	SyscoinBlock        *big.Int `json:"syscoinBlock,omitempty"`        // Syscoin switch block (nil = no fork, 0 = already on syscoin)
+	RolluxBlock         *big.Int `json:"rolluxBlock,omitempty"`         // Rollux switch block (nil = no fork, 0 = already on syscoin)
+	ShanghaiBlock       *big.Int `json:"shanghaiBlock,omitempty"`       // Rollux switch block (nil = no fork, 0 = already on syscoin)
+	NexusBlock          *big.Int `json:"nexusBlock,omitempty"`          // Nexus switch block (nil = no fork, 0 = already on syscoin)
+	LibertyBlock        *big.Int `json:"libertyBlock,omitempty"`        // Liberty opcode switch block (nil = no fork, 0 = already on syscoin)
+	VaultMigrationBlock *big.Int `json:"vaultMigrationBlock,omitempty"` // Bridge V2 vault balance migration block (nil = no fork)
+	// VaultManagerV2 is the destination for VaultMigrationBlock balance move.
+	// Per-network so Tanenbaum and mainnet may use different UUPS proxy addresses.
+	VaultManagerV2 common.Address `json:"vaultManagerV2,omitempty"`
 	// Fork scheduling was switched from blocks to timestamps here
 
 	ShanghaiTime  *uint64 `json:"shanghaiTime,omitempty"`  // Shanghai switch time (nil = no fork, 0 = already on shanghai)
@@ -489,6 +566,9 @@ func (c *ChainConfig) Description() string {
 	}
 	banner += fmt.Sprintf("Chain ID:  %v (%s)\n", c.ChainID, network)
 	switch {
+	// SYSCOIN
+	case c.SyscoinBlock != nil:
+		banner += "Consensus: Beacon (proof-of-work), merged with Bitcoin (AuxPoW)\n"
 	case c.Ethash != nil:
 		banner += "Consensus: Beacon (proof-of-stake), merged from Ethash (proof-of-work)\n"
 	case c.Clique != nil:
@@ -710,14 +790,43 @@ func (c *ChainConfig) IsTerminalPoWBlock(parentTotalDiff *big.Int, totalDiff *bi
 // Here we check the MergeNetsplitBlock to allow configuring networks with a PoW or
 // PoA chain for unit testing purposes.
 func (c *ChainConfig) IsPostMerge(blockNum uint64, timestamp uint64) bool {
+	// SYSCOIN: NEVM selected Shanghai by height before upstream moved this predicate.
+	if c.ShanghaiBlock != nil && blockNum >= c.ShanghaiBlock.Uint64() {
+		return true
+	}
 	mergedAtGenesis := c.TerminalTotalDifficulty != nil && c.TerminalTotalDifficulty.Sign() == 0
 	return mergedAtGenesis ||
 		c.MergeNetsplitBlock != nil && blockNum >= c.MergeNetsplitBlock.Uint64() ||
 		c.ShanghaiTime != nil && timestamp >= *c.ShanghaiTime
 }
 
+// SYSCOIN IsSyscoin returns whether num is either equal to the Syscoin fork block or greater.
+func (c *ChainConfig) IsSyscoin(num *big.Int) bool {
+	return isBlockForked(c.SyscoinBlock, num)
+}
+func (c *ChainConfig) IsRollux(num *big.Int) bool {
+	return isBlockForked(c.RolluxBlock, num)
+}
+func (c *ChainConfig) IsNexus(num *big.Int) bool {
+	return isBlockForked(c.NexusBlock, num)
+}
+
+// SYSCOIN
+func (c *ChainConfig) IsLiberty(num *big.Int) bool {
+	return isBlockForked(c.LibertyBlock, num)
+}
+
+// IsVaultMigration returns whether num is at or past the bridge V2 vault migration block.
+func (c *ChainConfig) IsVaultMigration(num *big.Int) bool {
+	return isBlockForked(c.VaultMigrationBlock, num)
+}
+
 // IsShanghai returns whether time is either equal to the Shanghai fork time or greater.
 func (c *ChainConfig) IsShanghai(num *big.Int, time uint64) bool {
+	// SYSCOIN
+	if c.IsSyscoin(num) {
+		return isBlockForked(c.ShanghaiBlock, num)
+	}
 	return c.IsLondon(num) && isTimestampForked(c.ShanghaiTime, time)
 }
 
@@ -882,6 +991,37 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		log.Warn("Chain config does not set eip170Block/eip170Time; EIP-170 activation implicitly follows eip158Block. This fallback is deprecated, please set eip170Block/eip170Time explicitly")
 	}
 
+	// SYSCOIN: vault migration requires Nexus first (balance only exists after Nexus).
+	if c.VaultMigrationBlock != nil {
+		// Block 0 is committed via Genesis, not StateProcessor — migration would never run.
+		if c.VaultMigrationBlock.Sign() == 0 {
+			return fmt.Errorf("unsupported fork ordering: vaultMigrationBlock must be > 0 (got %v)",
+				c.VaultMigrationBlock)
+		}
+		if c.NexusBlock == nil {
+			return fmt.Errorf("unsupported fork ordering: vaultMigrationBlock (%v) set without nexusBlock",
+				c.VaultMigrationBlock)
+		}
+		if c.VaultMigrationBlock.Cmp(c.NexusBlock) < 0 {
+			return fmt.Errorf("unsupported fork ordering: vaultMigrationBlock (%v) is before nexusBlock (%v)",
+				c.VaultMigrationBlock, c.NexusBlock)
+		}
+		if c.VaultManagerV2 == (common.Address{}) {
+			return fmt.Errorf("unsupported fork ordering: vaultMigrationBlock (%v) set without vaultManagerV2 address",
+				c.VaultMigrationBlock)
+		}
+		// Reject the package stub so cutover cannot be a one-line F-only update.
+		if c.VaultManagerV2 == VaultManagerV2 {
+			return fmt.Errorf("unsupported fork ordering: vaultMigrationBlock (%v) still uses stub vaultManagerV2 (%v)",
+				c.VaultMigrationBlock, c.VaultManagerV2)
+		}
+		// from == to is a no-op in migrateVaultBalance; reject accidental self-migration.
+		if c.VaultManagerV2 == VaultManager {
+			return fmt.Errorf("unsupported fork ordering: vaultMigrationBlock (%v) vaultManagerV2 equals current VaultManager (%v)",
+				c.VaultMigrationBlock, c.VaultManagerV2)
+		}
+	}
+
 	// Check that all forks with blobs explicitly define the blob schedule configuration.
 	bsc := c.BlobScheduleConfig
 	if bsc == nil {
@@ -906,8 +1046,8 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 			}
 		}
 		if cur.timestamp != nil {
-			// If the fork is configured, a blob schedule must be defined for it.
-			if cur.config == nil {
+			// SYSCOIN If the fork is configured, a blob schedule must be defined for it.
+			if cur.config == nil && c.SyscoinBlock == nil {
 				return fmt.Errorf("invalid chain configuration: missing entry for fork %q in blobSchedule", cur.name)
 			}
 		}
@@ -992,6 +1132,27 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	if isForkTimestampIncompatible(storedEIP170Time, newEIP170Time, headTimestamp) {
 		return newTimestampCompatError("EIP-170 fork timestamp", storedEIP170Time, newEIP170Time)
 	}
+	// SYSCOIN: NEVM uses height-based fork schedules.
+	if isForkBlockIncompatible(c.RolluxBlock, newcfg.RolluxBlock, headNumber) {
+		return newBlockCompatError("Rollux fork block", c.RolluxBlock, newcfg.RolluxBlock)
+	}
+	if isForkBlockIncompatible(c.ShanghaiBlock, newcfg.ShanghaiBlock, headNumber) {
+		return newBlockCompatError("Shanghai fork block", c.ShanghaiBlock, newcfg.ShanghaiBlock)
+	}
+	if isForkBlockIncompatible(c.NexusBlock, newcfg.NexusBlock, headNumber) {
+		return newBlockCompatError("Nexus fork block", c.NexusBlock, newcfg.NexusBlock)
+	}
+	if isForkBlockIncompatible(c.LibertyBlock, newcfg.LibertyBlock, headNumber) {
+		return newBlockCompatError("Liberty fork block", c.LibertyBlock, newcfg.LibertyBlock)
+	}
+	if isForkBlockIncompatible(c.VaultMigrationBlock, newcfg.VaultMigrationBlock, headNumber) {
+		return newBlockCompatError("Vault migration fork block", c.VaultMigrationBlock, newcfg.VaultMigrationBlock)
+	}
+	// Destination address is consensus-critical once the migration fork is in the past.
+	if (isBlockForked(c.VaultMigrationBlock, headNumber) || isBlockForked(newcfg.VaultMigrationBlock, headNumber)) &&
+		c.VaultManagerV2 != newcfg.VaultManagerV2 {
+		return newBlockCompatError("Vault migration V2 address", c.VaultMigrationBlock, newcfg.VaultMigrationBlock)
+	}
 	if isForkTimestampIncompatible(c.ShanghaiTime, newcfg.ShanghaiTime, headTimestamp) {
 		return newTimestampCompatError("Shanghai fork timestamp", c.ShanghaiTime, newcfg.ShanghaiTime)
 	}
@@ -1042,7 +1203,6 @@ func (c *ChainConfig) ElasticityMultiplier() uint64 {
 func (c *ChainConfig) LatestFork(time uint64) forks.Fork {
 	// Assume last non-time-based fork has passed.
 	london := c.LondonBlock
-
 	switch {
 	case c.IsBogota(london, time):
 		return forks.Bogota
@@ -1297,6 +1457,8 @@ type Rules struct {
 	IsBerlin, IsLondon                                      bool
 	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka        bool
 	IsAmsterdam, IsBogota                                   bool
+	// SYSCOIN: NEVM rules are independent of Ethereum fork timestamps.
+	IsSyscoin, IsRollux, IsNexus, IsLiberty bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -1317,11 +1479,16 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsEIP2929:        c.IsBerlin(num),
 		IsLondon:         c.IsLondon(num),
 		IsMerge:          isMerge,
-		IsShanghai:       isMerge && c.IsShanghai(num, timestamp),
+		IsShanghai:       (isMerge || c.IsSyscoin(num)) && c.IsShanghai(num, timestamp),
 		IsCancun:         isMerge && c.IsCancun(num, timestamp),
 		IsPrague:         isMerge && c.IsPrague(num, timestamp),
 		IsOsaka:          isMerge && c.IsOsaka(num, timestamp),
 		IsAmsterdam:      isMerge && c.IsAmsterdam(num, timestamp),
 		IsBogota:         isMerge && c.IsBogota(num, timestamp),
+		// SYSCOIN
+		IsSyscoin: c.IsSyscoin(num),
+		IsRollux:  c.IsRollux(num),
+		IsNexus:   c.IsNexus(num),
+		IsLiberty: c.IsLiberty(num),
 	}
 }

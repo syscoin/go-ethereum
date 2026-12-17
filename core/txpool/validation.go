@@ -78,7 +78,8 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if !rules.IsLondon && tx.Type() == types.DynamicFeeTxType {
 		return fmt.Errorf("%w: type %d rejected, pool not yet in London", core.ErrTxTypeNotSupported, tx.Type())
 	}
-	if !rules.IsCancun && tx.Type() == types.BlobTxType {
+	// SYSCOIN
+	if (rules.IsSyscoin || !rules.IsCancun) && tx.Type() == types.BlobTxType {
 		return fmt.Errorf("%w: type %d rejected, pool not yet in Cancun", core.ErrTxTypeNotSupported, tx.Type())
 	}
 	if !rules.IsPrague && tx.Type() == types.SetCodeTxType {

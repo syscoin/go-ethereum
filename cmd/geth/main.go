@@ -114,10 +114,18 @@ var (
 		utils.MaxPendingPeersFlag,
 		utils.MinerGasLimitFlag,
 		utils.MinerGasPriceFlag,
+		utils.MinerEtherbaseFlag, // SYSCOIN: recipient for Core's NEVM templates.
 		utils.MinerExtraDataFlag,
 		utils.MinerMaxBlobsFlag,
 		utils.MinerRecommitIntervalFlag,
 		utils.MinerPendingFeeRecipientFlag,
+		// SYSCOIN
+		utils.NEVMPubFlag,
+		utils.StateBootstrapFileFlag,
+		utils.StateBootstrapURLFlag,
+		utils.StateBootstrapSHA256Flag,
+		utils.StateBootstrapDisableFlag,
+		utils.StateBootstrapForceFlag,
 		utils.NATFlag,
 		utils.NoDiscoverFlag,
 		utils.DiscoveryV4Flag,
@@ -235,6 +243,8 @@ func init() {
 		utils.ShowDeprecated,
 		// See snapshot.go
 		snapshotCommand,
+		// SYSCOIN See state_bootstrap_cmd.go
+		stateBootstrapCommand,
 	}
 	if logTestCommand != nil {
 		app.Commands = append(app.Commands, logTestCommand)
@@ -278,6 +288,11 @@ func main() {
 func prepare(ctx *cli.Context) {
 	// If we're running a known preset, log it for convenience.
 	switch {
+	// SYSCOIN
+	case ctx.Bool(utils.SyscoinFlag.Name):
+		log.Info("Starting Geth on Syscoin mainnet...")
+	case ctx.Bool(utils.TanenbaumFlag.Name):
+		log.Info("Starting Geth on Tanenbaum testnet...")
 	case ctx.Bool(utils.SepoliaFlag.Name):
 		log.Info("Starting Geth on Sepolia testnet...")
 
@@ -285,7 +300,8 @@ func prepare(ctx *cli.Context) {
 		log.Info("Starting Geth on Hoodi testnet...")
 
 	case !ctx.IsSet(utils.NetworkIdFlag.Name):
-		log.Info("Starting Geth on Ethereum mainnet...")
+		// SYSCOIN
+		log.Info("Starting Geth on Syscoin mainnet...")
 	}
 }
 

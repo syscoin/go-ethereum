@@ -154,8 +154,10 @@ func NewV1(file string, cache int, handles int, namespace string, readonly bool)
 	if handles < minHandles {
 		handles = minHandles
 	}
+	// SYSCOIN: The 2048 MiB default exceeds signed 32-bit range in bytes.
+	cacheBytes := int64(cache) * 1024 * 1024
 	logger := log.New("database", file)
-	logger.Info("Allocated cache and file handles", "cache", common.StorageSize(cache*1024*1024), "handles", handles, "version", "v1")
+	logger.Info("Allocated cache and file handles", "cache", common.StorageSize(cacheBytes), "handles", handles, "version", "v1")
 
 	// The max memtable size is limited by the uint32 offsets stored in
 	// internal/arenaskl.node, DeferredBatchOp, and flushableBatchEntry.
@@ -167,7 +169,7 @@ func NewV1(file string, cache int, handles int, namespace string, readonly bool)
 	// length limit for slices is naturally MaxInt on 32-bit platforms).
 	//
 	// Taken from https://github.com/cockroachdb/pebble/blob/master/internal/constants/constants.go
-	maxMemTableSize := (1<<31)<<(^uint(0)>>63) - 1
+	maxMemTableSize := (int64(1)<<31)<<(^uint(0)>>63) - 1
 
 	// Four memory tables are configured, each with a default size of 256 MB.
 	// Having multiple smaller memory tables while keeping the total memory
@@ -175,7 +177,7 @@ func NewV1(file string, cache int, handles int, namespace string, readonly bool)
 	// avoid compaction spikes and mitigates write stalls caused by heavy
 	// compaction workloads.
 	memTableNumber := 4
-	memTableSize := cache * 1024 * 1024 / 2 / memTableNumber
+	memTableSize := cacheBytes / 2 / int64(memTableNumber)
 
 	// The memory table size is currently capped at maxMemTableSize-1 due to a
 	// known bug in the pebble where maxMemTableSize is not recognized as a
@@ -205,7 +207,7 @@ func NewV1(file string, cache int, handles int, namespace string, readonly bool)
 		// Pebble has a single combined cache area and the write
 		// buffers are taken from this too. Assign all available
 		// memory allowance for cache.
-		Cache:        pebble.NewCache(int64(cache * 1024 * 1024)),
+		Cache:        pebble.NewCache(cacheBytes),
 		MaxOpenFiles: handles,
 
 		// The size of memory table(as well as the write buffer).

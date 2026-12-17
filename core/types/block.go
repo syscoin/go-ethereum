@@ -28,10 +28,18 @@ import (
 	"sync/atomic"
 	"time"
 
+	// SYSCOIN
+	"bytes"
+	"errors"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/rlp"
+
+	// SYSCOIN
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/syscoin/syscoinwire/syscoin/wire"
 )
 
 // A BlockNonce is a 64-bit hash which proves (combined with the
@@ -224,6 +232,8 @@ type Block struct {
 	// inter-peer block relay.
 	ReceivedAt   time.Time
 	ReceivedFrom interface{}
+	// SYSCOIN
+	NevmBlockConnect *NEVMBlockConnect
 }
 
 // "external" block encoding. used for eth protocol, etc.
@@ -232,6 +242,131 @@ type extblock struct {
 	Txs         []*Transaction
 	Uncles      []*Header
 	Withdrawals []*Withdrawal `rlp:"optional"`
+}
+
+// SYSCOIN
+type NEVMBlockDisconnect struct {
+	Sysblockhash string
+	Diff         *wire.NEVMAddressDiff
+}
+
+func (n *NEVMBlockDisconnect) Deserialize(bytesIn []byte) error {
+	var NEVMBlockWire wire.NEVMDisconnectBlockWire
+	r := bytes.NewReader(bytesIn)
+	err := NEVMBlockWire.Deserialize(r)
+	if err != nil {
+		log.Error("NEVMBlockDisconnect: could not deserialize", "err", err)
+		return err
+	}
+
+	// Assign deserialized fields to NEVMDisconnectBlock fields
+	n.Sysblockhash = string(NEVMBlockWire.SYSBlockHash)
+
+	// Deserialize and handle the Diff field
+	n.Diff = &NEVMBlockWire.Diff
+
+	return nil
+}
+
+type NEVMBlockConnect struct {
+	Blockhash    common.Hash
+	Sysblockhash string
+	// BTCPrevHash is the auxpow parent prev-block hash selected by Syscoin chainlocks (from CL receipt).
+	// It is forwarded by syscoind as a trailing 32-byte field in the nevmconnect payload.
+	BTCPrevHash   common.Hash
+	Block         *Block
+	VersionHashes []*common.Hash
+	Diff          *wire.NEVMAddressDiff
+}
+
+func (n *NEVMBlockConnect) HasDiff() bool {
+	return len(n.Diff.AddedMNNEVM) > 0 || len(n.Diff.RemovedMNNEVM) > 0 || len(n.Diff.UpdatedMNNEVM) > 0
+}
+func (n *NEVMBlockDisconnect) HasDiff() bool {
+	return len(n.Diff.AddedMNNEVM) > 0 || len(n.Diff.RemovedMNNEVM) > 0 || len(n.Diff.UpdatedMNNEVM) > 0
+}
+func (n *NEVMBlockConnect) Deserialize(bytesIn []byte) error {
+	var NEVMBlockWire wire.NEVMBlockWire
+	r := bytes.NewReader(bytesIn)
+	err := NEVMBlockWire.Deserialize(r)
+	if err != nil {
+		log.Error("NEVMBlockConnect: could not deserialize", "err", err)
+		return err
+	}
+
+	// Assign deserialized fields to NEVMBlockConnect fields
+	n.Blockhash = common.BytesToHash(NEVMBlockWire.NEVMBlockHash)
+	n.Sysblockhash = string(NEVMBlockWire.SYSBlockHash)
+	n.BTCPrevHash = common.BytesToHash(NEVMBlockWire.BTCPrevHash)
+
+	if len(NEVMBlockWire.NEVMBlockData) == 0 {
+		return errors.New("empty block data")
+	}
+
+	// Decode the raw block inside of NEVM data
+	var block Block
+	err = rlp.DecodeBytes(NEVMBlockWire.NEVMBlockData, &block)
+	if err != nil {
+		log.Error("NEVMBlockConnect: could not decode NEVMBlockData", "err", err)
+		return err
+	}
+
+	// Create NEVMBlockConnect object from deserialized block and NEVM wire data
+	n.Block = &block
+
+	// Validate that tx root and receipt root is correct based on the block
+	txRootHash := common.BytesToHash(NEVMBlockWire.TxRoot)
+	if txRootHash != block.TxHash() {
+		return errors.New("transaction Root mismatch")
+	}
+
+	receiptRootHash := common.BytesToHash(NEVMBlockWire.ReceiptRoot)
+	if receiptRootHash != block.ReceiptHash() {
+		return errors.New("receipt Root mismatch")
+	}
+
+	if n.Blockhash != block.Hash() {
+		return errors.New("blockhash mismatch")
+	}
+
+	// Process VersionHashes
+	numVH := len(NEVMBlockWire.VersionHashes)
+	n.VersionHashes = make([]*common.Hash, numVH)
+	for i := 0; i < numVH; i++ {
+		vh := common.BytesToHash(NEVMBlockWire.VersionHashes[i])
+		n.VersionHashes[i] = &vh
+	}
+
+	// Deserialize and handle the Diff field
+	n.Diff = &NEVMBlockWire.Diff
+
+	return nil
+}
+
+func (n *NEVMBlockConnect) Serialize(block *Block) ([]byte, error) {
+	var NEVMBlockWire wire.NEVMBlockWire
+	var err error
+
+	// Encode block to RLP
+	NEVMBlockWire.NEVMBlockData, err = rlp.EncodeToBytes(block)
+	if err != nil {
+		return nil, err
+	}
+
+	// Set block hashes
+	NEVMBlockWire.NEVMBlockHash = block.Hash().Bytes()
+	NEVMBlockWire.TxRoot = block.TxHash().Bytes()
+	NEVMBlockWire.ReceiptRoot = block.ReceiptHash().Bytes()
+
+	// Serialize the NEVMBlockWire structure to bytes
+	var buffer bytes.Buffer
+	err = NEVMBlockWire.Serialize(&buffer)
+	if err != nil {
+		log.Error("NEVMBlockConnect: could not serialize", "err", err)
+		return nil, err
+	}
+
+	return buffer.Bytes(), nil
 }
 
 // NewBlock creates a new block. The input data is copied, changes to header and to the

@@ -482,8 +482,8 @@ func (st *stateTransition) buyGas() error {
 			return fmt.Errorf("%w: address %v required balance exceeds 256 bits", ErrInsufficientFunds, st.msg.From.Hex())
 		}
 	}
-
-	if st.evm.ChainConfig().IsCancun(st.evm.Context.BlockNumber, st.evm.Context.Time) {
+	// SYSCOIN: NEVM does not charge an Ethereum blob gas reserve.
+	if !st.evm.ChainConfig().IsSyscoin(st.evm.Context.BlockNumber) && st.evm.ChainConfig().IsCancun(st.evm.Context.BlockNumber, st.evm.Context.Time) {
 		if blobGas := st.blobGasUsed(); blobGas > 0 {
 			// Check that the user has enough funds to cover blobGasUsed * tx.BlobGasFeeCap
 			blobBalanceCheck := new(uint256.Int).SetUint64(blobGas)
@@ -653,8 +653,8 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 			}
 		}
 	}
-	// Check that the user is paying at least the current blob fee
-	if rules.IsCancun {
+	// SYSCOIN: check the blob price only on chains that support Ethereum blobs.
+	if !rules.IsSyscoin && rules.IsCancun {
 		if st.blobGasUsed() > 0 {
 			// Skip the checks if gas fields are zero and blobBaseFee was explicitly disabled (eth_call)
 			skipCheck := st.evm.Config.NoBaseFee && msg.BlobGasFeeCap.BitLen() == 0

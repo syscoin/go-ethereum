@@ -16,9 +16,10 @@
 
 package version
 
+// SYSCOIN: Retain the Sysgeth release line independently of the upstream base.
 const (
-	Major = 1        // Major version component of the current release
-	Minor = 17       // Minor version component of the current release
-	Patch = 11       // Patch version component of the current release
+	Major = 5        // Major version component of the current release
+	Minor = 1        // Minor version component of the current release
+	Patch = 0        // Patch version component of the current release
 	Meta  = "stable" // Version metadata to append to the version string
 )

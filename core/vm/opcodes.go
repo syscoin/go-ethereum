@@ -106,6 +106,9 @@ const (
 	BLOBHASH    OpCode = 0x49
 	BLOBBASEFEE OpCode = 0x4a
 	SLOTNUM     OpCode = 0x4b
+
+	// SYSCOIN: keep the historical NEVM Core-hash opcode at 0x4f.
+	SYSBLOCKHASH OpCode = 0x4f
 )
 
 // 0x50 range - 'storage' and execution.
@@ -322,6 +325,9 @@ var opCodeToString = [256]string{
 	BLOBHASH:    "BLOBHASH",
 	BLOBBASEFEE: "BLOBBASEFEE",
 	SLOTNUM:     "SLOTNUM",
+
+	// SYSCOIN: NEVM trace output.
+	SYSBLOCKHASH: "SYSBLOCKHASH",
 
 	// 0x50 range - 'storage' and execution.
 	POP:      "POP",
@@ -634,6 +640,9 @@ var stringToOp = map[string]OpCode{
 	"REVERT":          REVERT,
 	"INVALID":         INVALID,
 	"SELFDESTRUCT":    SELFDESTRUCT,
+
+	// SYSCOIN: accept NEVM disassembly for round trips.
+	"SYSBLOCKHASH": SYSBLOCKHASH,
 }
 
 // StringToOp finds the opcode whose name is stored in `str`.
