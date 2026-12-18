@@ -260,12 +260,12 @@ func (f *FilterMaps) loadHeadSnapshot() error {
 }
 
 // makeSnapshot creates a snapshot of the current state of the rendered map.
-func (r *mapRenderer) makeSnapshot() {
+func (r *mapRenderer) makeSnapshot(rows filterMap) {
 	if r.iterator.blockNumber != r.currentMap.lastBlock || r.iterator.chainView != r.f.targetView {
 		panic("iterator state inconsistent with current rendered map")
 	}
 	r.f.renderSnapshots.Add(r.currentMap.lastBlock, &renderedMap{
-		filterMap:     r.currentMap.filterMap.fastCopy(),
+		filterMap:     rows,
 		mapIndex:      r.currentMap.mapIndex,
 		lastBlock:     r.currentMap.lastBlock,
 		lastBlockId:   r.iterator.chainView.BlockId(r.currentMap.lastBlock),
@@ -317,6 +317,9 @@ func (r *mapRenderer) renderCurrentMap(stopCb func() bool) (bool, error) {
 	if !r.iterator.updateChainView(r.f.targetView) {
 		return false, errChainUpdate
 	}
+	// SYSCOIN: Consecutive blocks without logs advance the delimiter but leave
+	// every row unchanged. Share the read-only row headers within this map.
+	var snapshotRows filterMap
 	var waitCnt int
 
 	if r.iterator.lvIndex == 0 {
@@ -350,6 +353,7 @@ func (r *mapRenderer) renderCurrentMap(stopCb func() bool) (bool, error) {
 				cached = false
 			}
 			r.currentMap.filterMap[lvp.rowIndex] = append(r.currentMap.filterMap[lvp.rowIndex], r.f.columnIndex(r.iterator.lvIndex, &logValue))
+			snapshotRows = nil
 			if !cached {
 				rowMappingCache.Add(logValue, lvp)
 			}
@@ -366,7 +370,10 @@ func (r *mapRenderer) renderCurrentMap(stopCb func() bool) (bool, error) {
 			}
 			if !r.f.testDisableSnapshots && r.renderBefore >= r.f.indexedRange.maps.AfterLast() &&
 				(r.iterator.delimiter || r.iterator.finished) {
-				r.makeSnapshot()
+				if snapshotRows == nil {
+					snapshotRows = r.currentMap.filterMap.fastCopy()
+				}
+				r.makeSnapshot(snapshotRows)
 			}
 		}
 	}
