@@ -297,6 +297,10 @@ func readList(filename string) ([]string, error) {
 // starting from genesis. The assumption is held that the provided chain
 // segment in Era1 file should all be canonical and verified.
 func ImportHistory(chain *core.BlockChain, dir string, network string, from func(f era.ReadAtSeekCloser) (era.Era, error)) error {
+	// SYSCOIN: Era archives lack the Core block and checkpoint metadata.
+	if chain.Config().SyscoinBlock != nil {
+		return core.ErrSyscoinUnpairedHistory
+	}
 	if chain.CurrentSnapBlock().Number.BitLen() != 0 {
 		return errors.New("history import only supported when starting from genesis")
 	}

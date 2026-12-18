@@ -69,6 +69,7 @@ type prestateTracer struct {
 	pre         stateMap
 	post        stateMap
 	to          common.Address
+	isFrame     bool // SYSCOIN
 	config      PrestateTracerConfig
 	chainConfig *params.ChainConfig
 	interrupt   atomic.Bool           // Atomic flag to signal execution interruption
@@ -105,6 +106,7 @@ func newPrestateTracer(ctx *tracers.Context, cfg json.RawMessage, chainConfig *p
 	return &tracers.Tracer{
 		Hooks: &tracing.Hooks{
 			OnTxStart:  t.OnTxStart,
+			OnEnterV2:  t.onFrameEnter, // SYSCOIN
 			OnTxEnd:    t.OnTxEnd,
 			OnOpcodeV2: t.OnOpcode,
 		},
@@ -175,8 +177,23 @@ func (t *prestateTracer) OnOpcode(pc uint64, opcode byte, gas tracing.Gas, cost 
 	}
 }
 
+// SYSCOIN: top-level transfers bypass CALL opcodes. Read each target at
+// entry before value moves, leaving proof and skipped frames out of prestate.
+func (t *prestateTracer) onFrameEnter(depth int, _ byte, _, to common.Address, _ []byte, _ tracing.Gas, _ *big.Int) {
+	if t.isFrame && depth == 0 {
+		t.lookupAccount(to)
+	}
+}
+
 func (t *prestateTracer) OnTxStart(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
 	t.env = env
+	// SYSCOIN: a Frame's nil outer recipient does not imply CREATE.
+	t.isFrame = tx.Type() == types.FrameTxType
+	if t.isFrame {
+		t.lookupAccount(from)
+		t.lookupAccount(env.Coinbase)
+		return
+	}
 	if tx.To() == nil {
 		t.to = crypto.CreateAddress(from, env.StateDB.GetNonce(from))
 		t.created[t.to] = true

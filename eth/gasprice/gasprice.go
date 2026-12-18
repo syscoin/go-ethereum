@@ -18,6 +18,7 @@ package gasprice
 
 import (
 	"context"
+	"errors" // SYSCOIN: Frame receipt checks.
 	"math/big"
 	"slices"
 	"sync"
@@ -238,6 +239,24 @@ type results struct {
 	err    error
 }
 
+// SYSCOIN: a Frame can pay a larger per-gas tip at actual usage than the
+// price guaranteed over its full gas limit. Round only after charging.
+func frameTip(tx *types.Transaction, baseFee *big.Int, r *types.Receipt) (*big.Int, error) {
+	if r == nil || r.GasUsed == 0 || baseFee == nil {
+		return nil, errors.New("missing gas data for Frame transaction")
+	}
+	paid := r.FrameFeePaid
+	if paid == nil {
+		var err error
+		paid, err = tx.FrameTx().ChargedFee(r.GasUsed, baseFee)
+		if err != nil {
+			return nil, err
+		}
+	}
+	price := new(big.Int).Quo(paid, new(big.Int).SetUint64(r.GasUsed))
+	return price.Sub(price, baseFee), nil
+}
+
 // getBlockValues calculates the lowest transaction gas price in a given block
 // and sends it to the result channel. If the block is empty or all transactions
 // are sent by the miner itself(it doesn't make any sense to include this kind of
@@ -253,22 +272,56 @@ func (oracle *Oracle) getBlockValues(ctx context.Context, blockNum uint64, limit
 	}
 	signer := types.MakeSigner(oracle.backend.ChainConfig(), block.Number(), block.Time())
 
-	// Sort the transaction by effective tip in ascending sort.
 	txs := block.Transactions()
+	baseFee := block.BaseFee()
+	// SYSCOIN: preserve the ordinary receipt-free uint256 sort. If a block
+	// contains Frames, sample every transaction at its realized tip.
+	var realized map[*types.Transaction]*big.Int
+	if slices.ContainsFunc(txs, func(tx *types.Transaction) bool { return tx.Type() == types.FrameTxType }) {
+		receipts, err := oracle.backend.GetReceipts(ctx, block.Hash())
+		if err == nil && len(receipts) != len(txs) {
+			err = errors.New("missing receipts for Frame transaction")
+		}
+		if err == nil {
+			realized = make(map[*types.Transaction]*big.Int, len(txs))
+			for i, tx := range txs {
+				if tx.Type() == types.FrameTxType {
+					realized[tx], err = frameTip(tx, baseFee, receipts[i])
+				} else {
+					realized[tx], err = tx.EffectiveGasTip(baseFee)
+				}
+				if err != nil {
+					break
+				}
+			}
+		}
+		if err != nil {
+			select {
+			case result <- results{nil, err}:
+			case <-quit:
+			}
+			return
+		}
+	}
 	sortedTxs := make([]*types.Transaction, len(txs))
 	copy(sortedTxs, txs)
-	baseFee := block.BaseFee()
 	baseFee256 := new(uint256.Int)
 	if baseFee != nil {
 		baseFee256.SetFromBig(baseFee)
 	}
 	slices.SortFunc(sortedTxs, func(a, b *types.Transaction) int {
+		if realized != nil { // SYSCOIN
+			return realized[a].Cmp(realized[b])
+		}
 		return a.EffectiveGasTipCmp(b, baseFee256)
 	})
 
 	var prices []*big.Int
 	for _, tx := range sortedTxs {
-		tip, _ := tx.EffectiveGasTip(baseFee)
+		tip := realized[tx] // SYSCOIN: use the same price for sorting and sampling.
+		if tip == nil {
+			tip, _ = tx.EffectiveGasTip(baseFee)
+		}
 		if ignoreUnder != nil && tip.Cmp(ignoreUnder) == -1 {
 			continue
 		}

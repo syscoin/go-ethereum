@@ -66,14 +66,27 @@ func (p *StateProcessor) chainConfig() *params.ChainConfig {
 // Process returns the receipts and logs accumulated during the process and
 // returns the amount of gas that was used in the process. If any of the
 // transactions failed to execute due to insufficient gas it will return an error.
-func (p *StateProcessor) Process(ctx context.Context, block *types.Block, statedb *state.StateDB, jumpDestCache vm.JumpDestCache, precompileCache *vm.PrecompileCache, cfg vm.Config, execIndex *atomic.Int64, stats *ProcessStats) (*ProcessResult, error) {
+func (p *StateProcessor) Process(ctx context.Context, block *types.Block, statedb *state.StateDB, jumpDestCache vm.JumpDestCache, precompileCache *vm.PrecompileCache, cfg vm.Config, execIndex *atomic.Int64, stats *ProcessStats) (result *ProcessResult, resultErr error) {
 	reason := sequentialExecutionReason(block, p.chainConfig(), statedb.Witness() != nil, cfg.Tracer != nil, cfg.DisableParallelExecution)
-	// SYSCOIN: NEVM fork mutations run on canonical state before processing transactions.
 	if reason == nil && !p.chainConfig().IsSyscoin(block.Number()) {
 		log.Debug("Executing block", "number", block.NumberU64(), "hash", block.Hash(), "path", "parallel")
 		return p.processParallel(ctx, block, statedb, jumpDestCache, precompileCache, cfg, stats)
 	}
 	log.Debug("Executing block", "number", block.NumberU64(), "hash", block.Hash(), "path", "sequential", "reason", reason)
+	// SYSCOIN: keep execution reads local to one canonical block, never a
+	// prefetch worker. A storage failure takes precedence over a bad root.
+	chain := p.chain
+	if hc, ok := chain.(*HeaderChain); ok && hc.Config().IsSyscoin(block.Number()) {
+		checked := &executionChainContext{HeaderChain: hc}
+		chain = checked
+		defer func() {
+			if err := statedb.Error(); err != nil {
+				result, resultErr = nil, &executionStorageError{err}
+			} else if checked.err != nil {
+				result, resultErr = nil, checked.err
+			}
+		}()
+	}
 	var (
 		start       = time.Now()
 		config      = p.chainConfig()
@@ -98,12 +111,12 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	if hooks := cfg.Tracer; hooks != nil {
 		tracingStateDB = state.NewHookedState(statedb, hooks)
 	}
-	parent := p.chain.GetHeader(block.ParentHash(), block.NumberU64()-1)
+	parent := chain.GetHeader(block.ParentHash(), block.NumberU64()-1)
 	if parent == nil {
 		return nil, fmt.Errorf("missing parent %#x", block.ParentHash())
 	}
 	var (
-		context         = NewEVMBlockContext(header, p.chain, nil)
+		context         = NewEVMBlockContext(header, chain, nil)
 		signer          = types.MakeSigner(config, header.Number, header.Time)
 		evm             = vm.NewEVM(context, tracingStateDB, config, cfg)
 		blockAccessList = bal.NewConstructionBlockAccessList()
@@ -116,7 +129,7 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 	if precompileCache != nil {
 		evm.SetPrecompileCache(precompileCache)
 	}
-	// SYSCOIN: apply Nexus and the vault cutover once, including on empty blocks.
+	// SYSCOIN: the fork mutations must run on the canonical state before any transaction.
 	if config.IsSyscoin(blockNumber) {
 		misc.ApplyBlockHardForks(config, blockNumber, statedb)
 	}
@@ -131,12 +144,12 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 		}
 		msg, err := TransactionToMessage(tx, signer, header.BaseFee)
 		if err != nil {
-			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
+			return nil, invalidBlockExecutionError(block, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err))
 		}
 		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
 		receipt, bal, err := applyTransactionWithEVM(ctx, msg, gp, statedb, blockNumber, blockHash, context.Time, tx, evm, eagerBloom)
 		if err != nil {
-			return nil, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err)
+			return nil, invalidBlockExecutionError(block, fmt.Errorf("could not apply tx %d [%v]: %w", i, tx.Hash().Hex(), err))
 		}
 		receipts = append(receipts, receipt)
 		pipeline.feedReceipt(receipt)
@@ -151,7 +164,7 @@ func (p *StateProcessor) Process(ctx context.Context, block *types.Block, stated
 
 	// Finalize the block, applying any consensus engine specific extras
 	// (e.g. block rewards).
-	p.chain.Engine().Finalize(p.chain, header, tracingStateDB, block.Body())
+	chain.Engine().Finalize(chain, header, tracingStateDB, block.Body())
 
 	// The access list is final, let the pipeline encode it while the block is
 	// validated.
@@ -180,7 +193,7 @@ func PreExecution(ctx context.Context, beaconRoot *common.Hash, parent *types.He
 	_, _, spanEnd := telemetry.StartSpan(ctx, "core.preExecution")
 	defer spanEnd(nil)
 
-	// SYSCOIN: NEVM has no beacon roots or Ethereum system calls.
+	// SYSCOIN: no beacon root or Ethereum system calls on NEVM.
 	if config.IsSyscoin(number) {
 		return nil
 	}
@@ -209,11 +222,11 @@ func PreExecution(ctx context.Context, beaconRoot *common.Hash, parent *types.He
 func PostExecution(ctx context.Context, config *params.ChainConfig, number *big.Int, time uint64, allLogs []*types.Log, withdrawals types.Withdrawals, evm *vm.EVM, blockAccessIndex uint32) (requests [][]byte, blockAccessList *bal.ConstructionBlockAccessList, err error) {
 	_, _, spanEnd := telemetry.StartSpan(ctx, "core.postExecution")
 	defer spanEnd(&err)
-
-	// SYSCOIN: NEVM has no withdrawals or Prague request commitments.
+	// SYSCOIN: no withdrawals or Prague request commitments on NEVM.
 	if config.IsSyscoin(number) {
 		return nil, nil, nil
 	}
+
 	if config.IsAmsterdam(number, time) {
 		blockAccessList = bal.NewConstructionBlockAccessList()
 	}
@@ -354,7 +367,13 @@ func makeReceipt(evm *vm.EVM, result *ExecutionResult, statedb *state.StateDB, b
 	}
 
 	// If the transaction created a contract, store the creation address in the receipt.
-	if tx.To() == nil {
+	// SYSCOIN: a type-6 envelope has no outer create or single recipient.
+	if result.frameReceipt != nil {
+		receipt = result.frameReceipt
+		receipt.TxHash = tx.Hash()
+		receipt.GasUsed = result.UsedGas
+		receipt.CumulativeGasUsed = cumulativeGas
+	} else if tx.To() == nil {
 		receipt.ContractAddress = crypto.CreateAddress(evm.TxContext.Origin, tx.Nonce())
 	}
 

@@ -76,6 +76,7 @@ type Peer struct {
 	txAnnounce  chan []common.Hash // Channel used to queue transaction announcement requests
 
 	tracker     *tracker.Tracker
+	skipWarning sync.Once      // SYSCOIN: report a bad header skip at most once per connection.
 	reqDispatch chan *request  // Dispatch channel to send requests and track then until fulfillment
 	reqCancel   chan *cancel   // Dispatch channel to cancel pending requests and untrack them
 	reqResend   chan *resend   // Dispatch channel to send follow-ups for still-pending requests
@@ -623,6 +624,10 @@ func (p *Peer) validateBlockReceipts(receipts *ReceiptList, previousTxs int, pre
 	if p.chainConfig != nil {
 		number := new(big.Int).SetUint64(blockNumber)
 		switch {
+		case p.chainConfig.IsNEVMFrames(number):
+			// SYSCOIN: A single-frame envelope can cost less than a refunded
+			// London transaction. This is the floor for a mixed block.
+			minTxGas = types.FrameMinGas
 		case p.chainConfig.IsAmsterdam(number, timestamp):
 			// The header accounts for execution gas before refunds, with a
 			// floor of at least the EIP-2780 transaction base cost.

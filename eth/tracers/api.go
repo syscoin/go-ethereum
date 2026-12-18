@@ -108,8 +108,15 @@ func NewAPI(backend Backend) *API {
 
 // chainContext constructs the context reader which is used by the evm for reading
 // the necessary chain context.
-func (api *API) chainContext(ctx context.Context) core.ChainContext {
+func (api *API) chainContext(ctx context.Context) *ethapi.ChainContext {
 	return ethapi.NewReplayChainContext(ctx, api.backend)
+}
+
+func traceExecutionReadError(blockContext vm.BlockContext, statedb *state.StateDB) error {
+	if err := blockContext.MetadataReadError(); err != nil {
+		return err
+	}
+	return statedb.Error()
 }
 
 // SYSCOIN
@@ -224,6 +231,8 @@ type blockTraceResult struct {
 	Block  hexutil.Uint64   `json:"block"`  // Block number corresponding to this trace
 	Hash   common.Hash      `json:"hash"`   // Block hash corresponding to this trace
 	Traces []*txTraceResult `json:"traces"` // Trace results produced by the task
+	// SYSCOIN: a terminal error invalidates the current, unpublished trace result.
+	Error string `json:"error,omitempty"`
 }
 
 // txTraceTask represents a single transaction trace task when an entire block
@@ -235,7 +244,17 @@ type txTraceTask struct {
 
 // TraceChain returns the structured logs created during the execution of EVM
 // between two blocks (excluding start) and returns them as a JSON object.
-func (api *API) TraceChain(ctx context.Context, start, end rpc.BlockNumber, config *TraceConfig) (*rpc.Subscription, error) { // Fetch the block interval that we want to trace
+func (api *API) TraceChain(ctx context.Context, start, end rpc.BlockNumber, config *TraceConfig) (subscription *rpc.Subscription, err error) { // Fetch the block interval that we want to trace
+	// SYSCOIN: capture before block selection; the asynchronous publisher checks
+	// this same generation before every result instead of only on RPC return.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if err != nil {
+			if changed := checkMetadata(); changed != nil {
+				subscription, err = nil, changed
+			}
+		}
+	}()
 	from, err := api.blockByNumber(ctx, start)
 	if err != nil {
 		return nil, err
@@ -252,12 +271,36 @@ func (api *API) TraceChain(ctx context.Context, start, end rpc.BlockNumber, conf
 	if !supported {
 		return &rpc.Subscription{}, rpc.ErrNotificationsUnsupported
 	}
+	if err := checkMetadata(); err != nil {
+		return nil, err
+	}
 	sub := notifier.CreateSubscription()
 
-	resCh := api.traceChain(from, to, config, sub.Err())
+	// SYSCOIN: a metadata change aborts workers without holding up block imports.
+	closed := make(chan error)
+	resCh := api.traceChain(from, to, config, closed)
 	go func() {
-		for result := range resCh {
-			notifier.Notify(sub.ID, result)
+		defer close(closed)
+		for {
+			select {
+			case <-sub.Err():
+				return
+			case result, ok := <-resCh:
+				if changed := checkMetadata(); changed != nil {
+					failure := &blockTraceResult{Error: changed.Error()}
+					if ok {
+						failure.Block, failure.Hash = result.Block, result.Hash
+					}
+					notifier.Notify(sub.ID, failure)
+					return
+				}
+				if !ok {
+					return
+				}
+				if err := notifier.Notify(sub.ID, result); err != nil {
+					return
+				}
+			}
 		}
 	}()
 	return sub, nil
@@ -278,7 +321,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 		pend    = new(sync.WaitGroup)
 		ctx     = context.Background()
 		taskCh  = make(chan *blockTraceTask, threads)
-		resCh   = make(chan *blockTraceTask, threads)
+		resCh   = make(chan *blockTraceResult, threads) // SYSCOIN: carries worker traces and terminal producer errors.
 		tracker = newStateTracker(maximumPendingTraceStates, start.NumberU64())
 	)
 	for th := 0; th < threads; th++ {
@@ -288,6 +331,14 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 
 			// Fetch and execute the block trace taskCh
 			for task := range taskCh {
+				// SYSCOIN: after invalidation, drain queued state references
+				// without executing them or stranding the producer's tracker.
+				select {
+				case <-closed:
+					tracker.releaseState(task.block.NumberU64()-1, task.release)
+					continue
+				default:
+				}
 				var (
 					signer   = types.MakeSigner(api.backend.ChainConfig(), task.block.Number(), task.block.Time())
 					blockCtx = core.NewEVMBlockContext(task.block.Header(), api.chainContext(ctx), nil)
@@ -316,9 +367,11 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 
 				// Stream the result back to the result catcher or abort on teardown
 				select {
-				case resCh <- task:
+				case resCh <- &blockTraceResult{
+					Block: hexutil.Uint64(task.block.NumberU64()), Hash: task.block.Hash(), Traces: task.results,
+				}:
 				case <-closed:
-					return
+					// SYSCOIN: continue draining taskCh to release queued states.
 				}
 			}
 		}()
@@ -331,6 +384,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			number  uint64
 			traced  uint64
 			failed  error
+			next    *types.Block
 			statedb *state.StateDB
 			release StateReleaseFunc
 		)
@@ -346,6 +400,15 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			switch {
 			case failed != nil:
 				log.Warn("Chain tracing failed", "start", start.NumberU64(), "end", end.NumberU64(), "transactions", traced, "elapsed", time.Since(begin), "err", failed)
+				// SYSCOIN: tell subscribers where the range ended, after preceding workers finish.
+				failure := &blockTraceResult{Block: hexutil.Uint64(number + 1), Error: failed.Error()}
+				if next != nil {
+					failure.Hash = next.Hash()
+				}
+				select {
+				case resCh <- failure:
+				case <-closed:
+				}
 			case number < end.NumberU64():
 				log.Warn("Chain tracing aborted", "start", start.NumberU64(), "end", end.NumberU64(), "abort", number, "transactions", traced, "elapsed", time.Since(begin))
 			default:
@@ -367,12 +430,13 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 				log.Info("Tracing chain segment", "start", start.NumberU64(), "end", end.NumberU64(), "current", number, "transactions", traced, "elapsed", time.Since(begin))
 			}
 			// Retrieve the parent block and target block for tracing.
+			next = nil // SYSCOIN: a lookup failure has no known target hash yet.
 			block, err := api.blockByNumber(ctx, rpc.BlockNumber(number))
 			if err != nil {
 				failed = err
 				break
 			}
-			next, err := api.blockByNumber(ctx, rpc.BlockNumber(number+1))
+			next, err = api.blockByNumber(ctx, rpc.BlockNumber(number+1))
 			if err != nil {
 				failed = err
 				break
@@ -399,17 +463,25 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 				failed = err
 				break
 			}
-			// SYSCOIN: replay the same scheduled vault migration as block import.
+			// SYSCOIN: the next StateAtBlock call reuses the parent and runs this
+			// block's pre-execution mutations itself. Prepare only the worker's copy.
+			traceState := statedb.Copy()
 			if api.backend.ChainConfig().IsSyscoin(next.Number()) {
-				misc.ApplyBlockHardForks(api.backend.ChainConfig(), next.Number(), statedb)
+				misc.ApplyBlockHardForks(api.backend.ChainConfig(), next.Number(), traceState)
 			}
 			// Insert block's parent beacon block root in the state
 			// as per EIP-4788.
 			context := core.NewEVMBlockContext(next.Header(), api.chainContext(ctx), nil)
-			evm := vm.NewEVM(context, statedb, api.backend.ChainConfig(), vm.Config{})
+			evm := vm.NewEVM(context, traceState, api.backend.ChainConfig(), vm.Config{})
 
 			core.PreExecution(ctx, next.BeaconRoot(), block.Header(), api.backend.ChainConfig(), evm, next.Number(), next.Time())
 			evm.Release()
+			if err := traceExecutionReadError(context, traceState); err != nil {
+				// SYSCOIN: the producer still owns this state until a worker receives it.
+				tracker.releaseState(number, release)
+				failed = err
+				break
+			}
 			// Clean out any pending release functions of trace state. Note this
 			// step must be done after constructing tracing state, because the
 			// tracing state of block next depends on the parent state and construction
@@ -419,7 +491,7 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			// Send the block over to the concurrent tracers (if not in the fast-forward phase)
 			txs := next.Transactions()
 			select {
-			case taskCh <- &blockTraceTask{statedb: statedb.Copy(), block: next, release: release, results: make([]*txTraceResult, len(txs))}:
+			case taskCh <- &blockTraceTask{statedb: traceState, block: next, release: release, results: make([]*txTraceResult, len(txs))}:
 			case <-closed:
 				tracker.releaseState(number, release)
 				return
@@ -436,23 +508,23 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 			next = start.NumberU64() + 1
 			done = make(map[uint64]*blockTraceResult)
 		)
-		for res := range resCh {
-			// Queue up next received result
-			result := &blockTraceResult{
-				Block:  hexutil.Uint64(res.block.NumberU64()),
-				Hash:   res.block.Hash(),
-				Traces: res.results,
-			}
+		for result := range resCh {
+			// SYSCOIN: order the terminal failure after all earlier trace results.
 			done[uint64(result.Block)] = result
 
 			// Stream completed traces to the result channel
 			for result, ok := done[next]; ok; result, ok = done[next] {
-				if len(result.Traces) > 0 || next == end.NumberU64() {
+				if result.Error != "" || len(result.Traces) > 0 || next == end.NumberU64() {
 					// It will be blocked in case the channel consumer doesn't take the
 					// tracing result in time(e.g. the websocket connect is not stable)
 					// which will eventually block the entire chain tracer. It's the
 					// expected behavior to not waste node resources for a non-active user.
-					retCh <- result
+					// SYSCOIN: drain worker results after metadata invalidation so
+					// shutdown cannot strand workers behind an abandoned consumer.
+					select {
+					case retCh <- result:
+					case <-closed:
+					}
 				}
 				delete(done, next)
 				next++
@@ -464,7 +536,14 @@ func (api *API) traceChain(start, end *types.Block, config *TraceConfig, closed 
 
 // TraceBlockByNumber returns the structured logs created during the execution of
 // EVM and returns them as a JSON object.
-func (api *API) TraceBlockByNumber(ctx context.Context, number rpc.BlockNumber, config *TraceConfig) ([]*txTraceResult, error) {
+func (api *API) TraceBlockByNumber(ctx context.Context, number rpc.BlockNumber, config *TraceConfig) (result []*txTraceResult, err error) {
+	// SYSCOIN: include block selection, state reconstruction, and tracing.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	block, err := api.blockByNumber(ctx, number)
 	if err != nil {
 		return nil, err
@@ -474,7 +553,14 @@ func (api *API) TraceBlockByNumber(ctx context.Context, number rpc.BlockNumber, 
 
 // TraceBlockByHash returns the structured logs created during the execution of
 // EVM and returns them as a JSON object.
-func (api *API) TraceBlockByHash(ctx context.Context, hash common.Hash, config *TraceConfig) ([]*txTraceResult, error) {
+func (api *API) TraceBlockByHash(ctx context.Context, hash common.Hash, config *TraceConfig) (result []*txTraceResult, err error) {
+	// SYSCOIN: include block selection, state reconstruction, and tracing.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	block, err := api.blockByHash(ctx, hash)
 	if err != nil {
 		return nil, err
@@ -484,7 +570,14 @@ func (api *API) TraceBlockByHash(ctx context.Context, hash common.Hash, config *
 
 // TraceBlock returns the structured logs created during the execution of EVM
 // and returns them as a JSON object.
-func (api *API) TraceBlock(ctx context.Context, blob hexutil.Bytes, config *TraceConfig) ([]*txTraceResult, error) {
+func (api *API) TraceBlock(ctx context.Context, blob hexutil.Bytes, config *TraceConfig) (result []*txTraceResult, err error) {
+	// SYSCOIN: raw blocks also reconstruct state and read live metadata.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	block := new(types.Block)
 	if err := rlp.DecodeBytes(blob, block); err != nil {
 		return nil, fmt.Errorf("could not decode block: %v", err)
@@ -505,7 +598,14 @@ func (api *API) TraceBlockFromFile(ctx context.Context, file string, config *Tra
 // TraceBadBlock returns the structured logs created during the execution of
 // EVM against a block pulled from the pool of bad ones and returns them as a JSON
 // object.
-func (api *API) TraceBadBlock(ctx context.Context, hash common.Hash, config *TraceConfig) ([]*txTraceResult, error) {
+func (api *API) TraceBadBlock(ctx context.Context, hash common.Hash, config *TraceConfig) (result []*txTraceResult, err error) {
+	// SYSCOIN: bad-block execution must not mix metadata generations either.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	block := rawdb.ReadBadBlock(api.backend.ChainDb(), hash)
 	if block == nil {
 		return nil, fmt.Errorf("bad block %#x not found", hash)
@@ -516,7 +616,15 @@ func (api *API) TraceBadBlock(ctx context.Context, hash common.Hash, config *Tra
 // StandardTraceBlockToFile dumps the structured logs created during the
 // execution of EVM to the local file system and returns a list of files
 // to the caller.
-func (api *API) StandardTraceBlockToFile(ctx context.Context, hash common.Hash, config *StdTraceConfig) ([]string, error) {
+func (api *API) StandardTraceBlockToFile(ctx context.Context, hash common.Hash, config *StdTraceConfig) (result []string, err error) {
+	// SYSCOIN: never return files containing a mixed-generation trace.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			removeSyscoinTraceFiles(result)
+			result, err = nil, changed
+		}
+	}()
 	block, err := api.blockByHash(ctx, hash)
 	if err != nil {
 		return nil, err
@@ -524,9 +632,16 @@ func (api *API) StandardTraceBlockToFile(ctx context.Context, hash common.Hash, 
 	return api.standardTraceBlockToFile(ctx, block, config)
 }
 
-// IntermediateRoots executes a block, and returns a list of intermediate roots:
-// the stateroot after each transaction.
-func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config *TraceConfig) ([]common.Hash, error) {
+// IntermediateRoots executes a block (bad- or canon- or side-), and returns a list
+// of intermediate roots: the stateroot after each transaction.
+func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config *TraceConfig) (result []common.Hash, err error) {
+	// SYSCOIN: validate partial roots as well as complete execution results.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	block, _ := api.blockByHash(ctx, hash)
 	if block == nil {
 		// Check in the bad blocks
@@ -556,22 +671,30 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		vmctx       = core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
 		evm         = vm.NewEVM(vmctx, statedb, chainConfig, vm.Config{})
 	)
-	defer evm.Release()
-	// SYSCOIN: intermediate roots include any migration at this height.
+	// SYSCOIN: include scheduled migrations in intermediate roots.
 	if chainConfig.IsSyscoin(block.Number()) {
 		misc.ApplyBlockHardForks(chainConfig, block.Number(), statedb)
 	}
+	defer evm.Release()
 	// Run pre-execution system calls
 	core.PreExecution(ctx, block.BeaconRoot(), parent.Header(), chainConfig, evm, block.Number(), block.Time())
 
+	// SYSCOIN: hard-fork and system calls can fail even on empty blocks.
+	if err := traceExecutionReadError(vmctx, statedb); err != nil {
+		return nil, err
+	}
 	for i, tx := range block.Transactions() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
-		if _, err := core.ApplyMessage(evm, msg, nil); err != nil {
-			log.Warn("Tracing intermediate roots did not complete", "txindex", i, "txhash", tx.Hash(), "err", err)
+		_, applyErr := core.ApplyMessage(evm, msg, nil)
+		if err := traceExecutionReadError(vmctx, statedb); err != nil {
+			return nil, err
+		}
+		if applyErr != nil {
+			log.Warn("Tracing intermediate roots did not complete", "txindex", i, "txhash", tx.Hash(), "err", applyErr)
 			// We intentionally don't return the error here: if we do, then the RPC server will not
 			// return the roots. Most likely, the caller already knows that a certain transaction fails to
 			// be included, but still want the intermediate roots that led to that point.
@@ -583,6 +706,10 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 		// Calling IntermediateRoot will internally call Finalize on the state
 		// so any modifications are written to the trie
 		roots = append(roots, statedb.IntermediateRoot(rules))
+		// SYSCOIN: materializing the root can itself discover a trie fault.
+		if err := statedb.Error(); err != nil {
+			return nil, err
+		}
 	}
 	return roots, nil
 }
@@ -590,12 +717,29 @@ func (api *API) IntermediateRoots(ctx context.Context, hash common.Hash, config 
 // StandardTraceBadBlockToFile dumps the structured logs created during the
 // execution of EVM against a block pulled from the pool of bad ones to the
 // local file system and returns a list of files to the caller.
-func (api *API) StandardTraceBadBlockToFile(ctx context.Context, hash common.Hash, config *StdTraceConfig) ([]string, error) {
+func (api *API) StandardTraceBadBlockToFile(ctx context.Context, hash common.Hash, config *StdTraceConfig) (result []string, err error) {
+	// SYSCOIN: delete only this request's newly created temporary trace files.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			removeSyscoinTraceFiles(result)
+			result, err = nil, changed
+		}
+	}()
 	block := rawdb.ReadBadBlock(api.backend.ChainDb(), hash)
 	if block == nil {
 		return nil, fmt.Errorf("bad block %#x not found", hash)
 	}
 	return api.standardTraceBlockToFile(ctx, block, config)
+}
+
+// SYSCOIN: invalidated traces must not leave misleading dump files behind.
+func removeSyscoinTraceFiles(files []string) {
+	for _, file := range files {
+		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+			log.Warn("Failed to remove invalidated SYSCOIN trace", "file", file, "err", err)
+		}
+	}
 }
 
 // traceBlock configures a new tracer according to the provided configuration, and
@@ -616,23 +760,28 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 	}
 	defer release()
 
-	// SYSCOIN: replay the same scheduled vault migration as block import.
+	// Match StateProcessor.Process hard-fork mutations before replaying txs.
 	if api.backend.ChainConfig().IsSyscoin(block.Number()) {
 		misc.ApplyBlockHardForks(api.backend.ChainConfig(), block.Number(), statedb)
 	}
-	blockCtx := core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
+	chain := api.chainContext(ctx)
+	blockCtx := core.NewEVMBlockContext(block.Header(), chain, nil)
 	evm := vm.NewEVM(blockCtx, statedb, api.backend.ChainConfig(), vm.Config{})
 	defer evm.Release()
 
 	// Run pre-execution system calls
 	core.PreExecution(ctx, block.BeaconRoot(), parent.Header(), api.backend.ChainConfig(), evm, block.Number(), block.Time())
+	// SYSCOIN: check pre-execution reads before dispatching either tracer.
+	if err := traceExecutionReadError(blockCtx, statedb); err != nil {
+		return nil, err
+	}
 
 	// JS tracers have high overhead. In this case run a parallel
 	// process that generates states in one thread and traces txes
 	// in separate worker threads.
 	if config != nil && config.Tracer != nil && *config.Tracer != "" {
 		if isJS := DefaultDirectory.IsJS(*config.Tracer); isJS {
-			return api.traceBlockParallel(ctx, block, statedb, config)
+			return api.traceBlockParallel(ctx, block, statedb, config, chain)
 		}
 	}
 	// Native tracers have low overhead
@@ -663,7 +812,7 @@ func (api *API) traceBlock(ctx context.Context, block *types.Block, config *Trac
 // traceBlockParallel is for tracers that have a high overhead (read JS tracers). One thread
 // runs along and executes txes without tracing enabled to generate their prestate.
 // Worker threads take the tasks and the prestate and trace them.
-func (api *API) traceBlockParallel(ctx context.Context, block *types.Block, statedb *state.StateDB, config *TraceConfig) ([]*txTraceResult, error) {
+func (api *API) traceBlockParallel(ctx context.Context, block *types.Block, statedb *state.StateDB, config *TraceConfig, chain *ethapi.ChainContext) ([]*txTraceResult, error) {
 	// Execute all the transaction contained within the block concurrently
 	var (
 		txs       = block.Transactions()
@@ -694,7 +843,7 @@ func (api *API) traceBlockParallel(ctx context.Context, block *types.Block, stat
 				// as the GetHash function of BlockContext is not safe for
 				// concurrent use.
 				// See: https://github.com/ethereum/go-ethereum/issues/29114
-				blockCtx := core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
+				blockCtx := core.NewEVMBlockContext(block.Header(), chain.ForkForTrace(), nil)
 				res, err := api.traceTx(ctx, txs[task.index], msg, txctx, blockCtx, task.statedb, config, nil)
 				if err != nil {
 					results[task.index] = &txTraceResult{TxHash: txs[task.index].Hash(), Error: err.Error()}
@@ -707,7 +856,7 @@ func (api *API) traceBlockParallel(ctx context.Context, block *types.Block, stat
 
 	// Feed the transactions into the tracers and return
 	var failed error
-	blockCtx := core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
+	blockCtx := core.NewEVMBlockContext(block.Header(), chain, nil)
 	evm := vm.NewEVM(blockCtx, statedb, api.backend.ChainConfig(), vm.Config{})
 	defer evm.Release()
 
@@ -726,6 +875,10 @@ txloop:
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
 		if _, err := core.ApplyMessage(evm, msg, nil); err != nil {
+			failed = err
+			break txloop
+		}
+		if err := traceExecutionReadError(blockCtx, statedb); err != nil {
 			failed = err
 			break txloop
 		}
@@ -792,7 +945,8 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		// Note: This copies the config, to not screw up the main config
 		chainConfig, canon = overrideConfig(chainConfig, config.Overrides)
 	}
-	// SYSCOIN: replay the same scheduled vault migration as block import.
+	// Match StateProcessor.Process hard-fork mutations before replaying txs.
+	// Use (possibly overridden) chainConfig so vaultMigrationBlock overrides apply.
 	if chainConfig.IsSyscoin(block.Number()) {
 		misc.ApplyBlockHardForks(chainConfig, block.Number(), statedb)
 	}
@@ -802,12 +956,20 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 	// Run pre-execution system calls
 	core.PreExecution(ctx, block.BeaconRoot(), parent.Header(), chainConfig, evm, block.Number(), block.Time())
 
+	// SYSCOIN: finish checking pre-execution reads before creating any dump.
+	if err := traceExecutionReadError(vmctx, statedb); err != nil {
+		return nil, err
+	}
 	for i, tx := range block.Transactions() {
 		// Prepare the transaction for un-traced execution
 		msg, _ := core.TransactionToMessage(tx, signer, block.BaseFee())
 		if txHash != (common.Hash{}) && tx.Hash() != txHash {
 			// Process the tx to update state, but don't trace it.
+			statedb.SetTxContext(tx.Hash(), i, uint32(i+1))
 			_, err := core.ApplyMessage(evm, msg, nil)
+			if fault := traceExecutionReadError(vmctx, statedb); fault != nil {
+				return nil, fault
+			}
 			if err != nil {
 				return dumps, err
 			}
@@ -821,10 +983,9 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		if !canon {
 			prefix = fmt.Sprintf("%valt-", prefix)
 		}
-		var dump *os.File
 		dump, err := os.CreateTemp(os.TempDir(), prefix)
 		if err != nil {
-			return nil, err
+			return dumps, err
 		}
 		dumps = append(dumps, dump.Name())
 
@@ -833,8 +994,9 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 			writer = bufio.NewWriter(dump)
 			tracer = logger.NewJSONLogger(&logConfig, writer)
 			evm    = vm.NewEVM(vmctx, statedb, chainConfig, vm.Config{
-				Tracer:    tracer,
-				NoBaseFee: true,
+				Tracer:                  tracer,
+				EnablePreimageRecording: true, // SYSCOIN
+				NoBaseFee:               true,
 			})
 		)
 		// Execute the transaction and flush any traces to disk
@@ -842,15 +1004,25 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		if tracer.OnTxStart != nil {
 			tracer.OnTxStart(evm.GetVMContext(), tx, msg.From)
 		}
-		_, err = core.ApplyMessage(evm, msg, nil)
+		vmRet, err := core.ApplyMessage(evm, msg, nil)
 		evm.Release()
-		if writer != nil {
-			writer.Flush()
-		}
-		if dump != nil {
+		if fault := traceExecutionReadError(vmctx, statedb); fault != nil {
+			// SYSCOIN: a failed metadata read invalidates the entire replay.
 			dump.Close()
-			log.Info("Wrote standard trace", "file", dump.Name())
+			removeSyscoinTraceFiles(dumps)
+			return nil, fault
 		}
+		if tracer.OnTxEnd != nil {
+			var receipt *types.Receipt
+			if vmRet != nil {
+				receipt = &types.Receipt{GasUsed: vmRet.UsedGas}
+			}
+			tracer.OnTxEnd(receipt, err)
+		}
+		if err := finishStandardTraceFile(writer, dump, dumps); err != nil {
+			return nil, err
+		}
+		log.Info("Wrote standard trace", "file", dump.Name())
 		if err != nil {
 			return dumps, err
 		}
@@ -863,6 +1035,15 @@ func (api *API) standardTraceBlockToFile(ctx context.Context, block *types.Block
 		}
 	}
 	return dumps, nil
+}
+
+// SYSCOIN: report buffered write and close errors, and discard the incomplete trace.
+func finishStandardTraceFile(writer *bufio.Writer, dump *os.File, dumps []string) error {
+	if err := errors.Join(writer.Flush(), dump.Close()); err != nil {
+		removeSyscoinTraceFiles(dumps)
+		return fmt.Errorf("writing standard trace %s: %w", dump.Name(), err)
+	}
+	return nil
 }
 
 // containsTx reports whether the transaction with a certain hash
@@ -878,7 +1059,14 @@ func containsTx(block *types.Block, hash common.Hash) bool {
 
 // TraceTransaction returns the structured logs created during the execution of EVM
 // and returns them as a JSON object.
-func (api *API) TraceTransaction(ctx context.Context, hash common.Hash, config *TraceConfig) (interface{}, error) {
+func (api *API) TraceTransaction(ctx context.Context, hash common.Hash, config *TraceConfig) (result interface{}, err error) {
+	// SYSCOIN: capture before transaction lookup and any historical reexecution.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	found, _, blockHash, blockNumber, index := api.backend.GetCanonicalTransaction(hash)
 	if !found {
 		// Warn in case tx indexer is not done.
@@ -923,14 +1111,20 @@ func (api *API) TraceTransaction(ctx context.Context, hash common.Hash, config *
 // the trace will be conducted on the state after executing the specified transaction
 // within the specified block.
 // If no block is specified, the latest block is used.
-func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, blockNrOrHash *rpc.BlockNumberOrHash, config *TraceCallConfig) (interface{}, error) {
+func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, blockNrOrHash *rpc.BlockNumberOrHash, config *TraceCallConfig) (result interface{}, err error) {
 	if blockNrOrHash == nil {
 		latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 		blockNrOrHash = &latest
 	}
+	// SYSCOIN: capture before selecting a block, not only when creating the EVM.
+	checkMetadata := ethapi.BeginSyscoinMetadataRead(api.backend)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	// Try to retrieve the specified block
 	var (
-		err         error
 		block       *types.Block
 		statedb     *state.StateDB
 		release     StateReleaseFunc
@@ -955,8 +1149,9 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 		return nil, err
 	}
 	// try to recompute the state
+	var blockContext vm.BlockContext
 	if config != nil && config.TxIndex != nil {
-		_, _, statedb, release, err = api.backend.StateAtTransaction(ctx, block, int(*config.TxIndex))
+		_, blockContext, statedb, release, err = api.backend.StateAtTransaction(ctx, block, int(*config.TxIndex))
 	} else {
 		statedb, release, err = api.backend.StateAtBlock(ctx, block, nil, true, false)
 	}
@@ -966,16 +1161,12 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 	defer release()
 
 	h := block.Header()
-	// SYSCOIN: a plain trace call uses post-block state. A transaction
-	// prefix runs before the block publishes its BTC checkpoint.
-	var chain core.ChainContext
+	// SYSCOIN: Keep the parent view already read by any prefix transactions.
 	if config == nil || config.TxIndex == nil {
-		chain = ethapi.NewChainContext(ctx, api.backend)
-	} else {
-		chain = api.chainContext(ctx)
+		blockContext = core.NewEVMBlockContext(block.Header(), ethapi.NewChainContext(ctx, api.backend), nil)
+	} else if blockContext.MetadataReader == nil {
+		blockContext = core.NewEVMBlockContext(block.Header(), api.chainContext(ctx), nil)
 	}
-	blockContext := core.NewEVMBlockContext(h, chain, nil)
-
 	// Apply the customization rules if required.
 	if config != nil {
 		if config.BlockOverrides != nil && config.BlockOverrides.Number != nil && config.BlockOverrides.Number.ToInt().Uint64() == h.Number.Uint64()+1 {
@@ -986,11 +1177,11 @@ func (api *API) TraceCall(ctx context.Context, args ethapi.TransactionArgs, bloc
 			// --
 			// Modify the parent hash and number so that downstream, blockContext's
 			// GetHash function can correctly return n.
-			// SYSCOIN: only BLOCKHASH should see the synthetic child.
-			child := block.Header()
-			child.ParentHash = h.Hash()
-			child.Number.Add(child.Number, big.NewInt(1))
-			blockContext.GetHash = core.GetHashFn(child, chain)
+			h.ParentHash = h.Hash()
+			h.Number.Add(h.Number, big.NewInt(1))
+			// SYSCOIN: only the hash lookup sees this artificial child. Keep
+			// metadata reads bound to the original pairing and prefix state.
+			blockContext.GetHash = core.GetHashFn(h, api.chainContext(ctx))
 		}
 		if err := config.BlockOverrides.Apply(&blockContext); err != nil {
 			return nil, err
@@ -1066,6 +1257,9 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 		}
 	}
 	deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
+	if chain, ok := vmctx.MetadataReader.(interface{ BindTraceContext(context.Context) func() }); ok {
+		defer chain.BindTraceContext(deadlineCtx)()
+	}
 	go func() {
 		<-deadlineCtx.Done()
 		if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
@@ -1080,6 +1274,9 @@ func (api *API) traceTx(ctx context.Context, tx *types.Transaction, message *cor
 	statedb.SetTxContext(txctx.TxHash, txctx.TxIndex, uint32(txctx.TxIndex+1))
 
 	_, _, err = core.ApplyTransactionWithEVM(ctx, message, core.NewGasPool(message.GasLimit), statedb, vmctx.BlockNumber, txctx.BlockHash, vmctx.Time, tx, evm)
+	if fault := traceExecutionReadError(vmctx, statedb); fault != nil {
+		return nil, fault
+	}
 	if err != nil {
 		return nil, fmt.Errorf("tracing failed: %w", err)
 	}
@@ -1142,7 +1339,7 @@ func overrideConfig(original *params.ChainConfig, override *params.ChainConfig) 
 		copy.OsakaTime = timestamp
 		canon = false
 	}
-	// SYSCOIN: permit a vault cutover override for debug_standardTraceBlockToFile.
+	// SYSCOIN — allow debug_standardTraceBlockToFile to simulate vault cutover.
 	if block := override.NexusBlock; block != nil {
 		copy.NexusBlock = block
 		canon = false

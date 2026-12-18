@@ -25,18 +25,30 @@ import (
 )
 
 // HashFolder iterates all files under the given directory, computing the hash
-// of each.
+// of each. Exclusions are paths relative to folder.
 func HashFolder(folder string, excludes []string) (map[string][32]byte, error) {
 	res := make(map[string][32]byte)
-	err := filepath.WalkDir(folder, func(path string, d os.DirEntry, _ error) error {
-		// Skip anything that's exluded or not a regular file
-		// Skip anything that's excluded or not a regular file
-		if slices.Contains(excludes, path) {
+	// SYSCOIN BEGIN: Generation checks run from multiple module roots. Match
+	// exact relative paths, skipping a subtree only at its directory entry.
+	relative := make([]string, len(excludes))
+	for i, path := range excludes {
+		relative[i] = filepath.Clean(filepath.FromSlash(path))
+	}
+	err := filepath.WalkDir(folder, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(folder, path)
+		if err != nil {
+			return err
+		}
+		if slices.Contains(relative, rel) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
+		// SYSCOIN END: Folder-relative exclusions and traversal errors.
 		if !d.Type().IsRegular() {
 			return nil
 		}
@@ -46,8 +58,14 @@ func HashFolder(folder string, excludes []string) (map[string][32]byte, error) {
 			return err
 		}
 		hasher := sha256.New()
-		if _, err := io.Copy(hasher, f); err != nil {
-			return err
+		// SYSCOIN: Bound file descriptors even for a complete module walk.
+		_, copyErr := io.Copy(hasher, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 		res[path] = [32]byte(hasher.Sum(nil))
 		return nil

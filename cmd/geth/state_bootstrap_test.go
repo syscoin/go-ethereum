@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/cmd/utils"
@@ -539,7 +540,12 @@ func TestMaybeBootstrapStateRemovesDownloadedArchive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hash source archive: %v", err)
 	}
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			_, _ = w.Write([]byte("outdated snapshot"))
+			return
+		}
 		_, _ = w.Write(payload)
 	}))
 	defer server.Close()
@@ -573,10 +579,37 @@ func TestMaybeBootstrapStateRemovesDownloadedArchive(t *testing.T) {
 	}
 
 	ctx := cli.NewContext(cli.NewApp(), flagset, nil)
+	// SYSCOIN: a pre-existing archive belongs to the operator even on verification failure.
+	if err := os.WriteFile(downloadPath, []byte("local copy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := maybeBootstrapState(ctx, stack); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("local archive: %v", err)
+	}
+	if b, err := os.ReadFile(downloadPath); err != nil || string(b) != "local copy" || requests.Load() != 0 {
+		t.Fatalf("local copy changed or download attempted: %v", err)
+	}
+	if err := os.Remove(downloadPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// A stale mirror response must not shadow a repaired mirror on the next start.
+	if err := maybeBootstrapState(ctx, stack); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("stale response: %v", err)
+	}
+	if _, err := os.Stat(stack.ResolvePath("chaindata")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected state after bad response: %v", err)
+	}
+	if _, err := os.Stat(downloadPath); !os.IsNotExist(err) {
+		t.Errorf("unverified download retained across starts: %v", err)
+	}
 	if err := maybeBootstrapState(ctx, stack); err != nil {
 		t.Fatalf("maybeBootstrapState error: %v", err)
 	}
 
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("bootstrap fetched %d times, want 2", got)
+	}
 	if _, err := os.Stat(downloadPath); !os.IsNotExist(err) {
 		t.Fatalf("expected downloaded archive to be removed after install, stat err=%v", err)
 	}
@@ -625,27 +658,20 @@ func TestResolveStateBootstrapSHA256(t *testing.T) {
 		}
 	})
 
-	t.Run("tanenbaum default", func(t *testing.T) {
-		ctx := makeCtx(map[string]string{utils.TanenbaumFlag.Name: "true"})
-		gotSHA, gotNetwork, fromDefault := resolveStateBootstrapSHA256(ctx, "")
-		if gotSHA != stateBootstrapDefaultSHA256Tanenbaum {
-			t.Fatalf("wrong tanenbaum default sha: got %s want %s", gotSHA, stateBootstrapDefaultSHA256Tanenbaum)
+	for _, network := range []struct{ flag, pin string }{
+		{utils.TanenbaumFlag.Name, stateBootstrapDefaultSHA256Tanenbaum},
+		{utils.SyscoinFlag.Name, stateBootstrapDefaultSHA256SyscoinMain},
+	} {
+		ctx := makeCtx(map[string]string{network.flag: "true"})
+		sha, preset, selected := resolveStateBootstrapSHA256(ctx, "")
+		wantPreset := ""
+		if network.pin != "" {
+			wantPreset = network.flag
 		}
-		if gotNetwork != "tanenbaum" || !fromDefault {
-			t.Fatalf("unexpected default metadata: network=%q fromDefault=%v", gotNetwork, fromDefault)
+		if sha != network.pin || preset != wantPreset || selected != (wantPreset != "") {
+			t.Fatalf("unexpected release pin for %s: %s %s %t", network.flag, sha, preset, selected)
 		}
-	})
-
-	t.Run("syscoin default", func(t *testing.T) {
-		ctx := makeCtx(map[string]string{utils.SyscoinFlag.Name: "true"})
-		gotSHA, gotNetwork, fromDefault := resolveStateBootstrapSHA256(ctx, "")
-		if gotSHA != stateBootstrapDefaultSHA256SyscoinMain {
-			t.Fatalf("wrong syscoin default sha: got %s want %s", gotSHA, stateBootstrapDefaultSHA256SyscoinMain)
-		}
-		if gotNetwork != "syscoin" || !fromDefault {
-			t.Fatalf("unexpected default metadata: network=%q fromDefault=%v", gotNetwork, fromDefault)
-		}
-	})
+	}
 
 	t.Run("no preset has no default", func(t *testing.T) {
 		ctx := makeCtx(nil)
@@ -693,7 +719,7 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 			utils.SyscoinFlag.Name:           "true",
 			utils.StateBootstrapURLFlag.Name: "https://override.invalid/bootstrap.zip",
 		})
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, ctx.String(utils.StateBootstrapURLFlag.Name))
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, ctx.String(utils.StateBootstrapURLFlag.Name), "")
 		if gotURL != "https://override.invalid/bootstrap.zip" {
 			t.Fatalf("unexpected override url: got %s", gotURL)
 		}
@@ -702,9 +728,16 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 		}
 	})
 
+	for _, network := range []string{utils.TanenbaumFlag.Name, utils.SyscoinFlag.Name} {
+		ctx := makeCtx(map[string]string{network: "true"})
+		if url, _, selected := resolveStateBootstrapURL(ctx, "", ""); url != "" || selected {
+			t.Fatalf("automatic download was enabled with no qualified %s snapshot", network)
+		}
+	}
+
 	t.Run("tanenbaum default", func(t *testing.T) {
 		ctx := makeCtx(map[string]string{utils.TanenbaumFlag.Name: "true"})
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "")
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "", strings.Repeat("a", 64))
 		if gotURL != stateBootstrapDefaultURLTanenbaum {
 			t.Fatalf("wrong tanenbaum default url: got %s want %s", gotURL, stateBootstrapDefaultURLTanenbaum)
 		}
@@ -715,7 +748,7 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 
 	t.Run("syscoin default", func(t *testing.T) {
 		ctx := makeCtx(map[string]string{utils.SyscoinFlag.Name: "true"})
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "")
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "", strings.Repeat("a", 64))
 		if gotURL != stateBootstrapDefaultURLSyscoinMain {
 			t.Fatalf("wrong syscoin default url: got %s want %s", gotURL, stateBootstrapDefaultURLSyscoinMain)
 		}
@@ -726,7 +759,7 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 
 	t.Run("no preset has no default", func(t *testing.T) {
 		ctx := makeCtx(nil)
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "")
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "", strings.Repeat("a", 64))
 		if gotURL != "" {
 			t.Fatalf("expected empty default url, got %s", gotURL)
 		}
@@ -737,7 +770,7 @@ func TestResolveStateBootstrapURL(t *testing.T) {
 
 	t.Run("non-syscoin preset has no default", func(t *testing.T) {
 		ctx := makeCtx(map[string]string{utils.SepoliaFlag.Name: "true"})
-		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "")
+		gotURL, gotNetwork, fromDefault := resolveStateBootstrapURL(ctx, "", strings.Repeat("a", 64))
 		if gotURL != "" {
 			t.Fatalf("expected empty default url, got %s", gotURL)
 		}

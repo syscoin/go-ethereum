@@ -22,6 +22,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 )
 
+// SYSCOIN: ordinary Ethereum history imports cannot establish a Core pair.
+
 var (
 	// ErrKnownBlock is returned when a block to import is already known locally.
 	ErrKnownBlock = errors.New("block already known")
@@ -32,6 +34,8 @@ var (
 	// ErrBlockOversized is returned if the size of the RLP-encoded block
 	// exceeds the cap established by EIP 7934
 	ErrBlockOversized = errors.New("block RLP-encoded size exceeds maximum")
+	// ErrSyscoinUnpairedHistory rejects receipt-only imports and snap pivots.
+	ErrSyscoinUnpairedHistory = errors.New("Syscoin history requires paired Core block execution")
 )
 
 // List of evm-call-message pre-checking errors. All state transition messages will

@@ -49,6 +49,7 @@ import (
 	"github.com/ethereum/go-ethereum/internal/ethapi/override"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/syscoin/syscoinwire/syscoin/wire"
 )
 
 var (
@@ -66,6 +67,11 @@ type testBackend struct {
 	relHook func() // Hook is invoked when the requested state is released
 }
 
+// SYSCOIN: exercise the paired import guard on a test-only in-memory store.
+type traceMemoryDB struct{ ethdb.Database }
+
+func (traceMemoryDB) SyncDurableKeyValue() error { return nil }
+
 // newTestBackend creates a new test backend. OBS: After test is done, teardown must be
 // invoked in order to release associated resources.
 func newTestBackend(t *testing.T, n int, gspec *core.Genesis, generator func(i int, b *core.BlockGen)) *testBackend {
@@ -74,9 +80,20 @@ func newTestBackend(t *testing.T, n int, gspec *core.Genesis, generator func(i i
 		engine:      ethash.NewFaker(),
 		chaindb:     rawdb.NewMemoryDatabase(),
 	}
+	if gspec.Config.SyscoinBlock != nil {
+		backend.chaindb = traceMemoryDB{backend.chaindb}
+	}
 	// Generate blocks for testing
 	_, blocks, _ := core.GenerateChainWithGenesis(gspec, backend.engine, n, generator)
 
+	// SYSCOIN: a synthetic pair lets scheduled vault migrations run through
+	// the normal import path. Absence of the pair must still reject a real block.
+	for _, block := range blocks {
+		if gspec.Config.IsSyscoin(block.Number()) {
+			hash := common.BigToHash(block.Number())
+			block.NevmBlockConnect = &types.NEVMBlockConnect{Sysblockhash: string(hash[:]), Block: block, Diff: &wire.NEVMAddressDiff{}}
+		}
+	}
 	// Import the canonical chain
 	options := &core.BlockChainConfig{
 		TrieCleanLimit: 256,
@@ -212,6 +229,39 @@ func (b *testBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint
 }
 func (b *testBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
 	return []byte{}, nil
+}
+
+type failingTraceBackend struct {
+	*testBackend
+	err error
+}
+
+func (b *failingTraceBackend) ReadDataHash(context.Context, common.Hash) ([]byte, error) {
+	return nil, b.err
+}
+
+// SYSCOIN: A failed local PoDA read must never produce a successful trace.
+func TestTraceCallRejectsLocalMetadataReadError(t *testing.T) {
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
+	account := newAccounts(1)[0]
+	contract := common.HexToAddress("0x7777")
+	genesis := &core.Genesis{
+		Config: &config, GasLimit: 5_000_000, BaseFee: big.NewInt(params.InitialBaseFee),
+		Alloc: types.GenesisAlloc{
+			account.addr: {Balance: big.NewInt(params.Ether)},
+			contract:     {Code: common.FromHex("6112346000526020600060206000606361fffffa5060206000f3")},
+		},
+	}
+	backend := newTestBackend(t, 0, genesis, nil)
+	defer backend.teardown()
+	wantErr := errors.New("local DA metadata unavailable")
+	api := NewAPI(&failingTraceBackend{testBackend: backend, err: wantErr})
+	gas := hexutil.Uint64(100_000)
+	result, err := api.TraceCall(context.Background(), ethapi.TransactionArgs{From: &account.addr, To: &contract, Gas: &gas}, nil, nil)
+	if result != nil || !errors.Is(err, wantErr) {
+		t.Fatalf("trace returned result=%v err=%v, want storage error", result, err)
+	}
 }
 func (b *testBackend) GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error) {
 	return []byte{}, nil
@@ -2111,7 +2161,7 @@ func TestTraceCallDefaultsToLatest(t *testing.T) {
 	}
 }
 
-// SYSCOIN: a vault override applies only to this trace.
+// SYSCOIN
 func TestOverrideConfigVaultMigration(t *testing.T) {
 	original := &params.ChainConfig{
 		NexusBlock:          big.NewInt(10),

@@ -30,6 +30,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// SYSCOIN: speculative reads must not poison the canonical execution context.
+
 // statePrefetcher is a basic Prefetcher that executes transactions from a block
 // on top of the parent state, aiming to prefetch potentially useful state data
 // from disk. Transactions are executed in parallel to fully leverage the
@@ -102,7 +104,7 @@ func (p *statePrefetcher) Prefetch(block *types.Block, statedb *state.StateDB, j
 				}
 			}
 			// Execute the message to preload the implicit touched states
-			evm := vm.NewEVM(NewEVMBlockContext(header, p.chain, nil), stateCpy, p.config, cfg)
+			evm := vm.NewEVM(NewEVMBlockContext(header, &executionChainContext{HeaderChain: p.chain}, nil), stateCpy, p.config, cfg)
 			defer evm.Release()
 
 			// Set the caches for EVM interpreter

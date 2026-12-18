@@ -584,6 +584,14 @@ func (l *StructLogger) OnTxEnd(receipt *types.Receipt, usage *tracing.TxGasUsage
 	}
 	if receipt != nil {
 		l.usedGas = receipt.GasUsed
+		// SYSCOIN: a later successful call can follow a failed Frame. The
+		// envelope has no single return value and its receipt covers all calls.
+		if receipt.Type == types.FrameTxType {
+			l.output = nil
+			if receipt.Status == types.ReceiptStatusFailed && l.err == nil {
+				l.err = errors.New("frame transaction failed")
+			}
+		}
 	}
 	l.usage = usage
 }

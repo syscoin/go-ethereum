@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types" // SYSCOIN: Frame modes
 	"github.com/holiman/uint256"
 )
 
@@ -98,6 +99,10 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 	evm.depth++
 	defer func() { evm.depth-- }()
 
+	// SYSCOIN: nested calls inherit the active Frame verification constraints.
+	if ctx := evm.frame; ctx != nil {
+		readOnly = readOnly || ctx.mode() == types.FrameModeProof || ctx.mode() == types.FrameModeVerify
+	}
 	// Make sure the readOnly is only set if we aren't in readOnly yet.
 	// This also makes sure that the readOnly flag isn't removed for child calls.
 	if readOnly && !evm.readOnly {
@@ -132,7 +137,7 @@ func (evm *EVM) Run(contract *Contract, input []byte, readOnly bool) (ret []byte
 	// loop, as do tracing and the differential test via forceTableLoop.
 	// SYSCOIN: the generated Ethereum dispatch has neither SYSBLOCKHASH
 	// nor NEVM Shanghai/Liberty semantics. Always use the selected table.
-	if evm.chainRules.IsSyscoin || evm.chainRules.IsLiberty || evm.forceTableLoop || len(evm.Config.ExtraEips) > 0 || evm.Config.Tracer != nil {
+	if evm.frame != nil || evm.chainRules.IsSyscoin || evm.chainRules.IsLiberty || evm.forceTableLoop || len(evm.Config.ExtraEips) > 0 || evm.Config.Tracer != nil {
 		return evm.execTraced(scope)
 	}
 	return evm.execUntraced(scope)
@@ -165,6 +170,13 @@ func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 		res     []byte    // result of the opcode execution function
 		debug   = evm.Config.Tracer != nil
 	)
+	// SYSCOIN: the Frame table is private to this EVM. Never mutate an
+	// ordinary transaction's selected fork table.
+	proof := false
+	if ctx := evm.frame; ctx != nil {
+		jumpTable = evm.frameTable
+		proof = ctx.mode() == types.FrameModeProof
+	}
 	if debug {
 		defer func() { // this deferred method handles exit-with-error
 			// REVERT reports its rollback through OnExit.
@@ -192,6 +204,10 @@ func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 		// Get the operation from the jump table and validate the stack to ensure there are
 		// enough stack items available to perform the operation.
 		op = contract.GetOp(pc)
+		// SYSCOIN: proof code has no access to transaction or account state.
+		if proof && !pureFrameOp(op) {
+			return nil, &ErrInvalidOpCode{opcode: op}
+		}
 		operation := jumpTable[op]
 		execCost := operation.constantGas
 
@@ -200,6 +216,10 @@ func (evm *EVM) execTraced(scope *ScopeContext) (ret []byte, err error) {
 			return nil, &ErrStackUnderflow{stackLen: sLen, required: operation.minStack}
 		} else if sLen > operation.maxStack {
 			return nil, &ErrStackOverflow{stackLen: sLen, limit: operation.maxStack}
+		}
+		// SYSCOIN: validate stack depth before looking up the pure target.
+		if proof && op == STATICCALL && !evm.pureFramePrecompile(stack.back(1)) {
+			return nil, &ErrInvalidOpCode{opcode: op}
 		}
 		// for tracing: this gas consumption event is emitted below in the debug section.
 		if !contract.Gas.ChargeExecutionOnly(execCost) {

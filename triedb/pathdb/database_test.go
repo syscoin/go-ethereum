@@ -672,6 +672,52 @@ func TestDatabaseRecoverable(t *testing.T) {
 	}
 }
 
+// SYSCOIN: a newer trie-node freezer must not cause a partially applied
+// state rewind when the target predates the first retained trie-node entry.
+func TestRecoverableTrienodeHistoryWindow(t *testing.T) {
+	fixture := newTester(t, &testerConfig{layers: 6})
+	defer fixture.release()
+	db, head := fixture.db, fixture.lastHash()
+	if err := db.Commit(head, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(head); err != nil {
+		t.Fatal(err)
+	}
+	// Only state history covers the transition from state 2 to state 3.
+	if _, err := db.trienodeFreezer.TruncateTail(rawdb.DefaultHistoryGroup, 3); err != nil {
+		t.Fatal(err)
+	}
+	journal := bytes.Clone(rawdb.ReadTrieJournal(db.diskdb))
+	if len(journal) == 0 {
+		t.Fatal("missing checkpoint")
+	}
+	if db.Recoverable(fixture.roots[1]) {
+		t.Error("state 2 advertised despite missing trie-node history")
+	}
+	if err := db.Recover(fixture.roots[1]); !errors.Is(err, errStateUnrecoverable) {
+		t.Errorf("recovery below tail returned %v, want unrecoverable", err)
+	}
+	if db.tree.bottom().rootHash() != head || rawdb.ReadPersistentStateID(db.diskdb) != 6 ||
+		rawdb.ReadSnapshotRoot(db.diskdb) != head || !bytes.Equal(rawdb.ReadTrieJournal(db.diskdb), journal) {
+		t.Fatal("rejected recovery changed state or checkpoint")
+	}
+	for _, store := range []ethdb.AncientReader{db.stateFreezer, db.trienodeFreezer} {
+		if n, err := store.Ancients(); err != nil || n != 6 {
+			t.Fatalf("rejected recovery changed history head: %d, %v", n, err)
+		}
+	}
+	if !db.Recoverable(fixture.roots[2]) {
+		t.Fatal("state exactly at the tail must remain recoverable")
+	}
+	if err := db.Recover(fixture.roots[2]); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.verifyState(fixture.roots[2]); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestRecoverableDisabled checks that a database disabled for state sync
 // reports nothing as recoverable, matching Recover which refuses to roll
 // back mid-sync. Regression test for a snap-sync restart crash loop: during

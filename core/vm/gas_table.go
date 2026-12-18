@@ -435,6 +435,10 @@ func gasCallIntrinsic(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 	var transferGas uint64
 	if transfersValue {
 		transferGas = params.CallValueTransferGas
+		// SYSCOIN: a Frame parent pays the child stipend before forwarding.
+		if evm.frame != nil {
+			transferGas += params.CallStipend
+		}
 	}
 	var overflow bool
 	if gas, overflow = math.SafeAdd(memoryGas, transferGas); overflow {
@@ -448,7 +452,8 @@ func gasCallIntrinsic(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 	// Stateful check
 	var stateGas uint64
 	if evm.chainRules.IsEIP158 {
-		if transfersValue && evm.StateDB.Empty(address) {
+		// SYSCOIN: account creation is paid from the separate Frame state limit.
+		if evm.frame == nil && transfersValue && evm.StateDB.Empty(address) {
 			stateGas += params.CallNewAccountGas
 		}
 	} else if !evm.StateDB.Exist(address) {
@@ -471,6 +476,10 @@ func gasCallCodeIntrinsic(evm *EVM, contract *Contract, stack *Stack, mem *Memor
 	)
 	if stack.back(2).Sign() != 0 {
 		gas += params.CallValueTransferGas
+		// SYSCOIN: a Frame parent pays the child stipend before forwarding.
+		if evm.frame != nil {
+			gas += params.CallStipend
+		}
 	}
 	if gas, overflow = math.SafeAdd(gas, memoryGas); overflow {
 		return 0, ErrGasUintOverflow
