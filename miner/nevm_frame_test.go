@@ -84,6 +84,11 @@ func TestNEVMFrameTemplateFees(t *testing.T) {
 	if r.FrameFeePaid == nil || r.FrameFeePaid.Cmp(f.MaxFee) != 0 || r.GasUsed >= tx.Gas() {
 		t.Fatalf("cap not binding in fixture: paid=%v used=%d cap=%v", r.FrameFeePaid, r.GasUsed, f.MaxFee)
 	}
+	// SYSCOIN: the template must report the execution price and still
+	// credit the miner with the entire settled tip, including any remainder.
+	if want := new(big.Int).Add(base, common.Big1); r.EffectiveGasPrice == nil || r.EffectiveGasPrice.Cmp(want) != 0 {
+		t.Fatalf("template price %v, want %v", r.EffectiveGasPrice, want)
+	}
 	expected := new(big.Int).Mul(base, new(big.Int).SetUint64(r.GasUsed))
 	expected.Sub(f.MaxFee, expected)
 	if result.fees.Cmp(expected) != 0 {

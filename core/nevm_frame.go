@@ -123,7 +123,7 @@ func applyNEVMFrame(evm *vm.EVM, tx *types.Transaction, gp *GasPool) (result *Ex
 		return nil, err
 	}
 	receipt.FrameFeePaid = paid
-	receipt.EffectiveGasPrice = new(big.Int).Quo(paid, new(big.Int).SetUint64(used))
+	receipt.EffectiveGasPrice = price
 	tip := new(big.Int).Sub(paid, new(big.Int).Mul(block.BaseFee, new(big.Int).SetUint64(used)))
 	if paid.Cmp(reserve) < 0 {
 		db.AddBalance(*ctx.Payer, new(uint256.Int).Sub(held, uint256.MustFromBig(paid)), tracing.BalanceIncreaseGasReturn)
