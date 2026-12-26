@@ -219,6 +219,8 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 		inner = new(BlobTx)
 	case SetCodeTxType:
 		inner = new(SetCodeTx)
+	case FrameTxType: // SYSCOIN
+		inner = new(FrameTx)
 	default:
 		return nil, ErrTxTypeNotSupported
 	}
@@ -244,11 +246,16 @@ func validateDecoded(inner TxData) error {
 
 // setDecoded sets the inner transaction and size after decoding.
 func (tx *Transaction) setDecoded(inner TxData, size uint64) {
-	tx.inner = inner
-	tx.time = time.Now()
-	if size > 0 {
+	// SYSCOIN: reusing the decoding destination must discard cached identity and sender.
+	if tx.inner != nil {
+		tx.hash.Store(nil)
+		tx.from.Store(nil)
+	}
+	if size > 0 || tx.inner != nil {
 		tx.size.Store(size)
 	}
+	tx.inner = inner
+	tx.time = time.Now()
 }
 
 func sanityCheckSignature(v *big.Int, r *big.Int, s *big.Int, maybeProtected bool) error {
@@ -326,20 +333,26 @@ func (tx *Transaction) GasTipCap() *big.Int { return new(big.Int).Set(tx.inner.g
 // GasFeeCap returns the fee cap per gas of the transaction.
 func (tx *Transaction) GasFeeCap() *big.Int { return new(big.Int).Set(tx.inner.gasFeeCap()) }
 
-// Value returns the ether amount of the transaction.
+// Value returns the ether amount of the transaction. SYSCOIN: a Frame transaction
+// reports the sum of external transfers, excluding calls to the sender.
 func (tx *Transaction) Value() *big.Int { return new(big.Int).Set(tx.inner.value()) }
 
 // Nonce returns the sender account nonce of the transaction.
 func (tx *Transaction) Nonce() uint64 { return tx.inner.nonce() }
 
 // To returns the recipient address of the transaction.
-// For contract-creation transactions, To returns nil.
+// SYSCOIN: for contract creation or an envelope with per-frame targets, To returns nil.
 func (tx *Transaction) To() *common.Address {
 	return copyAddressPtr(tx.inner.to())
 }
 
 // Cost returns (gas * gasPrice) + (blobGas * blobGasPrice) + value.
+// Frame transactions have an exact signed fee cap instead of gas * gasPrice.
 func (tx *Transaction) Cost() *big.Int {
+	// SYSCOIN: preserve the signed total, including any per-gas division remainder.
+	if f, ok := tx.inner.(*FrameTx); ok {
+		return new(big.Int).Add(f.MaxFee, f.value())
+	}
 	// Avoid allocating copies via tx.GasPrice()/tx.Value(); use inner values directly.
 	total := new(big.Int).SetUint64(tx.inner.gas())
 	total.Mul(total, tx.inner.gasPrice())
@@ -610,7 +623,10 @@ func (tx *Transaction) Hash() common.Hash {
 	}
 
 	var h common.Hash
-	if tx.Type() == LegacyTxType {
+	// SYSCOIN: Frame IDs bind the signing digest and the witness digests.
+	if f, ok := tx.inner.(*FrameTx); ok {
+		h = f.transactionID()
+	} else if tx.Type() == LegacyTxType {
 		h = rlpHash(tx.inner)
 	} else {
 		h = prefixedRlpHash(tx.Type(), tx.inner)
@@ -650,6 +666,10 @@ func (tx *Transaction) Size() uint64 {
 // WithSignature returns a new transaction with the given signature.
 // This signature needs to be in the [R || S || V] format where V is 0 or 1.
 func (tx *Transaction) WithSignature(signer Signer, sig []byte) (*Transaction, error) {
+	// SYSCOIN: Frame approvals live in the account execution path.
+	if tx.Type() == FrameTxType {
+		return nil, ErrTxTypeNotSupported
+	}
 	r, s, v, err := signer.SignatureValues(tx, sig)
 	if err != nil {
 		return nil, err

@@ -37,3 +37,6 @@ type SyncEvent struct {
 	Err    error         // Set when Type is SyncFailed
 	Latest *types.Header // Set when Type is SyncCompleted
 }
+
+// StartNetworkEvent is the SYSCOIN signal to enable NEVM peer networking.
+type StartNetworkEvent struct{}

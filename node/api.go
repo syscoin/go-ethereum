@@ -31,6 +31,8 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
+// SYSCOIN: the NEVM server can exist before peer startup completes.
+
 // apis returns the collection of built-in RPC APIs.
 func (n *Node) apis() []rpc.API {
 	return []rpc.API{
@@ -61,7 +63,7 @@ type adminAPI struct {
 func (api *adminAPI) AddPeer(url string) (bool, error) {
 	// Make sure the server is running, fail otherwise
 	server := api.node.Server()
-	if server == nil {
+	if server == nil || !server.Running() {
 		return false, ErrNodeStopped
 	}
 	// Try to add the url as a static peer and return
@@ -77,7 +79,7 @@ func (api *adminAPI) AddPeer(url string) (bool, error) {
 func (api *adminAPI) RemovePeer(url string) (bool, error) {
 	// Make sure the server is running, fail otherwise
 	server := api.node.Server()
-	if server == nil {
+	if server == nil || !server.Running() {
 		return false, ErrNodeStopped
 	}
 	// Try to remove the url as a static peer and return
@@ -93,7 +95,7 @@ func (api *adminAPI) RemovePeer(url string) (bool, error) {
 func (api *adminAPI) AddTrustedPeer(url string) (bool, error) {
 	// Make sure the server is running, fail otherwise
 	server := api.node.Server()
-	if server == nil {
+	if server == nil || !server.Running() {
 		return false, ErrNodeStopped
 	}
 	node, err := enode.Parse(enode.ValidSchemes, url)
@@ -109,7 +111,7 @@ func (api *adminAPI) AddTrustedPeer(url string) (bool, error) {
 func (api *adminAPI) RemoveTrustedPeer(url string) (bool, error) {
 	// Make sure the server is running, fail otherwise
 	server := api.node.Server()
-	if server == nil {
+	if server == nil || !server.Running() {
 		return false, ErrNodeStopped
 	}
 	node, err := enode.Parse(enode.ValidSchemes, url)

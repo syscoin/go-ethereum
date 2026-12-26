@@ -106,6 +106,9 @@ const (
 	BLOBHASH    OpCode = 0x49
 	BLOBBASEFEE OpCode = 0x4a
 	SLOTNUM     OpCode = 0x4b
+
+	// SYSCOIN: keep the historical NEVM Core-hash opcode at 0x4f.
+	SYSBLOCKHASH OpCode = 0x4f
 )
 
 // 0x50 range - 'storage' and execution.
@@ -211,6 +214,16 @@ const (
 	LOG2
 	LOG3
 	LOG4
+)
+
+// SYSCOIN: type-6 instructions are enabled only by the NEVM frame context.
+const (
+	APPROVE       OpCode = 0xaa
+	TXPARAM       OpCode = 0xb0
+	FRAMEDATALOAD OpCode = 0xb1
+	FRAMEDATACOPY OpCode = 0xb2
+	FRAMEPARAM    OpCode = 0xb3
+	HASCLAIM      OpCode = 0xb4
 )
 
 // 0xd0 range - eof operations.
@@ -323,6 +336,9 @@ var opCodeToString = [256]string{
 	BLOBBASEFEE: "BLOBBASEFEE",
 	SLOTNUM:     "SLOTNUM",
 
+	// SYSCOIN: NEVM trace output.
+	SYSBLOCKHASH: "SYSBLOCKHASH",
+
 	// 0x50 range - 'storage' and execution.
 	POP:      "POP",
 	MLOAD:    "MLOAD",
@@ -417,6 +433,14 @@ var opCodeToString = [256]string{
 	LOG2: "LOG2",
 	LOG3: "LOG3",
 	LOG4: "LOG4",
+
+	// SYSCOIN: Name the gated instructions in traces.
+	APPROVE:       "APPROVE",
+	TXPARAM:       "TXPARAM",
+	FRAMEDATALOAD: "FRAMEDATALOAD",
+	FRAMEDATACOPY: "FRAMEDATACOPY",
+	FRAMEPARAM:    "FRAMEPARAM",
+	HASCLAIM:      "HASCLAIM",
 
 	// 0xd range - eof ops.
 	DATALOAD:  "DATALOAD",
@@ -634,6 +658,17 @@ var stringToOp = map[string]OpCode{
 	"REVERT":          REVERT,
 	"INVALID":         INVALID,
 	"SELFDESTRUCT":    SELFDESTRUCT,
+
+	// SYSCOIN: Keep assembler names in sync with Frame traces.
+	"APPROVE":       APPROVE,
+	"TXPARAM":       TXPARAM,
+	"FRAMEDATALOAD": FRAMEDATALOAD,
+	"FRAMEDATACOPY": FRAMEDATACOPY,
+	"FRAMEPARAM":    FRAMEPARAM,
+	"HASCLAIM":      HASCLAIM,
+
+	// SYSCOIN: accept NEVM disassembly for round trips.
+	"SYSBLOCKHASH": SYSBLOCKHASH,
 }
 
 // StringToOp finds the opcode whose name is stored in `str`.

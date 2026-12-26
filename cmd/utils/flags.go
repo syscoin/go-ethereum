@@ -149,6 +149,46 @@ var (
 		Usage:    "Ethereum mainnet",
 		Category: flags.EthCategory,
 	}
+	// SYSCOIN
+	NEVMPubFlag = &cli.StringFlag{
+		Name:  "nevmpub",
+		Usage: "NEVM ZMQ REP Endpoint",
+	}
+	StateBootstrapFileFlag = &cli.StringFlag{
+		Name:     "syscoin.statebootstrap.file",
+		Usage:    "Path to a local state bootstrap archive (.tar.gz or .zip) to import before startup",
+		Category: flags.EthCategory,
+	}
+	StateBootstrapURLFlag = &cli.StringFlag{
+		Name:     "syscoin.statebootstrap.url",
+		Usage:    "HTTP/HTTPS URL to download state bootstrap archive when local file is missing",
+		Category: flags.EthCategory,
+	}
+	StateBootstrapSHA256Flag = &cli.StringFlag{
+		Name:     "syscoin.statebootstrap.sha256",
+		Usage:    "Expected SHA-256 of the state bootstrap archive (hex); overrides built-in network default when set",
+		Category: flags.EthCategory,
+	}
+	StateBootstrapDisableFlag = &cli.BoolFlag{
+		Name:     "syscoin.statebootstrap.disable",
+		Usage:    "Disable Syscoin state bootstrap and continue with normal sync",
+		Category: flags.EthCategory,
+	}
+	StateBootstrapForceFlag = &cli.BoolFlag{
+		Name:     "syscoin.statebootstrap.force",
+		Usage:    "Force bootstrap import even when chaindata already exists",
+		Category: flags.EthCategory,
+	}
+	TanenbaumFlag = &cli.BoolFlag{
+		Name:     "tanenbaum",
+		Usage:    "Tanenbaum network: pre-configured NEVM-based Tanenbaum test network.",
+		Category: flags.EthCategory,
+	}
+	SyscoinFlag = &cli.BoolFlag{
+		Name:     "syscoin",
+		Usage:    "Syscoin network: pre-configured NEVM-based Syscoin mainnet.",
+		Category: flags.EthCategory,
+	}
 	SepoliaFlag = &cli.BoolFlag{
 		Name:     "sepolia",
 		Usage:    "Sepolia network: pre-configured proof-of-stake test network",
@@ -595,8 +635,15 @@ var (
 		Value:    ethconfig.Defaults.Miner.Recommit,
 		Category: flags.MinerCategory,
 	}
+	// SYSCOIN: Core's NEVM templates and pending RPC blocks have separate recipients.
+	MinerEtherbaseFlag = &cli.StringFlag{
+		Name:     "miner.etherbase",
+		Usage:    "0x prefixed public address for NEVM block mining rewards",
+		Category: flags.MinerCategory,
+	}
 	MinerPendingFeeRecipientFlag = &cli.StringFlag{
 		Name:     "miner.pending.feeRecipient",
+		Aliases:  []string{"miner.pendingfeerecipient"},
 		Usage:    "0x prefixed public address for the pending block producer (not used for actual block production)",
 		Category: flags.MinerCategory,
 	}
@@ -1163,10 +1210,12 @@ var (
 	// TestnetFlags is the flag group of all built-in supported testnets.
 	TestnetFlags = []cli.Flag{
 		SepoliaFlag,
+		// SYSCOIN
+		TanenbaumFlag,
 		HoodiFlag,
 	}
-	// NetworkFlags is the flag group of all built-in supported networks.
-	NetworkFlags = append([]cli.Flag{MainnetFlag}, TestnetFlags...)
+	// SYSCOIN NetworkFlags is the flag group of all built-in supported networks.
+	NetworkFlags = append([]cli.Flag{MainnetFlag, SyscoinFlag}, TestnetFlags...)
 
 	// DatabaseFlags is the flag group of all database flags.
 	DatabaseFlags = []cli.Flag{
@@ -1211,6 +1260,13 @@ func MakeDataDir(ctx *cli.Context) string {
 	if path := ctx.String(DataDirFlag.Name); path != "" {
 		if ctx.Bool(SepoliaFlag.Name) {
 			return filepath.Join(path, "sepolia")
+		}
+		// SYSCOIN
+		if ctx.Bool(SyscoinFlag.Name) {
+			return filepath.Join(path, "syscoin")
+		}
+		if ctx.Bool(TanenbaumFlag.Name) {
+			return filepath.Join(path, "tanenbaum")
 		}
 		if ctx.Bool(HoodiFlag.Name) {
 			return filepath.Join(path, "hoodi")
@@ -1271,6 +1327,11 @@ func setBootstrapNodes(ctx *cli.Context, cfg *p2p.Config) {
 			return // Already set by config file, don't apply defaults.
 		}
 		switch {
+		// SYSCOIN
+		case ctx.Bool(SyscoinFlag.Name):
+			urls = params.SyscoinBootnodes
+		case ctx.Bool(TanenbaumFlag.Name):
+			urls = params.TanenbaumBootnodes
 		case ctx.Bool(SepoliaFlag.Name):
 			urls = params.SepoliaBootnodes
 		case ctx.Bool(HoodiFlag.Name):
@@ -1496,6 +1557,14 @@ func MakeDatabaseHandles(max int) int {
 
 // setEtherbase retrieves the etherbase from the directly specified command line flags.
 func setEtherbase(ctx *cli.Context, cfg *ethconfig.Config) {
+	// SYSCOIN: keep the template address independent of explicit pending overrides.
+	if ctx.IsSet(MinerEtherbaseFlag.Name) {
+		addr := ctx.String(MinerEtherbaseFlag.Name)
+		if !common.IsHexAddress(addr) {
+			Fatalf("-%s: invalid NEVM block producer address %q", MinerEtherbaseFlag.Name, addr)
+		}
+		cfg.Miner.Etherbase = common.HexToAddress(addr)
+	}
 	if !ctx.IsSet(MinerPendingFeeRecipientFlag.Name) {
 		return
 	}
@@ -1653,6 +1722,11 @@ func SetDataDir(ctx *cli.Context, cfg *node.Config) {
 		cfg.DataDir = ctx.String(DataDirFlag.Name)
 	case ctx.Bool(DeveloperFlag.Name):
 		cfg.DataDir = "" // unless explicitly requested, use memory databases
+	// SYSCOIN
+	case ctx.Bool(SyscoinFlag.Name) && cfg.DataDir == node.DefaultDataDir():
+		cfg.DataDir = filepath.Join(node.DefaultDataDir(), "syscoin")
+	case ctx.Bool(TanenbaumFlag.Name) && cfg.DataDir == node.DefaultDataDir():
+		cfg.DataDir = filepath.Join(node.DefaultDataDir(), "tanenbaum")
 	case ctx.Bool(SepoliaFlag.Name) && cfg.DataDir == node.DefaultDataDir():
 		cfg.DataDir = filepath.Join(node.DefaultDataDir(), "sepolia")
 	case ctx.Bool(HoodiFlag.Name) && cfg.DataDir == node.DefaultDataDir():
@@ -1803,8 +1877,8 @@ func setTransactionHistory(ctx *cli.Context, cfg *ethconfig.Config) {
 
 // SetEthConfig applies eth-related command line flags to the config.
 func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
-	// Avoid conflicting network flags
-	flags.CheckExclusive(ctx, MainnetFlag, DeveloperFlag, SepoliaFlag, HoodiFlag, OverrideGenesisFlag)
+	// SYSCOIN: Avoid conflicting network flags
+	flags.CheckExclusive(ctx, MainnetFlag, DeveloperFlag, SepoliaFlag, SyscoinFlag, TanenbaumFlag, HoodiFlag, OverrideGenesisFlag)
 	flags.CheckExclusive(ctx, DeveloperFlag, ExternalSignerFlag) // Can't use both ephemeral unlocked and external signer
 
 	// Set configurations from CLI flags
@@ -1852,6 +1926,10 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 		}
 	}
 
+	// SYSCOIN
+	if ctx.IsSet(NEVMPubFlag.Name) {
+		cfg.NEVMPubEP = ctx.String(NEVMPubFlag.Name)
+	}
 	if ctx.IsSet(SyncTargetFlag.Name) {
 		cfg.SyncMode = ethconfig.FullSync // dev sync target forces full sync
 	} else if ctx.IsSet(SyncModeFlag.Name) {
@@ -2021,6 +2099,19 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *ethconfig.Config) {
 		cfg.NetworkId = 11155111
 		cfg.Genesis = core.DefaultSepoliaGenesisBlock()
 		SetDNSDiscoveryDefaults(cfg, params.SepoliaGenesisHash)
+	// SYSCOIN
+	case ctx.Bool(SyscoinFlag.Name):
+		if !ctx.IsSet(NetworkIdFlag.Name) {
+			cfg.NetworkId = 57
+		}
+		cfg.Genesis = core.DefaultSyscoinGenesisBlock()
+		SetDNSDiscoveryDefaults(cfg, params.SyscoinGenesisHash)
+	case ctx.Bool(TanenbaumFlag.Name):
+		if !ctx.IsSet(NetworkIdFlag.Name) {
+			cfg.NetworkId = 5700
+		}
+		cfg.Genesis = core.DefaultTanenbaumGenesisBlock()
+		SetDNSDiscoveryDefaults(cfg, params.TanenbaumGenesisHash)
 	case ctx.Bool(HoodiFlag.Name):
 		cfg.NetworkId = 560048
 		cfg.Genesis = core.DefaultHoodiGenesisBlock()
@@ -2526,6 +2617,11 @@ func MakeGenesis(ctx *cli.Context) *core.Genesis {
 		genesis = core.DefaultGenesisBlock()
 	case ctx.Bool(SepoliaFlag.Name):
 		genesis = core.DefaultSepoliaGenesisBlock()
+	// SYSCOIN
+	case ctx.Bool(SyscoinFlag.Name):
+		genesis = core.DefaultSyscoinGenesisBlock()
+	case ctx.Bool(TanenbaumFlag.Name):
+		genesis = core.DefaultTanenbaumGenesisBlock()
 	case ctx.Bool(HoodiFlag.Name):
 		genesis = core.DefaultHoodiGenesisBlock()
 	case ctx.Bool(DeveloperFlag.Name):

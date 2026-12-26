@@ -31,11 +31,17 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
+
+	// SYSCOIN
+	"encoding/binary"
 )
 
 const (
 	headerCacheLimit = 512
 	numberCacheLimit = 2048
+	// SYSCOIN
+	SYSBlockCacheLimit    = 50001
+	NEVMAddressCacheLimit = 5000
 )
 
 // HeaderChain implements the basic block header chain logic. It is not usable
@@ -64,21 +70,159 @@ type HeaderChain struct {
 
 	headerCache *lru.Cache[common.Hash, *types.Header]
 	numberCache *lru.Cache[common.Hash, uint64] // most recent block numbers
+	// SYSCOIN
+	SYSHashCache            *lru.Cache[uint64, []byte]      // Cache for SYS hash
+	BTCCheckpointIndexCache *lru.Cache[common.Hash, uint64] // Cache for BTC hash -> checkpoint index
+	BTCCheckpointLastIndex  atomic.Uint64
+	btcHistory              btcCheckpointHistory
+	NEVMAddressCache        *lru.Cache[common.Address, []byte]
 
 	procInterrupt func() bool
 	engine        consensus.Engine
+}
+
+// SYSCOIN
+type syscoinCacheBatch struct {
+	ethdb.Batch
+	hc                 *HeaderChain
+	pendingIndexByHash map[common.Hash]uint64
+	pendingLastIndex   uint64
+	postCommit         []func()
+}
+
+func (hc *HeaderChain) newSyscoinCacheBatch(batch ethdb.Batch) *syscoinCacheBatch {
+	return &syscoinCacheBatch{
+		Batch:              batch,
+		hc:                 hc,
+		pendingIndexByHash: make(map[common.Hash]uint64),
+		pendingLastIndex:   hc.BTCCheckpointLastIndex.Load(),
+	}
+}
+
+func (b *syscoinCacheBatch) Write() error {
+	if err := b.Batch.Write(); err != nil {
+		return err
+	}
+	if b.pendingLastIndex != b.hc.BTCCheckpointLastIndex.Load() {
+		b.hc.BTCCheckpointLastIndex.Store(b.pendingLastIndex)
+	}
+	for btcHash, idx := range b.pendingIndexByHash {
+		b.hc.BTCCheckpointIndexCache.Add(btcHash, idx)
+	}
+	for _, fn := range b.postCommit {
+		fn()
+	}
+	clear(b.pendingIndexByHash)
+	b.postCommit = nil
+	return nil
+}
+
+func (b *syscoinCacheBatch) Reset() {
+	b.Batch.Reset()
+	clear(b.pendingIndexByHash)
+	b.pendingLastIndex = b.hc.BTCCheckpointLastIndex.Load()
+	b.postCommit = nil
+}
+
+func (b *syscoinCacheBatch) addPostCommit(fn func()) {
+	b.postCommit = append(b.postCommit, fn)
 }
 
 // NewHeaderChain creates a new HeaderChain structure. ProcInterrupt points
 // to the parent's interrupt semaphore.
 func NewHeaderChain(chainDb ethdb.Database, config *params.ChainConfig, engine consensus.Engine, procInterrupt func() bool) (*HeaderChain, error) {
 	hc := &HeaderChain{
-		config:        config,
-		chainDb:       chainDb,
-		headerCache:   lru.NewCache[common.Hash, *types.Header](headerCacheLimit),
-		numberCache:   lru.NewCache[common.Hash, uint64](numberCacheLimit),
-		procInterrupt: procInterrupt,
-		engine:        engine,
+		config:      config,
+		chainDb:     chainDb,
+		headerCache: lru.NewCache[common.Hash, *types.Header](headerCacheLimit),
+		numberCache: lru.NewCache[common.Hash, uint64](numberCacheLimit),
+		// SYSCOIN
+		SYSHashCache:            lru.NewCache[uint64, []byte](SYSBlockCacheLimit),
+		BTCCheckpointIndexCache: lru.NewCache[common.Hash, uint64](SYSBlockCacheLimit),
+		NEVMAddressCache:        lru.NewCache[common.Address, []byte](NEVMAddressCacheLimit),
+		procInterrupt:           procInterrupt,
+		engine:                  engine,
+	}
+	// SYSCOIN: failed or malformed checkpoint reads must stop initialization,
+	// not be interpreted as missing entries and persisted as a lower index.
+	origBTCCheckpointLastIndex, err := rawdb.ReadBTCCheckpointLastIndexWithError(chainDb)
+	if err != nil {
+		return nil, fmt.Errorf("initialize BTC checkpoint last index: %w", err)
+	}
+	hc.BTCCheckpointLastIndex.Store(origBTCCheckpointLastIndex)
+	hasCheckpoint := func(index uint64) (bool, error) {
+		hash, err := rawdb.ReadBTCCheckpointHashWithError(chainDb, index)
+		if err != nil {
+			return false, fmt.Errorf("initialize BTC checkpoint hash at index %d: %w", index, err)
+		}
+		return len(hash) != 0, nil
+	}
+	var hasTail bool
+	if origBTCCheckpointLastIndex > 0 {
+		hasTail, err = hasCheckpoint(origBTCCheckpointLastIndex)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Self-heal: if lastIndex points past existing i2h entries (e.g. partial writes),
+	// clamp it down so BTC checkpoint queries remain correct and future writes stay consistent.
+	//
+	// IMPORTANT: Do not linearly scan down from a corrupt huge lastIndex; use
+	// exponential step-down + binary search for O(log lastIndex) DB reads.
+	if lastIndex := hc.BTCCheckpointLastIndex.Load(); lastIndex > 0 && !hasTail {
+		hi := lastIndex // hi is known-missing
+		var lo uint64   // lo is known-existing (0 treated as existing sentinel)
+
+		// Find a lower bound 'lo' where i2h exists (or 0), by stepping down exponentially.
+		step := uint64(1)
+		for {
+			if hi <= step {
+				lo = 0
+				break
+			}
+			cand := hi - step
+			exists, err := hasCheckpoint(cand)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				lo = cand
+				break
+			}
+			// Avoid uint64 overflow: if hi is corrupt-huge, step doubling could wrap to 0
+			// and loop forever. If step can't be doubled safely, fall back to lo=0.
+			if step > hi/2 {
+				lo = 0
+				break
+			}
+			step *= 2
+			if step >= hi {
+				lo = 0
+				break
+			}
+		}
+
+		// Binary search (lo, hi] for the highest index with an existing i2h entry.
+		// Assumes i2h presence is prefix-contiguous (tail corruption only).
+		left := lo
+		right := hi
+		for right-left > 1 {
+			mid := left + (right-left)/2
+			exists, err := hasCheckpoint(mid)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				left = mid
+			} else {
+				right = mid
+			}
+		}
+		hc.BTCCheckpointLastIndex.Store(left)
+	}
+	// Persist the healed value (best effort) only if changed.
+	if healedIndex := hc.BTCCheckpointLastIndex.Load(); healedIndex != origBTCCheckpointLastIndex {
+		rawdb.WriteBTCCheckpointLastIndex(chainDb, healedIndex)
 	}
 	hc.genesisHeader = hc.GetHeaderByNumber(0)
 	if hc.genesisHeader == nil {
@@ -472,6 +616,263 @@ func (hc *HeaderChain) GetCanonicalHash(number uint64) common.Hash {
 	return rawdb.ReadCanonicalHash(hc.chainDb, number)
 }
 
+// Store NEVM address mapping
+func (hc *HeaderChain) StoreNEVMAddress(db ethdb.KeyValueWriter, addr common.Address, height uint32) {
+	buf := make([]byte, 4)
+	binary.BigEndian.PutUint32(buf, height)
+	rawdb.StoreNEVMAddress(db, addr, buf)
+	if batch, ok := db.(*syscoinCacheBatch); ok {
+		addrCopy := addr
+		bufCopy := append([]byte(nil), buf...)
+		batch.addPostCommit(func() {
+			hc.NEVMAddressCache.Add(addrCopy, bufCopy)
+		})
+		return
+	}
+	hc.NEVMAddressCache.Add(addr, buf)
+}
+
+func (hc *HeaderChain) RemoveNEVMAddress(db ethdb.KeyValueWriter, addr common.Address) {
+	rawdb.RemoveNEVMAddress(db, addr)
+	if batch, ok := db.(*syscoinCacheBatch); ok {
+		addrCopy := addr
+		batch.addPostCommit(func() {
+			hc.NEVMAddressCache.Remove(addrCopy)
+		})
+		return
+	}
+	hc.NEVMAddressCache.Remove(addr)
+}
+
+// GetNEVMAddress retrieves height as bytes directly (ideal for precompile)
+func (hc *HeaderChain) GetNEVMAddress(addr common.Address) []byte {
+	if data, ok := hc.NEVMAddressCache.Get(addr); ok {
+		return data
+	}
+	data := rawdb.GetNEVMAddress(hc.chainDb, addr)
+	if len(data) == 0 {
+		return []byte{}
+	}
+	// SYSCOIN: only writers populate mutable caches. A delayed DB read must
+	// not overwrite a newer committed value (or resurrect a removed value).
+	return data
+}
+
+func (hc *HeaderChain) ReadSYSHash(n uint64) []byte {
+	// Should exist in cache because we store in LRU upon creating block and delete upon disconnecting we should only store latest 50k blocks (limits to querying in opcode)
+	if sysBlockhash, ok := hc.SYSHashCache.Get(n); ok {
+		return sysBlockhash
+	}
+	// sanity in case it doesn't exist in LRU cache
+	sysBlockhash := rawdb.ReadSYSHash(hc.chainDb, n)
+	if len(sysBlockhash) == 0 {
+		return []byte{}
+	}
+	return sysBlockhash
+}
+
+// SYSCOIN
+// BTCCheckpointIndex returns the checkpoint index for a BTC hash (0 if not checkpointed).
+func (hc *HeaderChain) BTCCheckpointIndex(btcHash common.Hash) uint64 {
+	if btcHash == (common.Hash{}) {
+		return 0
+	}
+	if idx, ok := hc.BTCCheckpointIndexCache.Get(btcHash); ok {
+		if idx == 0 {
+			return 0
+		}
+		return idx
+	}
+	idx := rawdb.ReadBTCCheckpointIndexByHash(hc.chainDb, btcHash)
+	if idx == 0 {
+		return 0
+	}
+	return idx
+}
+
+// SYSCOIN
+// ReadBTCCheckpointLastIndex returns the persisted last checkpoint index.
+func (hc *HeaderChain) ReadBTCCheckpointLastIndex() uint64 {
+	return hc.BTCCheckpointLastIndex.Load()
+}
+
+// SYSCOIN
+// ReadBTCCheckpointHashByIndex returns the checkpoint hash for a given index.
+// Returns empty slice if not found.
+func (hc *HeaderChain) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
+	if idx == 0 || idx > hc.BTCCheckpointLastIndex.Load() {
+		return []byte{}
+	}
+	return rawdb.ReadBTCCheckpointHashByIndex(hc.chainDb, idx)
+}
+func (hc *HeaderChain) ReadDataHash(hash common.Hash) []byte {
+	// SYSCOIN: membership is consensus-visible, so the persisted refcount is
+	// authoritative. A positive in-memory cache could outlive pruning or reorgs.
+	return rawdb.ReadDataHash(hc.chainDb, hash)
+}
+
+func (hc *HeaderChain) ReadProofHash(hash common.Hash) []byte {
+	data, err := rawdb.ReadProofHashWithError(hc.chainDb, hash)
+	if err != nil {
+		log.Crit("Failed to read proof refcount", "hash", hash, "err", err)
+	}
+	return data
+}
+
+func (hc *HeaderChain) WriteSYSHash(db ethdb.KeyValueWriter, sysBlockhash string, n uint64) {
+	rawdb.WriteSYSHash(db, sysBlockhash, n)
+	if batch, ok := db.(*syscoinCacheBatch); ok {
+		hashCopy := []byte(sysBlockhash)
+		batch.addPostCommit(func() {
+			hc.SYSHashCache.Add(n, hashCopy)
+		})
+		return
+	}
+	hc.SYSHashCache.Add(n, []byte(sysBlockhash))
+}
+
+// SYSCOIN
+// WriteBTCCheckpoint updates the checkpoint index mappings for a given block number.
+// When btcHash is zero, or when this btcHash was already checkpointed on the canonical chain,
+// it is treated as a noop.
+func (hc *HeaderChain) WriteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64, btcHash common.Hash) error {
+	if btcHash == (common.Hash{}) {
+		return nil
+	}
+	// Under our model, a BTC hash should only ever be checkpointed once. If it appears again
+	// (which should not happen unless it's effectively the same BTC block), do nothing so
+	// the checkpoint index doesn't change for an unchanged anchor.
+	//
+	// Note: writes are performed into a batch, but this guard reads from hc.chainDb.
+	// Consult the in-memory cache first to get read-your-writes semantics within a batch.
+	if batch, ok := db.(*syscoinCacheBatch); ok {
+		if pendingIdx, ok := batch.pendingIndexByHash[btcHash]; ok && pendingIdx != 0 {
+			return nil
+		}
+		existingIdx, err := rawdb.ReadBTCCheckpointIndexWithError(hc.chainDb, btcHash)
+		if err != nil {
+			return fmt.Errorf("read existing BTC checkpoint at block %d: %w", n, err)
+		}
+		if existingIdx != 0 {
+			batch.pendingIndexByHash[btcHash] = existingIdx
+			return nil
+		}
+		idx := batch.pendingLastIndex + 1
+		batch.pendingLastIndex = idx
+		rawdb.WriteBTCCheckpointLastIndex(batch, idx)
+		rawdb.WriteBTCCheckpointHashByIndex(batch, idx, btcHash)
+		rawdb.WriteBTCCheckpointIndexByHash(batch, btcHash, idx)
+		rawdb.WriteBTCCheckpointIndexByBlockNumber(batch, n, idx)
+		hc.btcHistory.publish(batch, n, idx)
+		batch.pendingIndexByHash[btcHash] = idx
+		return nil
+	}
+	if cachedIdx, ok := hc.BTCCheckpointIndexCache.Get(btcHash); ok && cachedIdx != 0 {
+		return nil
+	}
+	existingIdx, err := rawdb.ReadBTCCheckpointIndexWithError(hc.chainDb, btcHash)
+	if err != nil {
+		return fmt.Errorf("read existing BTC checkpoint at block %d: %w", n, err)
+	}
+	if existingIdx != 0 {
+		hc.BTCCheckpointIndexCache.Add(btcHash, existingIdx)
+		return nil
+	}
+	idx := hc.BTCCheckpointLastIndex.Add(1)
+	rawdb.WriteBTCCheckpointLastIndex(db, idx)
+	rawdb.WriteBTCCheckpointHashByIndex(db, idx, btcHash)
+	rawdb.WriteBTCCheckpointIndexByHash(db, btcHash, idx)
+	rawdb.WriteBTCCheckpointIndexByBlockNumber(db, n, idx)
+	hc.btcHistory.publish(db, n, idx)
+	hc.BTCCheckpointIndexCache.Add(btcHash, idx)
+	return nil
+}
+
+// SYSCOIN: return DA index errors to the canonical batch writer.
+func (hc *HeaderChain) WriteDataHashes(db ethdb.KeyValueWriter, n uint64, dataHashes []*common.Hash, proofs ...*common.Hash) error {
+	if err := rawdb.WriteDataHashes(db, hc.chainDb, n, dataHashes, proofs...); err != nil {
+		return fmt.Errorf("write data-hash index at block %d: %w", n, err)
+	}
+	return nil
+}
+func (hc *HeaderChain) DeleteDataHashes(db ethdb.KeyValueWriter, n uint64) {
+	rawdb.DeleteDataHashes(db, hc.chainDb, n)
+}
+
+// SYSCOIN: return recoverable DA rollback errors to canonical-head callers.
+func (hc *HeaderChain) TryDeleteDataHashes(db ethdb.KeyValueWriter, n uint64) error {
+	_, err := rawdb.TryDeleteDataHashes(db, hc.chainDb, n)
+	return err
+}
+func (hc *HeaderChain) DeleteSYSHash(db ethdb.KeyValueWriter, n uint64) {
+	rawdb.DeleteSYSHash(db, n)
+	if batch, ok := db.(*syscoinCacheBatch); ok {
+		batch.addPostCommit(func() {
+			hc.SYSHashCache.Remove(n)
+		})
+		return
+	}
+	hc.SYSHashCache.Remove(n)
+}
+
+// SYSCOIN
+// DeleteBTCCheckpoint removes checkpoint index mappings for a given block number.
+// Required reads must succeed before staging deletes or publishing cache changes.
+func (hc *HeaderChain) DeleteBTCCheckpoint(db ethdb.KeyValueWriter, n uint64) error {
+	idx, err := rawdb.ReadBTCCheckpointIndexByBlockNumberWithError(hc.chainDb, n)
+	if err != nil {
+		return fmt.Errorf("read BTC checkpoint carrier at block %d: %w", n, err)
+	}
+	if idx == 0 {
+		return nil
+	}
+	hashBytes, err := rawdb.ReadBTCCheckpointHashWithError(hc.chainDb, idx)
+	if err != nil {
+		return fmt.Errorf("read BTC checkpoint hash at index %d: %w", idx, err)
+	}
+	btcHash := common.BytesToHash(hashBytes)
+	if btcHash == (common.Hash{}) {
+		return fmt.Errorf("missing or zero BTC checkpoint hash at index %d", idx)
+	}
+	// SYSCOIN: disconnects publish cache changes only after the DB commit,
+	// just like connects; a failed batch must leave the old checkpoint visible.
+	batch, wrapped := db.(*syscoinCacheBatch)
+	// b2i exists only for carrier blocks that wrote checkpoint metadata, so
+	// mapping cleanup below applies only to those blocks.
+	rawdb.DeleteBTCCheckpointIndexByBlockNumber(db, n)
+	hc.btcHistory.publish(db, n, 0)
+	rawdb.DeleteBTCCheckpointHashByIndex(db, idx)
+	// Under our model, a BTC hash is checkpointed at most once, so h2i can be deleted
+	// unconditionally when disconnecting that checkpoint block.
+	rawdb.DeleteBTCCheckpointIndexByHash(db, btcHash)
+	if wrapped {
+		batch.addPostCommit(func() { hc.BTCCheckpointIndexCache.Remove(btcHash) })
+	} else {
+		hc.BTCCheckpointIndexCache.Remove(btcHash)
+	}
+	// Only roll back last-index if we're disconnecting in reverse order.
+	lastIdx := hc.BTCCheckpointLastIndex.Load()
+	if wrapped {
+		lastIdx = batch.pendingLastIndex
+	}
+	if idx == lastIdx {
+		newLastIdx := idx - 1
+		if wrapped {
+			batch.pendingLastIndex = newLastIdx
+		} else {
+			hc.BTCCheckpointLastIndex.Store(newLastIdx)
+		}
+		rawdb.WriteBTCCheckpointLastIndex(db, newLastIdx)
+	} else {
+		log.Warn("DeleteBTCCheckpoint: non-tail disconnect detected",
+			"block", n,
+			"idx", idx,
+			"lastIdx", lastIdx,
+		)
+	}
+	return nil
+}
+
 // CurrentHeader retrieves the current head header of the canonical chain. The
 // header is retrieved from the HeaderChain's internal cache.
 func (hc *HeaderChain) CurrentHeader() *types.Header {
@@ -500,19 +901,27 @@ type (
 
 // SetHead rewinds the local chain to a new head. Everything above the new head
 // will be deleted and the new one set.
-func (hc *HeaderChain) SetHead(head uint64, updateFn UpdateHeadBlocksCallback, delFn DeleteBlockContentCallback) {
-	hc.setHead(head, 0, updateFn, delFn)
+func (hc *HeaderChain) SetHead(head uint64, updateFn UpdateHeadBlocksCallback, delFn DeleteBlockContentCallback) error {
+	return hc.setHead(head, 0, updateFn, delFn)
 }
 
 // SetHeadWithTimestamp rewinds the local chain to a new head timestamp. Everything
 // above the new head will be deleted and the new one set.
-func (hc *HeaderChain) SetHeadWithTimestamp(time uint64, updateFn UpdateHeadBlocksCallback, delFn DeleteBlockContentCallback) {
-	hc.setHead(0, time, updateFn, delFn)
+func (hc *HeaderChain) SetHeadWithTimestamp(time uint64, updateFn UpdateHeadBlocksCallback, delFn DeleteBlockContentCallback) error {
+	return hc.setHead(0, time, updateFn, delFn)
 }
 
 // setHead rewinds the local chain to a new head block or a head timestamp.
 // Everything above the new head will be deleted and the new one set.
-func (hc *HeaderChain) setHead(headBlock uint64, headTime uint64, updateFn UpdateHeadBlocksCallback, delFn DeleteBlockContentCallback) {
+func (hc *HeaderChain) setHead(headBlock uint64, headTime uint64, updateFn UpdateHeadBlocksCallback, delFn DeleteBlockContentCallback) error {
+	// SYSCOIN: only BlockChain's bounded recovery can rewind the execution
+	// metadata. Refuse direct header-only rewinds before callbacks or writes.
+	if hc.config.SyscoinBlock != nil {
+		if (headTime == 0 && hc.CurrentHeader().Number.Uint64() <= headBlock) || (headTime > 0 && hc.CurrentHeader().Time <= headTime) {
+			return nil
+		}
+		return errors.New("Syscoin header rewind requires BlockChain metadata recovery")
+	}
 	// Sanity check that there's no attempt to undo the genesis block. This is
 	// a fairly synthetic case where someone enables a timestamp based fork
 	// below the genesis timestamp. It's nice to not allow that instead of the
@@ -639,6 +1048,10 @@ func (hc *HeaderChain) setHead(headBlock uint64, headTime uint64, updateFn Updat
 	// Clear out any stale content from the caches
 	hc.headerCache.Purge()
 	hc.numberCache.Purge()
+	// SYSCOIN
+	hc.SYSHashCache.Purge()
+	hc.BTCCheckpointIndexCache.Purge()
+	return nil
 }
 
 // SetGenesis sets a new genesis block header for the chain

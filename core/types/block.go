@@ -28,10 +28,18 @@ import (
 	"sync/atomic"
 	"time"
 
+	// SYSCOIN
+	"bytes"
+	"errors"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/rlp"
+
+	// SYSCOIN
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/syscoin/syscoinwire/syscoin/wire"
 )
 
 // A BlockNonce is a 64-bit hash which proves (combined with the
@@ -224,6 +232,8 @@ type Block struct {
 	// inter-peer block relay.
 	ReceivedAt   time.Time
 	ReceivedFrom interface{}
+	// SYSCOIN
+	NevmBlockConnect *NEVMBlockConnect
 }
 
 // "external" block encoding. used for eth protocol, etc.
@@ -232,6 +242,170 @@ type extblock struct {
 	Txs         []*Transaction
 	Uncles      []*Header
 	Withdrawals []*Withdrawal `rlp:"optional"`
+}
+
+// SYSCOIN
+type NEVMBlockDisconnect struct {
+	Sysblockhash string
+	Diff         *wire.NEVMAddressDiff
+}
+
+func (n *NEVMBlockDisconnect) Deserialize(bytesIn []byte) error {
+	var NEVMBlockWire wire.NEVMDisconnectBlockWire
+	r := bytes.NewReader(bytesIn)
+	err := NEVMBlockWire.Deserialize(r)
+	if err != nil {
+		log.Error("NEVMBlockDisconnect: could not deserialize", "err", err)
+		return err
+	}
+
+	// Assign deserialized fields to NEVMDisconnectBlock fields
+	n.Sysblockhash = string(NEVMBlockWire.SYSBlockHash)
+
+	// Deserialize and handle the Diff field
+	n.Diff = &NEVMBlockWire.Diff
+
+	return nil
+}
+
+// NEVMPairPosition binds the live Core request to its expected execution height
+// and previous Syscoin block. It is transient, like the rest of the pairing data.
+type NEVMPairPosition struct {
+	Number        uint64
+	ParentSYSHash common.Hash
+}
+
+func (p *NEVMPairPosition) MatchesParent(hash []byte) bool {
+	if p.Number == 1 {
+		return p.ParentSYSHash == (common.Hash{}) && len(hash) == 0
+	}
+	return p.Number > 1 && p.ParentSYSHash != (common.Hash{}) && bytes.Equal(p.ParentSYSHash[:], hash)
+}
+
+type NEVMBlockConnect struct {
+	Position     *NEVMPairPosition
+	Blockhash    common.Hash
+	Sysblockhash string
+	// BTCPrevHash is the auxpow parent prev-block hash selected by Syscoin chainlocks (from CL receipt).
+	// It is forwarded by syscoind as a trailing 32-byte field in the nevmconnect payload.
+	BTCPrevHash   common.Hash
+	Block         *Block
+	VersionHashes []*common.Hash
+	ProofHashes   []*common.Hash
+	Diff          *wire.NEVMAddressDiff
+	payload       *nevmPayloadContext
+}
+
+func (n *NEVMBlockConnect) HasDiff() bool {
+	return len(n.Diff.AddedMNNEVM) > 0 || len(n.Diff.RemovedMNNEVM) > 0 || len(n.Diff.UpdatedMNNEVM) > 0
+}
+func (n *NEVMBlockDisconnect) HasDiff() bool {
+	return len(n.Diff.AddedMNNEVM) > 0 || len(n.Diff.RemovedMNNEVM) > 0 || len(n.Diff.UpdatedMNNEVM) > 0
+}
+func (n *NEVMBlockConnect) Deserialize(bytesIn []byte) error {
+	n.VersionHashes, n.ProofHashes = nil, nil
+	// A reused receiver must never retain evidence from an earlier request.
+	n.payload = nil
+	n.Position = nil
+	var NEVMBlockWire wire.NEVMBlockWire
+	r := bytes.NewReader(bytesIn)
+	err := NEVMBlockWire.DeserializePoDA(r)
+	if err != nil {
+		log.Error("NEVMBlockConnect: could not deserialize", "err", err)
+		return err
+	}
+
+	if r.Len() != 0 {
+		return errors.New("trailing typed PoDA connect data")
+	}
+
+	// Assign deserialized fields to NEVMBlockConnect fields
+	n.Blockhash = common.BytesToHash(NEVMBlockWire.NEVMBlockHash)
+	n.Sysblockhash = string(NEVMBlockWire.SYSBlockHash)
+	n.BTCPrevHash = common.BytesToHash(NEVMBlockWire.BTCPrevHash)
+	n.payload = &nevmPayloadContext{
+		nevmHash: n.Blockhash, sysHash: common.BytesToHash(NEVMBlockWire.SYSBlockHash),
+		txRoot: common.BytesToHash(NEVMBlockWire.TxRoot), receiptRoot: common.BytesToHash(NEVMBlockWire.ReceiptRoot),
+	}
+
+	if len(NEVMBlockWire.NEVMBlockData) == 0 {
+		return n.rejectPayload(errors.New("empty block data"), NEVMBlockWire.NEVMBlockData)
+	}
+
+	// Decode the raw block inside of NEVM data
+	var block Block
+	err = rlp.DecodeBytes(NEVMBlockWire.NEVMBlockData, &block)
+	if err != nil {
+		log.Error("NEVMBlockConnect: could not decode NEVMBlockData", "err", err)
+		return n.rejectPayload(err, NEVMBlockWire.NEVMBlockData)
+	}
+
+	// Create NEVMBlockConnect object from deserialized block and NEVM wire data
+	n.Block = &block
+
+	// A different header remains a replaceable representation. Only after
+	// matching its committed hash are contradictions in its roots immutable.
+	if n.Blockhash != block.Hash() {
+		return n.rejectPayload(errors.New("blockhash mismatch"), NEVMBlockWire.NEVMBlockData)
+	}
+
+	// Validate that tx root and receipt root is correct based on the block
+	txRootHash := common.BytesToHash(NEVMBlockWire.TxRoot)
+	if txRootHash != block.TxHash() {
+		return &nevmCommittedRootError{err: errors.New("transaction Root mismatch"), block: &block, context: n.payload}
+	}
+
+	receiptRootHash := common.BytesToHash(NEVMBlockWire.ReceiptRoot)
+	if receiptRootHash != block.ReceiptHash() {
+		return &nevmCommittedRootError{err: errors.New("receipt Root mismatch"), block: &block, context: n.payload}
+	}
+
+	// Split first. BytesToHash would silently drop the proof tag.
+	n.VersionHashes = make([]*common.Hash, 0, len(NEVMBlockWire.VersionHashes))
+	for _, data := range NEVMBlockWire.VersionHashes {
+		switch {
+		case len(data) == common.HashLength:
+			hash := common.BytesToHash(data)
+			n.VersionHashes = append(n.VersionHashes, &hash)
+		case len(data) == common.HashLength+1 && data[0] == wire.NativeProofReceipt:
+			hash := common.BytesToHash(data[1:])
+			n.ProofHashes = append(n.ProofHashes, &hash)
+		default:
+			return errors.New("invalid PoDA commitment format")
+		}
+	}
+
+	// Deserialize and handle the Diff field
+	n.Diff = &NEVMBlockWire.Diff
+	n.payload.block = n.Block
+
+	return nil
+}
+
+func (n *NEVMBlockConnect) Serialize(block *Block) ([]byte, error) {
+	var NEVMBlockWire wire.NEVMBlockWire
+	var err error
+
+	// Encode block to RLP
+	NEVMBlockWire.NEVMBlockData, err = rlp.EncodeToBytes(block)
+	if err != nil {
+		return nil, err
+	}
+
+	// Set block hashes
+	NEVMBlockWire.NEVMBlockHash = block.Hash().Bytes()
+	NEVMBlockWire.TxRoot = block.TxHash().Bytes()
+	NEVMBlockWire.ReceiptRoot = block.ReceiptHash().Bytes()
+
+	// Serialize the NEVMBlockWire structure to bytes
+	var buffer bytes.Buffer
+	err = NEVMBlockWire.Serialize(&buffer)
+	if err != nil {
+		log.Error("NEVMBlockConnect: could not serialize", "err", err)
+		return nil, err
+	}
+
+	return buffer.Bytes(), nil
 }
 
 // NewBlock creates a new block. The input data is copied, changes to header and to the

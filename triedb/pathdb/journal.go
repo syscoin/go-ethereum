@@ -178,6 +178,9 @@ func (db *Database) loadLayers() layer {
 	// Load the layers by resolving the journal
 	head, err := db.loadJournal(root)
 	if err == nil {
+		// SYSCOIN: a restored journal is passive until the chain opts in.
+		h := head.rootHash()
+		db.restoredHead = &h
 		return head
 	}
 	// journal is not matched(or missing) with the persistent state, discard
@@ -304,6 +307,14 @@ func (dl *diffLayer) journal(w io.Writer) error {
 	if err := dl.parent.journal(w); err != nil {
 		return err
 	}
+	return dl.journalContent(w) // SYSCOIN: reuse immutable encoding during a flush.
+}
+
+// SYSCOIN BEGIN: Rebase live recovery journals atomically with physical state.
+// journalContent writes only immutable diff data, without following parent
+// pointers. A physical flush may already hold the locks that protect those
+// pointers while rebasing a journal onto its new disk layer.
+func (dl *diffLayer) journalContent(w io.Writer) error {
 	// Everything below was journaled, persist this layer too
 	if err := rlp.Encode(w, dl.root); err != nil {
 		return err
@@ -319,9 +330,63 @@ func (dl *diffLayer) journal(w io.Writer) error {
 	if err := dl.states.encode(w); err != nil {
 		return err
 	}
-	log.Debug("Journaled pathdb diff layer", "root", dl.root, "parent", dl.parent.rootHash(), "id", dl.stateID(), "block", dl.block)
+	log.Debug("Journaled pathdb diff layer", "root", dl.root, "id", dl.stateID(), "block", dl.block)
 	return nil
 }
+
+// liveJournal retains the selected branch's immutable diffs before cap starts
+// changing their parent links. It is only encoded if cap actually flushes the
+// physical base. No trie nodes or recent rollback layers are flattened by it.
+type liveJournal struct {
+	layers []*diffLayer // newest first
+}
+
+func newLiveJournal(head *diffLayer) *liveJournal {
+	journal := new(liveJournal)
+	for diff := head; diff != nil; {
+		journal.layers = append(journal.layers, diff)
+		diff, _ = diff.parentLayer().(*diffLayer)
+	}
+	return journal
+}
+
+// write stages a journal matching the physical state in the same batch. A
+// crash can therefore expose either the old base and journal, or the new
+// pair, never a new base that invalidates a previously acknowledged checkpoint.
+func (j *liveJournal) write(batch ethdb.KeyValueWriter, root common.Hash, id uint64) error {
+	if j == nil {
+		return nil
+	}
+	var base int
+	for base = 0; base < len(j.layers); base++ {
+		if j.layers[base].id == id && j.layers[base].root == root {
+			break
+		}
+	}
+	if base == len(j.layers) {
+		return errors.New("journal flush base is outside selected branch")
+	}
+	journal := new(bytes.Buffer)
+	if err := rlp.Encode(journal, journalVersion); err != nil {
+		return err
+	}
+	if err := rlp.Encode(journal, root); err != nil {
+		return err
+	}
+	// The buffer is fully persisted by this batch. Only newer diffs remain.
+	disk := &diskLayer{root: root, id: id, buffer: newBuffer(0, nil, nil, 0)}
+	if err := disk.journal(journal); err != nil {
+		return err
+	}
+	for i := base - 1; i >= 0; i-- {
+		if err := j.layers[i].journalContent(journal); err != nil {
+			return err
+		}
+	}
+	return rawdb.WriteTrieJournalChecked(batch, journal.Bytes())
+}
+
+// SYSCOIN END: Rebase live recovery journals atomically with physical state.
 
 // Journal commits an entire diff hierarchy to disk into a single journal entry.
 // This is meant to be used during shutdown to persist the layer without
@@ -330,6 +395,54 @@ func (dl *diffLayer) journal(w io.Writer) error {
 //
 // The supplied root must be a valid trie hash value.
 func (db *Database) Journal(root common.Hash) error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	return db.journalLocked(root, true)
+}
+
+// SYSCOIN BEGIN: keep paired checkpoints writable and recoverable.
+// ResumeCheckpoint opts in only after a successful restore. A file journal
+// takes precedence over hot storage on restart, so migrate it before the first
+// physical flush can invalidate it.
+func (db *Database) ResumeCheckpoint() error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	if db.restoredHead == nil || db.tree.checkpoint || db.readOnly || db.waitSync {
+		return nil
+	}
+	if path := db.journalPath(); path != "" {
+		if _, err := os.Stat(path); err == nil {
+			return db.journalLocked(*db.restoredHead, false)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		// A retry after file removal must still finish the directory fence.
+		if err := syncDir(db.config.JournalDirectory); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	db.tree.checkpoint = true
+	return nil
+}
+
+// Checkpoint stages a hot journal. The caller fences its durability together
+// with the matching head markers, after this call succeeds.
+func (db *Database) Checkpoint(root common.Hash) error {
+	db.lock.Lock()
+	defer db.lock.Unlock()
+	return db.journalLocked(root, false)
+}
+
+func (db *Database) journalLocked(root common.Hash, readOnly bool) error {
+	if db.readOnly {
+		return errDatabaseReadOnly
+	}
+	if !readOnly {
+		if err := db.modifyAllowed(); err != nil {
+			return err
+		}
+	}
+	// SYSCOIN END
 	// Retrieve the head layer to journal from.
 	l := db.tree.get(root)
 	if l == nil {
@@ -341,21 +454,17 @@ func (db *Database) Journal(root common.Hash) error {
 	} else { // disk layer only on noop runs (likely) or deep reorgs (unlikely)
 		log.Info("Persisting dirty state", "root", root, "layers", disk.buffer.layers())
 	}
-	// Block until the background flushing is finished and terminate
-	// the potential active state generator.
-	if err := disk.terminate(); err != nil {
+	// SYSCOIN: both modes wait for any older flush, but a live checkpoint
+	// must not terminate the generator used by subsequent blocks.
+	if readOnly {
+		if err := disk.terminate(); err != nil {
+			return err
+		}
+	} else if err := disk.waitFlush(); err != nil {
 		return err
 	}
 	start := time.Now()
 
-	// Run the journaling
-	db.lock.Lock()
-	defer db.lock.Unlock()
-
-	// Short circuit if the database is in read only mode.
-	if db.readOnly {
-		return errDatabaseReadOnly
-	}
 	// Forcibly sync the ancient store before persisting the in-memory layers.
 	// This prevents an edge case where the in-memory layers are persisted
 	// but the ancient store is not properly closed, resulting in recent writes
@@ -371,7 +480,8 @@ func (db *Database) Journal(root common.Hash) error {
 		journal     io.Writer
 		journalPath = db.journalPath()
 	)
-	if journalPath != "" {
+	// SYSCOIN: a file cannot be included in a KV batch with the trie base.
+	if journalPath != "" && readOnly && !db.tree.checkpoint {
 		// Write into a temp file first
 		err := os.MkdirAll(db.config.JournalDirectory, 0755)
 		if err != nil {
@@ -401,7 +511,15 @@ func (db *Database) Journal(root common.Hash) error {
 	}
 	// Secondly write out the state root in disk, ensure all layers
 	// on top are continuous with disk.
-	diskRoot, err := db.hasher(rawdb.ReadAccountTrieNode(db.diskdb, nil))
+	// SYSCOIN: a failed read cannot stand in for the empty root.
+	diskBlob, err := db.diskdb.Get(rawdb.TrieNodeAccountPrefix)
+	if err != nil {
+		if !errors.Is(err, ethdb.ErrKeyNotFound) {
+			return fmt.Errorf("read journal disk root: %w", err)
+		}
+		diskBlob = nil
+	}
+	diskRoot, err := db.hasher(diskBlob)
 	if err != nil {
 		return err
 	}
@@ -417,7 +535,26 @@ func (db *Database) Journal(root common.Hash) error {
 	if file == nil {
 		data := journal.(*bytes.Buffer)
 		size := data.Len()
-		rawdb.WriteTrieJournal(db.diskdb, data.Bytes())
+		// SYSCOIN: never acknowledge a failed journal write. Before retiring an
+		// older file, make its replacement durable and sync the directory.
+		if err := rawdb.WriteTrieJournalChecked(db.diskdb, data.Bytes()); err != nil {
+			return err
+		}
+		if !readOnly && !db.tree.checkpoint && journalPath != "" {
+			if _, err := os.Stat(journalPath); err == nil {
+				if err := ethdb.SyncKeyValue(db.diskdb); err != nil {
+					return err
+				}
+				if err := os.Remove(journalPath); err != nil {
+					return err
+				}
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+			if err := syncDir(db.config.JournalDirectory); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
 		log.Info("Persisted dirty state to disk", "size", common.StorageSize(size), "elapsed", common.PrettyDuration(time.Since(start)))
 	} else {
 		if err := buffered.Flush(); err != nil {
@@ -447,12 +584,18 @@ func (db *Database) Journal(root common.Hash) error {
 		log.Info("Persisted dirty state to file", "path", journalPath, "size", common.StorageSize(size), "elapsed", common.PrettyDuration(time.Since(start)))
 	}
 	// Set the db in read only mode to reject all following mutations
-	db.readOnly = true
+	db.readOnly = readOnly
+	if !readOnly {
+		db.tree.checkpoint = true // SYSCOIN: rebase on future flushes.
+	}
 	return nil
 }
 
 // deleteJournal removes the journal file and the key-value journal.
 func (db *Database) deleteJournal() error {
+	// SYSCOIN: explicit recovery and sync retire the old branch.
+	db.restoredHead = nil
+	db.tree.checkpoint = false
 	rawdb.DeleteTrieJournal(db.diskdb)
 	if path := db.journalPath(); path != "" {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

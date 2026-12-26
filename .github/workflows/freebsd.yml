@@ -25,5 +25,7 @@ jobs:
         run: |
           freebsd-version
           uname -a
+          # SYSCOIN: The package manager's Go release can differ from the CI pin.
+          export GOTOOLCHAIN=go1.27.4
           go version
           go run ./build/ci.go test -p 8

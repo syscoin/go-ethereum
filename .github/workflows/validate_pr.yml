@@ -6,6 +6,8 @@ on:
 
 jobs:
   validate-pr:
+    # SYSCOIN: The upstream title policy can comment on and close pull requests.
+    if: github.repository == 'ethereum/go-ethereum'
     runs-on: ubuntu-latest
     steps:
       - name: Check for Spam PR

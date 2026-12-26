@@ -22,11 +22,17 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/cmd/utils"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/console/prompt"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/eth/downloader"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/internal/debug"
 	"github.com/ethereum/go-ethereum/internal/flags"
 	"github.com/ethereum/go-ethereum/log"
@@ -114,10 +120,18 @@ var (
 		utils.MaxPendingPeersFlag,
 		utils.MinerGasLimitFlag,
 		utils.MinerGasPriceFlag,
+		utils.MinerEtherbaseFlag, // SYSCOIN: recipient for Core's NEVM templates.
 		utils.MinerExtraDataFlag,
 		utils.MinerMaxBlobsFlag,
 		utils.MinerRecommitIntervalFlag,
 		utils.MinerPendingFeeRecipientFlag,
+		// SYSCOIN
+		utils.NEVMPubFlag,
+		utils.StateBootstrapFileFlag,
+		utils.StateBootstrapURLFlag,
+		utils.StateBootstrapSHA256Flag,
+		utils.StateBootstrapDisableFlag,
+		utils.StateBootstrapForceFlag,
 		utils.NATFlag,
 		utils.NoDiscoverFlag,
 		utils.DiscoveryV4Flag,
@@ -235,6 +249,8 @@ func init() {
 		utils.ShowDeprecated,
 		// See snapshot.go
 		snapshotCommand,
+		// SYSCOIN See state_bootstrap_cmd.go
+		stateBootstrapCommand,
 	}
 	if logTestCommand != nil {
 		app.Commands = append(app.Commands, logTestCommand)
@@ -278,6 +294,11 @@ func main() {
 func prepare(ctx *cli.Context) {
 	// If we're running a known preset, log it for convenience.
 	switch {
+	// SYSCOIN
+	case ctx.Bool(utils.SyscoinFlag.Name):
+		log.Info("Starting Geth on Syscoin mainnet...")
+	case ctx.Bool(utils.TanenbaumFlag.Name):
+		log.Info("Starting Geth on Tanenbaum testnet...")
 	case ctx.Bool(utils.SepoliaFlag.Name):
 		log.Info("Starting Geth on Sepolia testnet...")
 
@@ -285,7 +306,8 @@ func prepare(ctx *cli.Context) {
 		log.Info("Starting Geth on Hoodi testnet...")
 
 	case !ctx.IsSet(utils.NetworkIdFlag.Name):
-		log.Info("Starting Geth on Ethereum mainnet...")
+		// SYSCOIN
+		log.Info("Starting Geth on Syscoin mainnet...")
 	}
 }
 
@@ -298,12 +320,12 @@ func geth(ctx *cli.Context) error {
 	}
 
 	prepare(ctx)
-	stack := makeFullNode(ctx)
+	stack, backend := makeFullNode(ctx)
 	defer stack.Close()
 
 	startNode(ctx, stack, false)
 	stack.Wait()
-	return nil
+	return backend.NEVMTerminalError() // SYSCOIN: propagate deferred peer startup and final flush failures.
 }
 
 // startNode boots up the system node and all registered protocols, after which
@@ -352,4 +374,53 @@ func startNode(ctx *cli.Context, stack *node.Node, isConsole bool) {
 			}
 		}
 	}()
+}
+
+// SYSCOIN: Subscribe before services can expose the NEVM listener. Core may
+// report completion once while the executed head is still stale, or the head
+// may become fresh before the completion event arrives.
+func exitWhenNEVMSynced(stack *node.Node, chain *core.BlockChain, subscribe func(chan<- downloader.SyncEvent) event.Subscription) {
+	updates := make(chan downloader.SyncEvent, 1)
+	syncSub := subscribe(updates)
+	if syncSub == nil {
+		return
+	}
+	heads := make(chan core.ChainHeadEvent, 1)
+	headSub := chain.SubscribeChainHeadEvent(heads)
+	go func() {
+		head := waitForFreshSyncedHead(chain, updates, heads, syncSub, headSub)
+		syncSub.Unsubscribe()
+		headSub.Unsubscribe()
+		if head != nil {
+			log.Info("Synchronisation completed", "latestnum", head.Number, "latesthash", head.Hash(),
+				"age", common.PrettyAge(time.Unix(int64(head.Time), 0)))
+			stack.Close()
+		}
+	}()
+}
+
+func waitForFreshSyncedHead(chain *core.BlockChain, updates <-chan downloader.SyncEvent, heads <-chan core.ChainHeadEvent, syncSub, headSub event.Subscription) *types.Header {
+	completed := false
+	for {
+		select {
+		case <-syncSub.Err():
+			return nil
+		case <-headSub.Err():
+			return nil
+		case update := <-updates:
+			if update.Type != downloader.SyncCompleted {
+				continue
+			}
+			completed = true
+		case <-heads:
+			if !completed {
+				continue
+			}
+		}
+		// A queued event may predate a reorg. Read the executed head again.
+		head := chain.CurrentBlock()
+		if head != nil && time.Since(time.Unix(int64(head.Time), 0)) < 10*time.Minute {
+			return head
+		}
+	}
 }

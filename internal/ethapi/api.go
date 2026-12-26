@@ -23,6 +23,7 @@ import (
 	"fmt"
 	gomath "math"
 	"math/big"
+	"slices" // SYSCOIN
 	"strings"
 	"time"
 
@@ -47,6 +48,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/ethereum/go-ethereum/rpc"
+	"golang.org/x/sync/semaphore"
 )
 
 // estimateGasErrorRatio is the amount of overestimation eth_estimateGas is
@@ -81,9 +83,29 @@ func (api *EthereumAPI) GasPrice(ctx context.Context) (*hexutil.Big, error) {
 		return nil, err
 	}
 	if head := api.b.CurrentHeader(); head.BaseFee != nil {
-		tipcap.Add(tipcap, head.BaseFee)
+		tipcap = legacyGasPriceWithSyscoinFloorHeadroom(api.b.ChainConfig(), head, tipcap, api.b.MinerGasTipFloor())
 	}
 	return (*hexutil.Big)(tipcap), err
+}
+
+func legacyGasPriceWithSyscoinFloorHeadroom(config *params.ChainConfig, head *types.Header, tipcap, minTip *big.Int) *big.Int {
+	baseFee := head.BaseFee
+	if config.IsSyscoin(head.Number) && tipcap.Cmp(minTip) == 0 && baseFee.Cmp(minTip) < 0 {
+		// SYSCOIN: legacy eth_gasPrice callers such as Foundry --legacy need
+		// low-base-fee headroom. Treat the miner tip floor as the base-fee floor
+		// for this suggestion, so large same-price batches do not flip below the
+		// miner floor as base fee walks up from tiny testnet values.
+		baseFee = syscoinNextBaseFeeFromFloor(config, minTip)
+	}
+	return new(big.Int).Add(tipcap, baseFee)
+}
+
+func syscoinNextBaseFeeFromFloor(config *params.ChainConfig, floor *big.Int) *big.Int {
+	change := new(big.Int).Div(floor, new(big.Int).SetUint64(config.BaseFeeChangeDenominator()))
+	if change.Cmp(common.Big1) < 0 {
+		change = common.Big1
+	}
+	return new(big.Int).Add(floor, change)
 }
 
 // MaxPriorityFeePerGas returns a suggestion for a gas tip cap for dynamic fee transactions.
@@ -265,6 +287,9 @@ func (api *TxPoolAPI) Inspect() map[string]map[string]map[string]string {
 
 	// Define a formatter to flatten a transaction into a string
 	format := func(tx *types.Transaction) string {
+		if tx.Type() == types.FrameTxType { // SYSCOIN: a Frame has no top-level destination.
+			return fmt.Sprintf("Frame: %v wei + up to %v wei fee", tx.Value(), frameMaxFee(tx))
+		}
 		if to := tx.To(); to != nil {
 			return fmt.Sprintf("%s: %v wei + %v gas × %v wei", tx.To().Hex(), tx.Value(), tx.Gas(), tx.GasPrice())
 		}
@@ -704,6 +729,13 @@ func (api *BlockChainAPI) GetBlockReceipts(ctx context.Context, blockNrOrHash rp
 // ChainContextBackend provides methods required to implement ChainContext.
 type ChainContextBackend interface {
 	Engine() consensus.Engine
+	// SYSCOIN
+	ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error)
+	BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error)
+	ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error)
+	ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error)
+	ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error)
+	GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error)
 	HeaderByNumber(context.Context, rpc.BlockNumber) (*types.Header, error)
 	HeaderByHash(context.Context, common.Hash) (*types.Header, error)
 	CurrentHeader() *types.Header
@@ -713,49 +745,250 @@ type ChainContextBackend interface {
 // ChainContext is an implementation of core.ChainContext. It's main use-case
 // is instantiating a vm.BlockContext without having access to the BlockChain object.
 type ChainContext struct {
-	b   ChainContextBackend
-	ctx context.Context
+	pairedParent bool
+	pairedHeader *types.Header // SYSCOIN: execution overrides must not change the selected Core pairing.
+	history      *addressHistory
+	b            ChainContextBackend
+	ctx          context.Context
+	err          error
+}
+
+// SYSCOIN: One metadata fence covers estimation, simulation or a block's parallel traces.
+// Share storage errors, but keep a canceled trace from failing the block feeder.
+type addressHistory struct {
+	gate    *semaphore.Weighted
+	height  uint64
+	block   common.Hash
+	changes map[common.Address][]byte
+	err     error
 }
 
 // NewChainContext creates a new ChainContext object.
 func NewChainContext(ctx context.Context, backend ChainContextBackend) *ChainContext {
-	return &ChainContext{ctx: ctx, b: backend}
+	return &ChainContext{ctx: ctx, b: backend, history: &addressHistory{gate: semaphore.NewWeighted(1)}}
 }
 
-func (context *ChainContext) Engine() consensus.Engine {
-	return context.b.Engine()
+func (c *ChainContext) Engine() consensus.Engine {
+	return c.b.Engine()
 }
 
-func (context *ChainContext) GetHeader(hash common.Hash, number uint64) *types.Header {
+func (c *ChainContext) fail(err error) {
+	if c.err == nil && err != nil {
+		c.err = fmt.Errorf("RPC execution metadata read: %w", err)
+	}
+}
+
+func (c *ChainContext) Error() error { return c.err }
+
+func (c *ChainContext) GetHeader(hash common.Hash, number uint64) *types.Header {
 	// This method is called to get the hash for a block number when executing the BLOCKHASH
 	// opcode. Hence no need to search for non-canonical blocks.
-	header, err := context.b.HeaderByNumber(context.ctx, rpc.BlockNumber(number))
-	if err != nil || header.Hash() != hash {
+	header, err := c.b.HeaderByNumber(c.ctx, rpc.BlockNumber(number))
+	c.fail(err)
+	if err != nil || header == nil || header.Hash() != hash {
 		return nil
 	}
 	return header
 }
 
-func (context *ChainContext) Config() *params.ChainConfig {
-	return context.b.ChainConfig()
+// SYSCOIN
+func (c *ChainContext) ReadSYSHash(n uint64) []byte {
+	sysBlockHash, err := c.b.ReadSYSHash(c.ctx, rpc.BlockNumber(n))
+	c.fail(err)
+	if err != nil {
+		return nil
+	}
+	return sysBlockHash
+}
+func (c *ChainContext) BTCCheckpointIndex(hash common.Hash) uint64 {
+	idx, err := c.b.BTCCheckpointIndex(c.ctx, hash)
+	c.fail(err)
+	if err != nil {
+		return 0
+	}
+	return idx
 }
 
-func (context *ChainContext) CurrentHeader() *types.Header {
-	return context.b.CurrentHeader()
+// SYSCOIN: calls see the selected pairing, replay sees its parent.
+func (c *ChainContext) ReadBTCCheckpointLastIndexAt(header *types.Header) uint64 {
+	reader, ok := c.b.(interface {
+		ReadBTCCheckpointLastIndexAt(context.Context, uint64, common.Hash) (uint64, error)
+	})
+	if !ok {
+		return c.ReadBTCCheckpointLastIndex()
+	}
+	number, block := c.pairedBlock(header)
+	index, err := reader.ReadBTCCheckpointLastIndexAt(c.ctx, number, block)
+	if err != nil {
+		c.fail(err)
+		return 0
+	}
+	return index
 }
 
-func (context *ChainContext) GetHeaderByNumber(number uint64) *types.Header {
-	header, _ := context.b.HeaderByNumber(context.ctx, rpc.BlockNumber(number))
+func (c *ChainContext) ReadBTCCheckpointLastIndex() uint64 {
+	idx, err := c.b.ReadBTCCheckpointLastIndex(c.ctx)
+	c.fail(err)
+	if err != nil {
+		return 0
+	}
+	return idx
+}
+func (c *ChainContext) ReadBTCCheckpointHashByIndex(idx uint64) []byte {
+	hashBytes, err := c.b.ReadBTCCheckpointHashByIndex(c.ctx, idx)
+	c.fail(err)
+	if err != nil {
+		return nil
+	}
+	return hashBytes
+}
+
+func (c *ChainContext) CurrentHeader() *types.Header {
+	return c.b.CurrentHeader()
+}
+
+func (c *ChainContext) GetHeaderByNumber(number uint64) *types.Header {
+	header, _ := c.b.HeaderByNumber(c.ctx, rpc.BlockNumber(number))
 	return header
 }
 
-func (context *ChainContext) GetHeaderByHash(hash common.Hash) *types.Header {
-	header, _ := context.b.HeaderByHash(context.ctx, hash)
+func (c *ChainContext) GetHeaderByHash(hash common.Hash) *types.Header {
+	header, _ := c.b.HeaderByHash(c.ctx, hash)
 	return header
 }
 
-func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
-	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
+// SYSCOIN
+// Calls observe the selected block after its Core pairing. Replayed transactions
+// and pending templates execute before the incoming pair has been published.
+func NewReplayChainContext(ctx context.Context, b ChainContextBackend) *ChainContext {
+	c := NewChainContext(ctx, b)
+	c.pairedParent = true
+	return c
+}
+
+// ForkForTrace keeps execution errors private while sharing the immutable
+// registry view between workers tracing the same block.
+func (c *ChainContext) ForkForTrace() *ChainContext {
+	return &ChainContext{ctx: c.ctx, b: c.b, pairedParent: c.pairedParent, history: c.history}
+}
+
+// BindTraceContext limits metadata reads to one traced transaction. The next
+// transaction on a serial tracer must regain the original request context.
+func (c *ChainContext) BindTraceContext(ctx context.Context) func() {
+	previous := c.ctx
+	c.ctx = ctx
+	return func() { c.ctx = previous }
+}
+
+func callChainContext(ctx context.Context, b ChainContextBackend, selector rpc.BlockNumberOrHash) *ChainContext {
+	if n, ok := selector.Number(); ok && n == rpc.PendingBlockNumber {
+		return NewReplayChainContext(ctx, b)
+	}
+	return NewChainContext(ctx, b)
+}
+
+func (c *ChainContext) pairedBlock(header *types.Header) (uint64, common.Hash) {
+	if c.pairedHeader != nil {
+		header = c.pairedHeader
+	}
+	if c.pairedParent && header.Number.Sign() != 0 {
+		return header.Number.Uint64() - 1, header.ParentHash
+	}
+	return header.Number.Uint64(), header.Hash()
+}
+
+func (c *ChainContext) NEVMAddressChanges(header *types.Header) map[common.Address][]byte {
+	reader, ok := c.b.(interface {
+		NEVMAddressChanges(context.Context, uint64, common.Hash) (map[common.Address][]byte, error)
+	})
+	if !ok {
+		c.fail(errors.New("NEVM address history unavailable"))
+		return nil
+	}
+	number, block := c.pairedBlock(header)
+	view := c.history
+	if err := view.gate.Acquire(c.ctx, 1); err != nil {
+		c.fail(err)
+		return nil
+	}
+	defer view.gate.Release(1)
+	if block == (common.Hash{}) || view.block != block || view.height != number {
+		changes, err := reader.NEVMAddressChanges(c.ctx, number, block)
+		if err != nil && errors.Is(err, c.ctx.Err()) {
+			c.fail(err)
+			return nil
+		}
+		view.height, view.block = number, block
+		view.changes, view.err = changes, err
+	}
+	if view.err != nil {
+		c.fail(view.err)
+		return nil
+	}
+	return view.changes
+}
+
+func (c *ChainContext) ReadDataHashAt(header *types.Header, hash common.Hash) []byte {
+	reader, ok := c.b.(interface {
+		ReadDataHashAt(context.Context, uint64, common.Hash, common.Hash) ([]byte, error)
+	})
+	if !ok {
+		return c.ReadDataHash(hash)
+	}
+	number, block := c.pairedBlock(header)
+	data, err := reader.ReadDataHashAt(c.ctx, number, block, hash)
+	c.fail(err)
+	return data
+}
+
+func (c *ChainContext) ReadProofHashAt(header *types.Header, hash common.Hash) []byte {
+	reader, ok := c.b.(interface {
+		ReadProofHashAt(context.Context, uint64, common.Hash, common.Hash) ([]byte, error)
+	})
+	if !ok {
+		c.fail(errors.New("proof index unavailable"))
+		return nil
+	}
+	number, block := c.pairedBlock(header)
+	data, err := reader.ReadProofHashAt(c.ctx, number, block, hash)
+	c.fail(err)
+	return data
+}
+
+func (c *ChainContext) ReadDataHash(hash common.Hash) []byte {
+	dataHash, err := c.b.ReadDataHash(c.ctx, hash)
+	c.fail(err)
+	if err != nil {
+		return nil
+	}
+	return dataHash
+}
+func (c *ChainContext) GetNEVMAddress(address common.Address) []byte {
+	collateralHeight, err := c.b.GetNEVMAddress(c.ctx, address)
+	c.fail(err)
+	if err != nil {
+		return nil
+	}
+	return collateralHeight
+}
+
+func (c *ChainContext) Config() *params.ChainConfig {
+	return c.b.ChainConfig()
+}
+
+func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
+	// Include historical metadata reads in the call timeout.
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	// Make sure the context is cancelled when the call has completed
+	// this makes sure resources are cleaned up.
+	defer cancel()
+	chainContext := callChainContext(ctx, b, blockNrOrHash)
+	blockCtx := core.NewEVMBlockContext(header, chainContext, nil)
 	if blockOverrides != nil {
 		if err := blockOverrides.Apply(&blockCtx); err != nil {
 			return nil, err
@@ -771,23 +1004,15 @@ func doCall(ctx context.Context, b Backend, args TransactionArgs, state *state.S
 		return nil, err
 	}
 
-	// Setup context so it may be cancelled the call has completed
-	// or, in case of unmetered gas, setup a context with a timeout.
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-	} else {
-		ctx, cancel = context.WithCancel(ctx)
-	}
-	// Make sure the context is cancelled when the call has completed
-	// this makes sure resources are cleaned up.
-	defer cancel()
-
 	gp := core.NewGasPool(globalGasCap)
 	if globalGasCap == 0 {
 		gp = core.NewGasPool(gomath.MaxUint64)
 	}
-	return applyMessage(ctx, b, args, state, header, timeout, gp, &blockCtx, &vm.Config{NoBaseFee: true}, precompiles)
+	result, err := applyMessage(ctx, b, args, state, header, timeout, gp, &blockCtx, &vm.Config{NoBaseFee: true}, precompiles)
+	if readErr := chainContext.Error(); readErr != nil {
+		return nil, readErr
+	}
+	return result, err
 }
 
 func applyMessage(ctx context.Context, b Backend, args TransactionArgs, state *state.StateDB, header *types.Header, timeout time.Duration, gp *core.GasPool, blockContext *vm.BlockContext, vmConfig *vm.Config, precompiles vm.PrecompiledContracts) (*core.ExecutionResult, error) {
@@ -841,14 +1066,21 @@ func applyMessageWithEVM(ctx context.Context, evm *vm.EVM, msg *core.Message, ti
 	return result, nil
 }
 
-func DoCall(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (*core.ExecutionResult, error) {
+func DoCall(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, timeout time.Duration, globalGasCap uint64) (result *core.ExecutionResult, err error) {
+	// SYSCOIN: validate the complete header/state selection and execution window.
+	checkMetadata := BeginSyscoinMetadataRead(b)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	defer func(start time.Time) { log.Debug("Executing EVM call finished", "runtime", time.Since(start)) }(time.Now())
 
 	state, header, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
 	if state == nil || err != nil {
 		return nil, err
 	}
-	return doCall(ctx, b, args, state, header, overrides, blockOverrides, timeout, globalGasCap)
+	return doCall(ctx, b, args, state, header, blockNrOrHash, overrides, blockOverrides, timeout, globalGasCap)
 }
 
 // Call executes the given transaction on the state for the given block number.
@@ -882,7 +1114,14 @@ func (api *BlockChainAPI) Call(ctx context.Context, args TransactionArgs, blockN
 //
 // Note, this function doesn't make any changes in the state/blockchain and is
 // useful to execute and retrieve values.
-func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrOrHash *rpc.BlockNumberOrHash) ([]*simBlockResult, error) {
+func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrOrHash *rpc.BlockNumberOrHash) (result []*simBlockResult, err error) {
+	// SYSCOIN: all simulated blocks must observe one metadata generation.
+	checkMetadata := BeginSyscoinMetadataRead(api.b)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	if len(opts.BlockStateCalls) == 0 {
 		return nil, &invalidParamsError{message: "empty input"}
 	} else if len(opts.BlockStateCalls) > maxSimulateBlocks {
@@ -907,6 +1146,7 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 		return nil, err
 	}
 	sim := &simulator{
+		selector:       *blockNrOrHash, // SYSCOIN: pending templates execute before the next pairing.
 		b:              api.b,
 		state:          state,
 		base:           base,
@@ -923,13 +1163,22 @@ func (api *BlockChainAPI) SimulateV1(ctx context.Context, opts simOpts, blockNrO
 // successfully at block `blockNrOrHash`. It returns error if the transaction would revert, or if
 // there are unexpected failures. The gas limit is capped by both `args.Gas` (if non-nil &
 // non-zero) and `gasCap` (if non-zero).
-func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, gasCap uint64) (hexutil.Uint64, error) {
+func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNrOrHash rpc.BlockNumberOrHash, overrides *override.StateOverride, blockOverrides *override.BlockOverrides, gasCap uint64) (result hexutil.Uint64, err error) {
+	// SYSCOIN: gas estimation may execute repeatedly; validate the whole search.
+	checkMetadata := BeginSyscoinMetadataRead(b)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = 0, changed
+		}
+	}()
 	// Retrieve the base state and mutate it with any overrides
 	state, header, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
 	if state == nil || err != nil {
 		return 0, err
 	}
-	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
+	chainContext := callChainContext(ctx, b, blockNrOrHash)
+	chainContext.pairedHeader = header
+	blockCtx := core.NewEVMBlockContext(header, chainContext, nil)
 	if blockOverrides != nil {
 		if err := blockOverrides.Apply(&blockCtx); err != nil {
 			return 0, err
@@ -948,7 +1197,7 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 	}
 	opts := &gasestimator.Options{
 		Config:      b.ChainConfig(),
-		Chain:       NewChainContext(ctx, b),
+		Chain:       chainContext,
 		Header:      header,
 		State:       state,
 		BlobBaseFee: blobBaseFee,
@@ -966,6 +1215,9 @@ func DoEstimateGas(ctx context.Context, b Backend, args TransactionArgs, blockNr
 
 	// Run the gas estimation and wrap any revertals into a custom return
 	estimate, revert, err := gasestimator.Estimate(ctx, call, opts, gasCap)
+	if readErr := chainContext.Error(); readErr != nil {
+		return 0, readErr
+	}
 	if err != nil {
 		if errors.Is(err, vm.ErrExecutionReverted) {
 			return 0, newRevertError(revert)
@@ -1050,12 +1302,20 @@ func RPCMarshalBlock(block *types.Block, inclTx bool, fullTx bool, config *param
 		formatTx := func(idx int, tx *types.Transaction) interface{} {
 			return tx.Hash()
 		}
+		txs := block.Transactions()
 		if fullTx {
+			// SYSCOIN: a Frame proof needs every transaction trie leaf, including
+			// ordinary siblings. Avoid per-transaction RPCs and keep the existing
+			// response size for blocks without Frames.
+			withRaw := slices.ContainsFunc(txs, func(tx *types.Transaction) bool { return tx.Type() == types.FrameTxType })
 			formatTx = func(idx int, tx *types.Transaction) interface{} {
-				return newRPCTransactionFromBlockIndex(block, uint64(idx), config)
+				out := newRPCTransactionFromBlockIndex(block, uint64(idx), config)
+				if withRaw && tx.Type() != types.FrameTxType {
+					out.Raw, _ = tx.WithoutBlobTxSidecar().MarshalBinary()
+				}
+				return out
 			}
 		}
-		txs := block.Transactions()
 		transactions := make([]interface{}, len(txs))
 		for i, tx := range txs {
 			transactions[i] = formatTx(i, tx)
@@ -1076,6 +1336,12 @@ func RPCMarshalBlock(block *types.Block, inclTx bool, fullTx bool, config *param
 
 // RPCTransaction represents a transaction that will serialize to the RPC representation of a transaction
 type RPCTransaction struct {
+	// SYSCOIN: proof bytes and the multi-call Frame projection.
+	Raw                 hexutil.Bytes                `json:"raw,omitempty"`
+	FrameProfile        string                       `json:"frameProfile,omitempty"`
+	Sender              *common.Address              `json:"sender,omitempty"`
+	MaxTotalFee         *hexutil.Big                 `json:"maxTotalFee,omitempty"`
+	Frames              []types.Frame                `json:"frames,omitempty"`
 	BlockHash           *common.Hash                 `json:"blockHash"`
 	BlockNumber         *hexutil.Big                 `json:"blockNumber"`
 	BlockTimestamp      *hexutil.Uint64              `json:"blockTimestamp"`
@@ -1178,6 +1444,22 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 		}
 		result.MaxFeePerBlobGas = (*hexutil.Big)(tx.BlobGasFeeCap())
 		result.BlobVersionedHashes = tx.BlobHashes()
+
+	case types.FrameTxType: // SYSCOIN
+		envelope := tx.FrameTx()
+		result.Raw, _ = tx.MarshalBinary()
+		result.FrameProfile = nevmFrameProfile
+		result.From, result.Sender = envelope.Sender, &envelope.Sender
+		result.ChainID = (*hexutil.Big)(envelope.ChainID)
+		result.MaxTotalFee = (*hexutil.Big)(envelope.MaxFee)
+		result.GasFeeCap = (*hexutil.Big)(tx.GasFeeCap())
+		result.GasTipCap = (*hexutil.Big)(envelope.Tip)
+		result.Frames = envelope.Frames
+		if baseFee != nil && blockHash != (common.Hash{}) {
+			result.GasPrice = (*hexutil.Big)(effectiveGasPrice(tx, baseFee))
+		} else {
+			result.GasPrice = result.GasFeeCap
+		}
 
 	case types.SetCodeTxType:
 		al := tx.AccessList()
@@ -1356,6 +1638,13 @@ func (api *BlockChainAPI) Config(ctx context.Context) (*configResponse, error) {
 // If the accesslist creation fails an error is returned.
 // If the transaction itself fails, an vmErr is returned.
 func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrHash, args TransactionArgs, stateOverrides *override.StateOverride) (acl types.AccessList, gasUsed uint64, vmErr error, err error) {
+	// SYSCOIN: include state selection and every access-list execution iteration.
+	checkMetadata := BeginSyscoinMetadataRead(b)
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			acl, gasUsed, vmErr, err = nil, 0, nil, changed
+		}
+	}()
 	// Retrieve the execution context
 	db, header, err := b.StateAndHeaderByNumberOrHash(ctx, blockNrOrHash)
 	if db == nil || err != nil {
@@ -1381,7 +1670,8 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		nonce := hexutil.Uint64(db.GetNonce(args.from()))
 		args.Nonce = &nonce
 	}
-	blockCtx := core.NewEVMBlockContext(header, NewChainContext(ctx, b), nil)
+	chainContext := callChainContext(ctx, b, blockNrOrHash)
+	blockCtx := core.NewEVMBlockContext(header, chainContext, nil)
 	if err = args.CallDefaults(b.RPCGasCap(), blockCtx.BaseFee, b.ChainConfig().ChainID); err != nil {
 		return nil, 0, nil, err
 	}
@@ -1435,7 +1725,7 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		// Apply the transaction with the access list tracer
 		tracer := logger.NewAccessListTracer(accessList, addressesToExclude)
 		config := vm.Config{Tracer: tracer.Hooks(), NoBaseFee: true}
-		evm := b.GetEVM(ctx, statedb, header, &config, nil)
+		evm := b.GetEVM(ctx, statedb, header, &config, &blockCtx)
 
 		// Lower the basefee to 0 to avoid breaking EVM
 		// invariants (basefee < feecap).
@@ -1447,6 +1737,12 @@ func AccessList(ctx context.Context, b Backend, blockNrOrHash rpc.BlockNumberOrH
 		}
 		res, err := core.ApplyMessage(evm, msg, nil)
 		evm.Release()
+		if readErr := chainContext.Error(); readErr != nil {
+			return nil, 0, nil, readErr
+		}
+		if stateErr := statedb.Error(); stateErr != nil {
+			return nil, 0, nil, stateErr
+		}
 		if err != nil {
 			return nil, 0, nil, fmt.Errorf("failed to apply transaction: %v err: %v", args.ToTransaction(types.LegacyTxType).Hash(), err)
 		}
@@ -1637,6 +1933,16 @@ func MarshalReceipt(receipt *types.Receipt, blockHash common.Hash, blockNumber u
 		fields["logs"] = []*types.Log{}
 	}
 
+	// SYSCOIN: keep the actual payer and the per-frame log bindings visible.
+	if tx.Type() == types.FrameTxType {
+		fields["payer"] = receipt.Payer
+		fields["frameReceipts"] = receipt.FrameReceipts
+		if receipt.FrameFeePaid != nil {
+			fields["frameFeePaid"] = (*hexutil.Big)(receipt.FrameFeePaid)
+			fields["frameFeeAsset"] = map[string]string{"kind": nevmFrameFeeKind}
+		}
+	}
+
 	if tx.Type() == types.BlobTxType {
 		fields["blobGasUsed"] = hexutil.Uint64(receipt.BlobGasUsed)
 		fields["blobGasPrice"] = (*hexutil.Big)(receipt.BlobGasPrice)
@@ -1666,7 +1972,11 @@ func (api *TransactionAPI) sign(addr common.Address, tx *types.Transaction) (*ty
 func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction) (common.Hash, error) {
 	// If the transaction fee cap is already specified, ensure the
 	// fee of the given transaction is _reasonable_.
-	if err := checkTxFee(tx.GasPrice(), tx.Gas(), b.RPCTxFeeCap()); err != nil {
+	if tx.Type() == types.FrameTxType { // SYSCOIN: the signed fee limit need not divide evenly by gas.
+		if err := checkFrameFee(tx, b.RPCTxFeeCap()); err != nil {
+			return common.Hash{}, err
+		}
+	} else if err := checkTxFee(tx.GasPrice(), tx.Gas(), b.RPCTxFeeCap()); err != nil {
 		return common.Hash{}, err
 	}
 	if !b.UnprotectedAllowed() && !tx.Protected() {
@@ -1684,7 +1994,9 @@ func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction) (c
 		return common.Hash{}, err
 	}
 
-	if tx.To() == nil {
+	if tx.Type() == types.FrameTxType { // SYSCOIN
+		log.Info("Submitted Frame transaction", "hash", tx.Hash().Hex(), "from", from, "nonce", tx.Nonce(), "value", tx.Value(), "maxTotalFee", frameMaxFee(tx))
+	} else if tx.To() == nil {
 		addr := crypto.CreateAddress(from, tx.Nonce())
 		log.Info("Submitted contract creation", "hash", tx.Hash().Hex(), "from", from, "nonce", tx.Nonce(), "contract", addr.Hex(), "value", tx.Value())
 	} else {
@@ -2015,6 +2327,9 @@ func (api *TransactionAPI) Resend(ctx context.Context, sendArgs TransactionArgs,
 		return common.Hash{}, err
 	}
 	for _, p := range pending {
+		if p.Type() == types.FrameTxType { // SYSCOIN: an ECDSA resend cannot authorize a Frame envelope.
+			continue
+		}
 		wantSigHash := api.signer.Hash(matchTx)
 		pFrom, err := types.Sender(api.signer, p)
 		if err == nil && pFrom == sendArgs.from() && api.signer.Hash(p) == wantSigHash {

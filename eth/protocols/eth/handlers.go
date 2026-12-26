@@ -32,6 +32,8 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 )
 
+// SYSCOIN: bound repeated diagnostics for the same peer.
+
 func handleGetBlockHeaders(backend Backend, msg Decoder, peer *Peer) error {
 	// Decode the complex header query
 	var query GetBlockHeadersPacket
@@ -113,7 +115,9 @@ func serviceNonContiguousBlockHeaderQuery(chain *core.BlockChain, query *GetBloc
 				next    = current + query.Skip + 1
 			)
 			if next <= current {
-				peer.Log().Warn("GetBlockHeaders skip overflow attack", "current", current, "skip", query.Skip, "next", next)
+				peer.skipWarning.Do(func() {
+					peer.Log().Warn("GetBlockHeaders skip overflow", "current", current, "skip", query.Skip, "next", next)
+				})
 				unknown = true
 			} else {
 				if header := chain.GetHeaderByNumber(next); header != nil {

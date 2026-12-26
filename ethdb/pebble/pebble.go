@@ -56,6 +56,9 @@ const (
 	degradationWarnInterval = time.Minute
 )
 
+// SYSCOIN: preserve backend errors.Is matching while classifying atomic misses.
+var errKeyNotFound = fmt.Errorf("%w: %w", ethdb.ErrKeyNotFound, pebble.ErrNotFound)
+
 // Database is a persistent key-value store based on the pebble v2 storage engine.
 // Apart from basic data storage functionality it also supports batch writes and
 // iterating over the keyspace in binary-alphabetical order.
@@ -193,8 +196,10 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 	if handles < minHandles {
 		handles = minHandles
 	}
+	// SYSCOIN: The 2048 MiB default exceeds signed 32-bit range in bytes.
+	cacheBytes := int64(cache) * 1024 * 1024
 	logger := log.New("database", file)
-	logger.Info("Allocated cache and file handles", "cache", common.StorageSize(cache*1024*1024), "handles", handles, "version", "v2")
+	logger.Info("Allocated cache and file handles", "cache", common.StorageSize(cacheBytes), "handles", handles, "version", "v2")
 
 	// The max memtable size is limited by the uint32 offsets stored in
 	// internal/arenaskl.node, DeferredBatchOp, and flushableBatchEntry.
@@ -206,7 +211,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 	// length limit for slices is naturally MaxInt on 32-bit platforms).
 	//
 	// Taken from https://github.com/cockroachdb/pebble/blob/master/internal/constants/constants.go
-	maxMemTableSize := (1<<31)<<(^uint(0)>>63) - 1
+	maxMemTableSize := (int64(1)<<31)<<(^uint(0)>>63) - 1
 
 	// Four memory tables are configured, each with a default size of 256 MB.
 	// Having multiple smaller memory tables while keeping the total memory
@@ -214,7 +219,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 	// avoid compaction spikes and mitigates write stalls caused by heavy
 	// compaction workloads.
 	memTableNumber := 4
-	memTableSize := cache * 1024 * 1024 / 2 / memTableNumber
+	memTableSize := cacheBytes / 2 / int64(memTableNumber)
 
 	// The memory table size is currently capped at maxMemTableSize-1 due to a
 	// known bug in the pebble where maxMemTableSize is not recognized as a
@@ -245,7 +250,7 @@ func New(file string, cache int, handles int, namespace string, readonly bool) (
 		// Pebble has a single combined cache area and the write
 		// buffers are taken from this too. Assign all available
 		// memory allowance for cache.
-		Cache:        pebble.NewCache(int64(cache * 1024 * 1024)),
+		Cache:        pebble.NewCache(cacheBytes),
 		MaxOpenFiles: handles,
 
 		// The size of memory table(as well as the write buffer).
@@ -455,6 +460,10 @@ func (d *Database) Get(key []byte) ([]byte, error) {
 		return nil, pebble.ErrClosed
 	}
 	dat, closer, err := d.db.Get(key)
+	// SYSCOIN: only genuine missing keys are classified as absent.
+	if err == pebble.ErrNotFound {
+		return nil, errKeyNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -581,13 +590,14 @@ func (d *Database) Path() string {
 // SyncKeyValue flushes all pending writes in the write-ahead-log to disk,
 // ensuring data durability up to that point.
 func (d *Database) SyncKeyValue() error {
-	// The entry (value=nil) is not written to the database; it is only
-	// added to the WAL. Writing this special log entry in sync mode
-	// automatically flushes all previous writes, ensuring database
-	// durability up to this point.
-	b := d.db.NewBatch()
-	b.LogData(nil, nil)
-	return d.db.Apply(b, pebble.Sync)
+	// SYSCOIN: serialize the upstream WAL barrier with Close. LogData
+	// writes a record even for nil data and releases its internal batch.
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return pebble.ErrClosed
+	}
+	return d.db.LogData(nil, pebble.Sync)
 }
 
 // meter periodically retrieves internal pebble counters and reports them to

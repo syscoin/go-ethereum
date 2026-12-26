@@ -18,6 +18,7 @@ package core
 
 import (
 	"math/big"
+	"sync"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
@@ -36,6 +37,10 @@ type ChainContext interface {
 
 	// Engine retrieves the chain's consensus engine.
 	Engine() consensus.Engine
+	// SYSCOIN
+	ReadSYSHash(uint64) []byte
+	ReadDataHash(common.Hash) []byte
+	GetNEVMAddress(common.Address) []byte
 }
 
 // NewEVMBlockContext creates a new context for use in the EVM.
@@ -46,7 +51,41 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		blobBaseFee *big.Int
 		random      *common.Hash
 		slotNum     uint64
+		readAddress = GetNEVMAddressFn(chain)
+		readData    = ReadDataHashFn(chain)
+		readProof   vm.ReadDataHashFunc
 	)
+	metadata, _ := chain.(interface{ Error() error })
+	if reader, ok := chain.(interface {
+		NEVMAddressChanges(*types.Header) map[common.Address][]byte
+	}); ok && chain.Config().SyscoinBlock != nil {
+		// Only 0x62 needs the undo walk. Share its result across all calls in this
+		// execution, never across requests or canonical generations.
+		changes := sync.OnceValue(func() map[common.Address][]byte { return reader.NEVMAddressChanges(header) })
+		readAddress = func(addr common.Address) []byte {
+			if previous, changed := changes()[addr]; changed {
+				return previous
+			}
+			if metadata != nil && metadata.Error() != nil {
+				return nil
+			}
+			return chain.GetNEVMAddress(addr)
+		}
+	}
+	switch reader := chain.(type) {
+	case interface {
+		ReadDataHashAt(*types.Header, common.Hash) []byte
+		ReadProofHashAt(*types.Header, common.Hash) []byte
+	}:
+		readData = func(hash common.Hash) []byte {
+			return reader.ReadDataHashAt(header, hash)
+		}
+		readProof = func(hash common.Hash) []byte {
+			return reader.ReadProofHashAt(header, hash)
+		}
+	case interface{ ReadProofHash(common.Hash) []byte }:
+		readProof = reader.ReadProofHash
+	}
 
 	// If we don't have an explicit author (i.e. not mining), extract from the header
 	if author == nil {
@@ -67,7 +106,7 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		slotNum = *header.SlotNumber
 	}
 
-	return vm.BlockContext{
+	ctx := vm.BlockContext{
 		CanTransfer:      CanTransfer,
 		Transfer:         Transfer,
 		GetHash:          GetHashFn(header, chain),
@@ -81,7 +120,15 @@ func NewEVMBlockContext(header *types.Header, chain ChainContext, author *common
 		Random:           random,
 		SlotNum:          slotNum,
 		CostPerStateByte: params.CostPerStateByte,
+		// SYSCOIN
+		ReadSYSHash:    ReadSYSHashFn(chain),
+		ReadDataHash:   readData,
+		ReadProofHash:  readProof,
+		GetNEVMAddress: readAddress,
+		MetadataReader: metadata,
 	}
+	bindBTCCheckpoints(&ctx, header, chain)
+	return ctx
 }
 
 // NewEVMTxContext creates a new transaction context for a single transaction.
@@ -130,6 +177,55 @@ func GetHashFn(ref *types.Header, chain ChainContext) func(n uint64) common.Hash
 			}
 		}
 		return common.Hash{}
+	}
+}
+
+// SYSCOIN returns if there is an NEVM mapping from this blockhash for canonical SYS chain detection
+func ReadSYSHashFn(chain ChainContext) func(n uint64) []byte {
+	return func(n uint64) []byte {
+		return chain.ReadSYSHash(n)
+	}
+}
+
+// SYSCOIN: all three BTC precompiles must use the same checkpoint horizon.
+// Look it up lazily because most blocks never read BTC metadata.
+func bindBTCCheckpoints(ctx *vm.BlockContext, header *types.Header, chain ChainContext) {
+	reader, ok := chain.(interface {
+		BTCCheckpointIndex(common.Hash) uint64
+		ReadBTCCheckpointLastIndex() uint64
+		ReadBTCCheckpointHashByIndex(uint64) []byte
+	})
+	if !ok {
+		return
+	}
+	limit := reader.ReadBTCCheckpointLastIndex
+	if historical, ok := chain.(interface{ ReadBTCCheckpointLastIndexAt(*types.Header) uint64 }); ok {
+		limit = sync.OnceValue(func() uint64 { return historical.ReadBTCCheckpointLastIndexAt(header) })
+	}
+	ctx.BTCCheckpointLastIndex = limit
+	ctx.BTCCheckpointIndex = func(hash common.Hash) uint64 {
+		index := reader.BTCCheckpointIndex(hash)
+		if index > limit() {
+			return 0
+		}
+		return index
+	}
+	ctx.BTCCheckpointHashByIndex = func(index uint64) []byte {
+		if index == 0 || index > limit() {
+			return nil
+		}
+		return reader.ReadBTCCheckpointHashByIndex(index)
+	}
+}
+
+func ReadDataHashFn(chain ChainContext) func(hash common.Hash) []byte {
+	return func(hash common.Hash) []byte {
+		return chain.ReadDataHash(hash)
+	}
+}
+func GetNEVMAddressFn(chain ChainContext) func(address common.Address) []byte {
+	return func(address common.Address) []byte {
+		return chain.GetNEVMAddress(address)
 	}
 }
 

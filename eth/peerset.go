@@ -82,6 +82,10 @@ func (ps *peerSet) registerSnapExtension(peer *snap.Peer) error {
 	ps.lock.Lock()
 	defer ps.lock.Unlock()
 
+	// SYSCOIN: refuse delivery to a waiter cancelled by peer-set shutdown.
+	if ps.closed {
+		return errPeerSetClosed
+	}
 	id := peer.ID()
 	if _, ok := ps.peers[id]; ok {
 		return errPeerAlreadyRegistered // avoid connections with the same id as existing ones
@@ -109,6 +113,11 @@ func (ps *peerSet) waitSnapExtension(peer *eth.Peer) (*snap.Peer, error) {
 	// Ensure nobody can double connect
 	ps.lock.Lock()
 
+	// SYSCOIN: do not consume a pending extension after peer-set closure.
+	if ps.closed {
+		ps.lock.Unlock()
+		return nil, errPeerSetClosed
+	}
 	id := peer.ID()
 	if _, ok := ps.peers[id]; ok {
 		ps.lock.Unlock()
@@ -232,5 +241,23 @@ func (ps *peerSet) close() {
 	if !ps.closed {
 		close(ps.quitCh)
 	}
+	ps.closed = true
+}
+
+// SYSCOIN
+func (ps *peerSet) SetOpen() {
+	ps.lock.Lock()
+	defer ps.lock.Unlock()
+
+	ps.closed = false
+}
+func (ps *peerSet) SetClosed() {
+	ps.lock.Lock()
+	defer ps.lock.Unlock()
+
+	for _, p := range ps.peers {
+		p.Disconnect(p2p.DiscQuitting)
+	}
+
 	ps.closed = true
 }

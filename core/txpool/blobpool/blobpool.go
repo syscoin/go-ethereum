@@ -1297,8 +1297,8 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 			p.recheck(addr, inclusions)
 		}
 	}
-	// Flush out any blobs from limbo that are older than the latest finality
-	if p.chain.Config().IsCancun(newHead.Number, newHead.Time) {
+	// SYSCOIN: NEVM has no blob transactions or blob limbo.
+	if !p.chain.Config().IsSyscoin(newHead.Number) && p.chain.Config().IsCancun(newHead.Number, newHead.Time) {
 		p.limbo.finalize(p.chain.CurrentFinalBlock())
 	}
 	// Reset the price heap for the new set of basefee/blobfee pairs

@@ -58,20 +58,38 @@ var (
 	signer = types.LatestSignerForChainID(gspec.Config.ChainID)
 )
 
-func initBackend(withLocal bool) *EthAPIBackend {
+// SYSCOIN: Tie background fixture workers and databases to the test lifetime.
+func initBackend(t *testing.T, withLocal bool) *EthAPIBackend {
+	t.Helper()
 	var (
 		// Create a database pre-initialize with a genesis block
 		db     = rawdb.NewMemoryDatabase()
 		engine = beacon.New(ethash.NewFaker())
 	)
-	chain, _ := core.NewBlockChain(db, gspec, engine, nil)
+	t.Cleanup(func() {
+		engine.Close()
+		db.Close()
+	})
+	chain, err := core.NewBlockChain(db, gspec, engine, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(chain.Stop)
 
 	txconfig := legacypool.DefaultConfig
 	txconfig.Journal = "" // Don't litter the disk with test journals
 
 	blobPool := blobpool.New(blobpool.Config{Datadir: ""}, chain, nil)
 	legacyPool := legacypool.New(txconfig, chain)
-	txpool, _ := txpool.New(txconfig.PriceLimit, chain, []txpool.SubPool{legacyPool, blobPool})
+	txpool, err := txpool.New(txconfig.PriceLimit, chain, []txpool.SubPool{legacyPool, blobPool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := txpool.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	eth := &Ethereum{
 		blockchain: chain,
@@ -135,7 +153,7 @@ func TestSendTx(t *testing.T) {
 }
 
 func TestSendTxEIP2681(t *testing.T) {
-	b := initBackend(false)
+	b := initBackend(t, false)
 
 	// Test EIP-2681: nonce overflow should be rejected
 	tx := makeTx(uint64(math.MaxUint64), nil, nil, key) // max uint64 nonce
@@ -156,18 +174,24 @@ func TestSendTxEIP2681(t *testing.T) {
 }
 
 func testSendTx(t *testing.T, withLocal bool) {
-	b := initBackend(withLocal)
+	b := initBackend(t, withLocal)
 
-	txA := pricedSetCodeTx(0, 250000, uint256.NewInt(params.GWei), uint256.NewInt(params.GWei), key, []unsignedAuth{{nonce: 0, key: key}})
+	txA := pricedSetCodeTx(0, 250000, uint256.NewInt(params.GWei), uint256.NewInt(params.GWei), key, []unsignedAuth{
+		{
+			nonce: 0,
+			key:   key,
+		},
+	})
+	// SYSCOIN: SendTx promotes asynchronously. Establish the pending delegation
+	// before checking its in-flight limit, rather than racing the nonce-gap check.
 	if err := b.SendTx(context.Background(), txA); err != nil {
-		t.Fatalf("Failed to submit tx: %v", err)
+		t.Fatalf("Sending initial transaction: %v", err)
 	}
-	for {
-		pending, _ := b.TxPool().ContentFrom(address)
-		if len(pending) == 1 {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	if err := b.eth.txPool.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if status := b.eth.txPool.Status(txA.Hash()); status != txpool.TxStatusPending {
+		t.Fatalf("Initial transaction status = %v, want pending", status)
 	}
 
 	txB := makeTx(1, nil, nil, key)
@@ -185,7 +209,7 @@ func testSendTx(t *testing.T, withLocal bool) {
 }
 
 func TestBlockTagNotFound(t *testing.T) {
-	b := initBackend(false)
+	b := initBackend(t, false)
 	for number, want := range map[rpc.BlockNumber]error{
 		rpc.SafeBlockNumber:      ethapi.ErrSafeBlockNotFound,
 		rpc.FinalizedBlockNumber: ethapi.ErrFinalizedBlockNotFound,

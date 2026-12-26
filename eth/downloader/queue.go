@@ -893,6 +893,10 @@ func (q *queue) DeliverBodies(id string, hashes eth.BlockBodyHashes, bodies []et
 	var withdrawalLists [][]*types.Withdrawal
 
 	validate := func(index int, header *types.Header) error {
+		// SYSCOIN: Keep bad metadata on the ordinary requeue path.
+		if index >= len(hashes.TransactionRoots) || index >= len(hashes.UncleHashes) || index >= len(bodies) {
+			return errInvalidBody
+		}
 		if hashes.TransactionRoots[index] != header.TxHash {
 			return errInvalidBody
 		}
@@ -908,7 +912,7 @@ func (q *queue) DeliverBodies(id string, hashes eth.BlockBodyHashes, bodies []et
 			if bodies[index].Withdrawals == nil {
 				return errInvalidBody
 			}
-			if hashes.WithdrawalRoots[index] != *header.WithdrawalsHash {
+			if index >= len(hashes.WithdrawalRoots) || hashes.WithdrawalRoots[index] != *header.WithdrawalsHash {
 				return errInvalidBody
 			}
 		}
@@ -942,7 +946,7 @@ func (q *queue) DeliverBodies(id string, hashes eth.BlockBodyHashes, bodies []et
 		result.Withdrawals = withdrawalLists[index]
 		result.SetBodyDone()
 	}
-	nresults := len(hashes.TransactionRoots)
+	nresults := max(len(bodies), len(hashes.TransactionRoots))
 	return q.deliver(id, q.blockTaskPool, q.blockTaskQueue, q.blockPendPool,
 		bodyReqTimer, bodyInMeter, bodyDropMeter, nresults, validate, reconstruct)
 }
@@ -967,7 +971,8 @@ func (q *queue) DeliverReceipts(id string, receiptList []rlp.RawValue, receiptLi
 	receiptFetchMetrics.items.Update(int64(len(receiptList)))
 
 	validate := func(index int, header *types.Header) error {
-		if receiptListHashes[index] != header.ReceiptHash {
+		// SYSCOIN: A missing root must release its reservation too.
+		if index >= len(receiptListHashes) || receiptListHashes[index] != header.ReceiptHash {
 			return errInvalidReceipt
 		}
 		return nil

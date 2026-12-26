@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -34,7 +35,14 @@ import (
 // ReplayBadBlock re-executes a stored bad block using all the information
 // captured during the block construction, and returns execution details
 // side by side for diffing.
-func (api *DebugAPI) ReplayBadBlock(ctx context.Context, hash common.Hash) (map[string]interface{}, error) {
+func (api *DebugAPI) ReplayBadBlock(ctx context.Context, hash common.Hash) (result map[string]interface{}, err error) {
+	// SYSCOIN: compare both replays against a single generation of Core metadata.
+	checkMetadata := api.eth.blockchain.BeginSyscoinMetadataRead()
+	defer func() {
+		if changed := checkMetadata(); changed != nil {
+			result, err = nil, changed
+		}
+	}()
 	details := rawdb.ReadBadBlockWithDetails(api.eth.chainDb, hash)
 	if details == nil {
 		return nil, fmt.Errorf("bad block %#x not found", hash)
@@ -115,7 +123,16 @@ func (api *DebugAPI) replayBuild(ctx context.Context, block *types.Block, stated
 	header.BlockAccessListHash = nil
 
 	coinbase := block.Coinbase()
-	evm := vm.NewEVM(core.NewEVMBlockContext(header, bc, &coinbase), statedb, config, vm.Config{})
+	// SYSCOIN: an incoming block executes against its parent's paired state.
+	var chain core.ChainContext = bc
+	if config.IsSyscoin(header.Number) {
+		reads := core.NewBlockBuildChainContext(bc)
+		reads.BindTraceContext(ctx)
+		chain = reads
+		misc.ApplyBlockHardForks(config, header.Number, statedb)
+	}
+	vmctx := core.NewEVMBlockContext(header, chain, &coinbase)
+	evm := vm.NewEVM(vmctx, statedb, config, vm.Config{})
 	defer evm.Release()
 
 	var (
@@ -193,8 +210,14 @@ func (api *DebugAPI) replayBuild(ctx context.Context, block *types.Block, stated
 		Transactions: committed,
 		Withdrawals:  block.Withdrawals(),
 	}
-	bc.Engine().Finalize(bc, header, statedb, &body)
+	bc.Engine().Finalize(chain, header, statedb, &body)
 	root := statedb.IntermediateRoot(evm.GetRules())
+	if err := vmctx.MetadataReadError(); err != nil {
+		return nil, nil, 0, common.Hash{}, err
+	}
+	if err := statedb.Error(); err != nil {
+		return nil, nil, 0, common.Hash{}, err
+	}
 
 	return blockAL.ToEncodingObj(), receipts, gp.Used(), root, nil
 }

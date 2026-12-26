@@ -138,7 +138,8 @@ func gasExtCodeCopyEIP2929(evm *EVM, contract *Contract, stack *Stack, mem *Memo
 		evm.StateDB.AddAddressToAccessList(addr)
 		var overflow bool
 		// We charge (cold-warm), since 'warm' is already charged as constantGas
-		if gas, overflow = math.SafeAdd(gas, params.ColdAccountAccessCostEIP2929-params.WarmStorageReadCostEIP2929); overflow {
+		// SYSCOIN: Frame account access uses the transaction's own cold rate.
+		if gas, overflow = math.SafeAdd(gas, evm.coldAccountGas()-params.WarmStorageReadCostEIP2929); overflow {
 			return GasCosts{}, ErrGasUintOverflow
 		}
 		return GasCosts{ExecutionGas: gas}, nil
@@ -188,7 +189,8 @@ func gasEip2929AccountCheck(evm *EVM, contract *Contract, stack *Stack, mem *Mem
 		// If the caller cannot afford the cost, this change will be rolled back
 		evm.StateDB.AddAddressToAccessList(addr)
 		// The warm storage read cost is already charged as constantGas
-		return GasCosts{ExecutionGas: params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929}, nil
+		// SYSCOIN: Frame account access uses the transaction's own cold rate.
+		return GasCosts{ExecutionGas: evm.coldAccountGas() - params.WarmStorageReadCostEIP2929}, nil
 	}
 	return GasCosts{}, nil
 }
@@ -226,7 +228,8 @@ func makeCallVariantGasCallEIP2929(oldCalculator gasFunc, addressPosition int) g
 		warmAccess := evm.StateDB.AddressInAccessList(addr)
 		// The WarmStorageReadCostEIP2929 (100) is already deducted in the form of a constant cost, so
 		// the cost to charge for cold access, if any, is Cold - Warm
-		coldCost := params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
+		// SYSCOIN: Frame account access uses the transaction's own cold rate.
+		coldCost := evm.coldAccountGas() - params.WarmStorageReadCostEIP2929
 		if !warmAccess {
 			evm.StateDB.AddAddressToAccessList(addr)
 			// Charge the remaining difference here already, to correctly calculate available
@@ -304,7 +307,8 @@ func makeSelfdestructGasFn(refundsEnabled bool) gasFunc {
 		if !evm.StateDB.AddressInAccessList(address) {
 			// If the caller cannot afford the cost, this change will be rolled back
 			evm.StateDB.AddAddressToAccessList(address)
-			gas = params.ColdAccountAccessCostEIP2929
+			// SYSCOIN: Frame account access uses the transaction's own cold rate.
+			gas = evm.coldAccountGas()
 
 			// Terminate the gas measurement if the leftover gas is not sufficient,
 			// it can effectively prevent accessing the states in the following steps
@@ -314,7 +318,15 @@ func makeSelfdestructGasFn(refundsEnabled bool) gasFunc {
 		}
 		// if empty and transfers value
 		if evm.StateDB.Empty(address) && evm.StateDB.GetBalance(contract.Address()).Sign() != 0 {
-			gas += params.CreateBySelfdestructGas
+			// SYSCOIN: account creation and delivery share the parent snapshot.
+			if evm.frame != nil {
+				if !evm.frame.useStateGas(FrameNewAccountStateGas) {
+					return GasCosts{}, ErrOutOfGas
+				}
+				gas += params.CallValueTransferGas
+			} else {
+				gas += params.CreateBySelfdestructGas
+			}
 		}
 		if refundsEnabled && !evm.StateDB.HasSelfDestructed(contract.Address()) {
 			evm.StateDB.AddRefund(params.SelfdestructRefundGas)
@@ -368,8 +380,13 @@ func gasCall8038(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memory
 	return innerGasCall8038(evm, contract, stack, mem, memorySize)
 }
 
-func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc, coldCost uint64) gasFunc {
+func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc, baseColdCost uint64) gasFunc {
 	return func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+		// SYSCOIN: keep the shared closure immutable across delegated calls.
+		coldCost := baseColdCost
+		if evm.frame != nil {
+			coldCost = evm.coldAccountGas()
+		}
 		var (
 			eip2929Cost uint64
 			eip7702Cost uint64

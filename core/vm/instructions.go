@@ -404,6 +404,30 @@ func opGasprice(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	return nil, nil
 }
 
+// SYSCOIN: Core block hashes have a 50,000-block window, separate from BLOCKHASH.
+func opSYSBlockhash(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	num := scope.Stack.peek()
+	num64, overflow := num.Uint64WithOverflow()
+	if overflow {
+		num.Clear()
+		return nil, nil
+	}
+
+	var upper, lower uint64
+	upper = evm.Context.BlockNumber.Uint64()
+	if upper < 50001 {
+		lower = 0
+	} else {
+		lower = upper - 50000
+	}
+	if num64 >= lower && num64 < upper {
+		num.SetBytes(evm.Context.ReadSYSHash(num64))
+	} else {
+		num.Clear()
+	}
+	return nil, nil
+}
+
 func opBlockhash(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	num := scope.Stack.peek()
 	num64, overflow := num.Uint64WithOverflow()
@@ -831,7 +855,8 @@ func opDelegateCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	// gas table, only the state reservoir needs to be handed off to the
 	// child here.
 	childBudget := NewGasBudget(gas, scope.Contract.Gas.StateGas)
-	ret, result, err := evm.DelegateCall(scope.Contract.Caller(), scope.Contract.Address(), toAddr, args, childBudget, scope.Contract.value)
+	// SYSCOIN: only unchanged proxy calldata preserves direct-deposit ancestry.
+	ret, result, err := evm.delegateCall(scope.Contract.Caller(), scope.Contract.Address(), toAddr, args, childBudget, scope.Contract.value, scope.Contract.delegatesFrameDeposit(args))
 	if err != nil {
 		temp.Clear()
 	} else {
@@ -863,7 +888,8 @@ func opStaticCall(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	// gas table, only the state reservoir needs to be handed off to the
 	// child here.
 	childBudget := NewGasBudget(gas, scope.Contract.Gas.StateGas)
-	ret, result, err := evm.StaticCall(scope.Contract.Address(), toAddr, args, childBudget)
+	// SYSCOIN: bind the vault request to the actual calling contract.
+	ret, result, err := evm.staticCall(scope.Contract.Address(), toAddr, args, childBudget, scope.Contract)
 	if err != nil {
 		temp.Clear()
 	} else {
@@ -913,6 +939,8 @@ func opSelfdestruct(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 		top         = scope.Stack.pop1()
 		beneficiary = common.Address(top.Bytes20())
 	)
+	// SYSCOIN: the beneficiary transfer precedes destruction in the log journal.
+	evm.frameTransfer(this, beneficiary, balance)
 	// The funds are burned immediately if the beneficiary is the caller itself,
 	// in this case, the beneficiary's balance is not increased.
 	if this != beneficiary {
@@ -940,6 +968,8 @@ func opSelfdestruct6780(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, erro
 		beneficiary = common.Address(top.Bytes20())
 		newContract = evm.StateDB.IsNewContract(this)
 	)
+	// SYSCOIN: the beneficiary transfer precedes destruction in the log journal.
+	evm.frameTransfer(this, beneficiary, balance)
 	// Contract is new and will actually be deleted.
 	if newContract {
 		if this != beneficiary { // Skip no-op transfer when self-destructing to self.

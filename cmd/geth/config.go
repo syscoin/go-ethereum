@@ -37,6 +37,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/eth"
 	"github.com/ethereum/go-ethereum/eth/catalyst"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/eth/syncer"
@@ -225,7 +226,7 @@ func constructDevModeBanner(ctx *cli.Context, cfg gethConfig) string {
 }
 
 // makeFullNode loads geth configuration and creates the Ethereum backend.
-func makeFullNode(ctx *cli.Context) *node.Node {
+func makeFullNode(ctx *cli.Context) (*node.Node, *eth.Ethereum) { // SYSCOIN: expose deferred peer startup errors to the CLI.
 	stack, cfg := makeConfigNode(ctx)
 
 	// The initialization of the KZG library can take up to 2 seconds
@@ -256,6 +257,10 @@ func makeFullNode(ctx *cli.Context) *node.Node {
 
 	// Start metrics export if enabled.
 	utils.SetupMetrics(&cfg.Metrics)
+	// SYSCOIN
+	if err := maybeBootstrapState(ctx, stack); err != nil {
+		utils.Fatalf("Failed to apply state bootstrap: %v", err)
+	}
 
 	// Setup OpenTelemetry reporting if enabled.
 	if err := tracesetup.SetupTelemetry(cfg.Node.OpenTelemetry, stack); err != nil {
@@ -302,7 +307,18 @@ func makeFullNode(ctx *cli.Context) *node.Node {
 		}
 		syncConfig.TargetBlock = common.HexToHash(target)
 	}
-	utils.RegisterSyncOverrideService(stack, eth, syncConfig)
+	// SYSCOIN: Core supplies paired blocks and finality. The standalone
+	// sync override service synthesizes finality from arbitrary sync targets.
+	if eth.BlockChain().Config().SyscoinBlock == nil {
+		utils.RegisterSyncOverrideService(stack, eth, syncConfig)
+	} else {
+		if ctx.IsSet(utils.SyncTargetFlag.Name) {
+			utils.Fatalf("--%s is incompatible with Core-controlled NEVM sync", utils.SyncTargetFlag.Name)
+		}
+		if syncConfig.ExitWhenSynced {
+			exitWhenNEVMSynced(stack, eth.BlockChain(), eth.Downloader().SubscribeSyncEvents)
+		}
+	}
 
 	if ctx.Bool(utils.DeveloperFlag.Name) {
 		// Start dev mode.
@@ -324,14 +340,15 @@ func makeFullNode(ctx *cli.Context) *node.Node {
 		blsyncer := blsync.NewClient(utils.MakeBeaconLightConfig(ctx))
 		blsyncer.SetEngineRPC(rpc.DialInProc(srv))
 		stack.RegisterLifecycle(blsyncer)
-	} else {
+		// SYSCOIN
+	} else if eth.BlockChain().Config().SyscoinBlock == nil {
 		// Launch the engine API for interacting with external consensus client.
 		err := catalyst.Register(stack, eth)
 		if err != nil {
 			utils.Fatalf("failed to register catalyst service: %v", err)
 		}
 	}
-	return stack
+	return stack, eth
 }
 
 // dumpConfig is the dumpconfig command.

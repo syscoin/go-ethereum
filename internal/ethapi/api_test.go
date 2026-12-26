@@ -61,6 +61,64 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLegacyGasPriceWithSyscoinFloorHeadroom(t *testing.T) {
+	syscoinConfig := *params.TanenbaumChainConfig
+	mainnetConfig := *params.MainnetChainConfig
+	minTip := big.NewInt(10_000)
+
+	tests := []struct {
+		name   string
+		config *params.ChainConfig
+		base   int64
+		tip    int64
+		want   int64
+	}{
+		{
+			name:   "syscoin floor tip gets floor-derived low base fee headroom",
+			config: &syscoinConfig,
+			base:   7,
+			tip:    10_000,
+			want:   21_250,
+		},
+		{
+			name:   "syscoin above-floor tip is not inflated",
+			config: &syscoinConfig,
+			base:   7,
+			tip:    10_020,
+			want:   10_027,
+		},
+		{
+			name:   "syscoin at-floor base fee floor tip is not inflated",
+			config: &syscoinConfig,
+			base:   10_000,
+			tip:    10_000,
+			want:   20_000,
+		},
+		{
+			name:   "syscoin high base fee floor tip is not inflated",
+			config: &syscoinConfig,
+			base:   20_000,
+			tip:    10_000,
+			want:   30_000,
+		},
+		{
+			name:   "non-syscoin keeps upstream legacy gas price behavior",
+			config: &mainnetConfig,
+			base:   7,
+			tip:    10_000,
+			want:   10_007,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			head := &types.Header{Number: big.NewInt(1), BaseFee: big.NewInt(test.base)}
+			got := legacyGasPriceWithSyscoinFloorHeadroom(test.config, head, big.NewInt(test.tip), minTip)
+			require.Equal(t, big.NewInt(test.want), got)
+		})
+	}
+}
+
 func testTransactionMarshal(t *testing.T, tests []txData, config *params.ChainConfig) {
 	var (
 		signer = types.LatestSigner(config)
@@ -509,6 +567,7 @@ func (b testBackend) SyncProgress(ctx context.Context) ethereum.SyncProgress {
 func (b testBackend) SuggestGasTipCap(ctx context.Context) (*big.Int, error) {
 	return big.NewInt(0), nil
 }
+func (b testBackend) MinerGasTipFloor() *big.Int { return big.NewInt(0) }
 func (b testBackend) FeeHistory(ctx context.Context, blockCount uint64, lastBlock rpc.BlockNumber, rewardPercentiles []float64) (*big.Int, [][]*big.Int, []*big.Int, []float64, []*big.Int, []float64, error) {
 	return nil, nil, nil, nil, nil, nil, nil
 }
@@ -522,6 +581,25 @@ func (b testBackend) RPCEVMTimeout() time.Duration             { return time.Sec
 func (b testBackend) RPCTxFeeCap() float64                     { return 0 }
 func (b testBackend) UnprotectedAllowed() bool                 { return false }
 func (b testBackend) SetHead(number uint64) error              { return nil }
+
+// SYSCOIN: recovery refusal must not become a successful debug_setHead reply.
+type rewindErrorBackend struct {
+	Backend
+	err error
+}
+
+func (b rewindErrorBackend) CurrentHeader() *types.Header {
+	return &types.Header{Number: big.NewInt(2)}
+}
+func (b rewindErrorBackend) SetHead(uint64) error { return b.err }
+
+func TestDebugSetHeadPropagatesError(t *testing.T) {
+	want := errors.New("recovery history unavailable")
+	if err := NewDebugAPI(rewindErrorBackend{err: want}).SetHead(1); !errors.Is(err, want) {
+		t.Fatalf("SetHead error = %v, want %v", err, want)
+	}
+}
+
 func (b testBackend) HeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {
 	if number == rpc.LatestBlockNumber {
 		return b.chain.CurrentBlock(), nil
@@ -717,12 +795,202 @@ func (b testBackend) NewMatcherBackend() filtermaps.MatcherBackend {
 	panic("implement me")
 }
 
+// SYSCOIN
+func (b testBackend) ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error) {
+	return common.BigToHash(big.NewInt(int64(number))).Bytes(), nil
+}
+func (b testBackend) BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error) {
+	return 7, nil
+}
+func (b testBackend) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error) {
+	return 9, nil
+}
+func (b testBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error) {
+	return common.BigToHash(big.NewInt(int64(idx))).Bytes(), nil
+}
+func (b testBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
+	return hash.Bytes(), nil
+}
+func (b testBackend) GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error) {
+	return address.Bytes(), nil
+}
 func (b testBackend) HistoryPruningCutoff() uint64 {
 	bn, _ := b.chain.HistoryPruningCutoff()
 	return bn
 }
 func (b testBackend) HistoryRetention() HistoryRetention {
 	return HistoryRetention{StateScheme: b.chain.TrieDB().Scheme()}
+}
+
+func TestChainContextSyscoinReaders(t *testing.T) {
+	t.Parallel()
+
+	backend := testBackend{}
+	ctx := NewChainContext(context.Background(), backend)
+	hash := common.HexToHash("0x1234")
+	address := common.HexToAddress("0x1234567890123456789012345678901234567890")
+
+	wantSYSHash := common.BigToHash(big.NewInt(11)).Bytes()
+	if got := ctx.ReadSYSHash(11); !bytes.Equal(got, wantSYSHash) {
+		t.Fatalf("unexpected SYS hash bytes: got %x want %x", got, wantSYSHash)
+	}
+	if got := ctx.ReadDataHash(hash); !bytes.Equal(got, hash.Bytes()) {
+		t.Fatalf("unexpected data hash bytes: got %x want %x", got, hash.Bytes())
+	}
+	if got := ctx.GetNEVMAddress(address); !bytes.Equal(got, address.Bytes()) {
+		t.Fatalf("unexpected NEVM address bytes: got %x want %x", got, address.Bytes())
+	}
+
+	if got := ctx.BTCCheckpointIndex(hash); got != 7 {
+		t.Fatalf("unexpected checkpoint index: got %d want %d", got, 7)
+	}
+	if got := ctx.ReadBTCCheckpointLastIndex(); got != 9 {
+		t.Fatalf("unexpected last checkpoint index: got %d want %d", got, 9)
+	}
+	wantHash := common.BigToHash(big.NewInt(5)).Bytes()
+	if got := ctx.ReadBTCCheckpointHashByIndex(5); !bytes.Equal(got, wantHash) {
+		t.Fatalf("unexpected checkpoint hash bytes: got %x want %x", got, wantHash)
+	}
+}
+
+type addressHistoryBackend struct {
+	*testBackend
+	selections []common.Hash
+	lookup     context.Context
+	onRead     func()
+}
+
+func (b *addressHistoryBackend) NEVMAddressChanges(ctx context.Context, n uint64, hash common.Hash) (map[common.Address][]byte, error) {
+	b.lookup = ctx
+	b.selections = append(b.selections, hash)
+	if b.onRead != nil {
+		b.onRead()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return map[common.Address][]byte{{1}: {byte(n), 0, 0, 12}}, nil
+}
+
+func TestTraceAddressCancellation(t *testing.T) {
+	header := &types.Header{Number: big.NewInt(1), ParentHash: common.Hash{1}}
+	t.Run("reader", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		b := &addressHistoryBackend{onRead: cancel}
+		parent := NewReplayChainContext(t.Context(), b)
+		worker := parent.ForkForTrace()
+		worker.BindTraceContext(ctx)
+
+		require.Nil(t, worker.NEVMAddressChanges(header))
+		require.ErrorIs(t, worker.Error(), context.Canceled)
+		require.NotNil(t, parent.NEVMAddressChanges(header))
+		require.NoError(t, parent.Error())
+		require.Len(t, b.selections, 2)
+	})
+	t.Run("waiter", func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		b := &addressHistoryBackend{onRead: func() {
+			close(started)
+			<-release
+		}}
+		parent := NewReplayChainContext(t.Context(), b)
+		worker := parent.ForkForTrace()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			parent.NEVMAddressChanges(header)
+		}()
+		<-started
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		worker.BindTraceContext(ctx)
+		result := make(chan error, 1)
+		go func() {
+			worker.NEVMAddressChanges(header)
+			result <- worker.Error()
+		}()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("waiting worker returned %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("expired worker remained blocked behind the feeder")
+		}
+		close(release)
+		<-done
+		require.NoError(t, parent.Error())
+		require.Len(t, b.selections, 1)
+	})
+}
+
+func TestSyscoinSimulatedAddressView(t *testing.T) {
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
+	genesis := &core.Genesis{Config: &config, Alloc: types.GenesisAlloc{}, GasLimit: 5_000_000}
+	b := &addressHistoryBackend{testBackend: newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)}
+	t.Cleanup(func() { b.chain.Stop(); b.db.Close(); b.accman.Close() })
+	base := b.CurrentHeader()
+	to, input := common.HexToAddress("0x62"), hexutil.Bytes(common.Address{1}.Bytes())
+	block := simBlock{Calls: []TransactionArgs{{From: &b.acc.Address, To: &to, Input: &input, Gas: newUint64(1000000)}}}
+	ctx := context.Background()
+	results, err := NewBlockChainAPI(b).SimulateV1(ctx, simOpts{BlockStateCalls: []simBlock{block, block}}, nil)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	for _, result := range results {
+		require.Len(t, result.Calls, 1)
+		require.Equal(t, hexutil.Uint64(types.ReceiptStatusSuccessful), result.Calls[0].Status)
+		require.Equal(t, hexutil.Bytes(common.HexToHash("0x0c").Bytes()), result.Calls[0].ReturnValue)
+	}
+	require.Equal(t, []common.Hash{base.Hash()}, b.selections)
+	_, timed := b.lookup.Deadline()
+	require.True(t, timed, "registry history must share the simulation timeout")
+	require.ErrorIs(t, b.lookup.Err(), context.Canceled)
+	require.NoError(t, ctx.Err())
+
+	base = &types.Header{Number: big.NewInt(1), ParentHash: base.Hash()}
+	sim := &simBackend{b: b, base: base, pairedBase: NewReplayChainContext(t.Context(), b)}
+	if _, err := sim.NEVMAddressChanges(t.Context(), 0, common.Hash{}); err != nil || len(b.selections) != 2 || b.selections[1] != base.ParentHash {
+		t.Fatalf("pending reads %v, %v", b.selections, err)
+	}
+}
+
+func TestSimBackendSyscoinReadersDelegate(t *testing.T) {
+	t.Parallel()
+
+	backend := testBackend{}
+	sim := &simBackend{
+		b:    backend,
+		base: &types.Header{Number: big.NewInt(12)},
+	}
+	ctx := context.Background()
+	hash := common.HexToHash("0x5678")
+	address := common.HexToAddress("0x1234567890123456789012345678901234567890")
+
+	wantSYSHash := common.BigToHash(big.NewInt(12)).Bytes()
+	if got, err := sim.ReadSYSHash(ctx, 12); err != nil || !bytes.Equal(got, wantSYSHash) {
+		t.Fatalf("unexpected simulated SYS hash: got %x err %v want %x", got, err, wantSYSHash)
+	}
+	if got, err := sim.ReadSYSHash(ctx, 13); err != nil || len(got) != 0 {
+		t.Fatalf("simulated future SYS hash leaked canonical data: got %x err %v", got, err)
+	}
+	if got, err := sim.ReadDataHash(ctx, hash); err != nil || !bytes.Equal(got, hash.Bytes()) {
+		t.Fatalf("unexpected simulated data hash: got %x err %v want %x", got, err, hash.Bytes())
+	}
+	if got, err := sim.GetNEVMAddress(ctx, address); err != nil || !bytes.Equal(got, address.Bytes()) {
+		t.Fatalf("unexpected simulated NEVM address: got %x err %v want %x", got, err, address.Bytes())
+	}
+	if got, err := sim.BTCCheckpointIndex(ctx, hash); err != nil || got != 7 {
+		t.Fatalf("unexpected simulated checkpoint index: got %d err %v want %d", got, err, 7)
+	}
+	if got, err := sim.ReadBTCCheckpointLastIndex(ctx); err != nil || got != 9 {
+		t.Fatalf("unexpected simulated last checkpoint index: got %d err %v want %d", got, err, 9)
+	}
+	wantCheckpointHash := common.BigToHash(big.NewInt(5)).Bytes()
+	if got, err := sim.ReadBTCCheckpointHashByIndex(ctx, 5); err != nil || !bytes.Equal(got, wantCheckpointHash) {
+		t.Fatalf("unexpected simulated checkpoint hash: got %x err %v want %x", got, err, wantCheckpointHash)
+	}
 }
 
 func TestEstimateGas(t *testing.T) {
@@ -4267,6 +4535,8 @@ func TestRPCGetBlockReceipts(t *testing.T) {
 	}
 }
 
+// SYSCOIN: The unused precompile stub is removed; override tests exercise their own mock.
+
 func testRPCResponseWithFile(t *testing.T, testid int, result interface{}, rpc string, file string) {
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
@@ -5257,5 +5527,43 @@ func TestGetHeaderByNumberUnresolvedTag(t *testing.T) {
 		if _, err := api.GetHeaderByNumber(context.Background(), number); !errors.Is(err, failure) {
 			t.Errorf("%v failure: have %v, want %v", number, err, failure)
 		}
+	}
+}
+
+// SYSCOIN: the upstream estimator builds a new header from the caller's
+// overrides. Its temporary hash has no Core pairing.
+func TestSyscoinEstimateUsesSelectedPair(t *testing.T) {
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
+	genesis := &core.Genesis{Config: &config, GasLimit: 5_000_000}
+	b := &addressHistoryBackend{testBackend: newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)}
+	t.Cleanup(func() { b.chain.Stop(); b.db.Close(); b.accman.Close() })
+	to, input := common.HexToAddress("0x62"), hexutil.Bytes(common.Address{1}.Bytes())
+	args := TransactionArgs{From: &b.acc.Address, To: &to, Input: &input}
+	overrides := &override.BlockOverrides{Number: (*hexutil.Big)(big.NewInt(17))}
+	_, err := DoEstimateGas(t.Context(), b, args, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), nil, overrides, b.RPCGasCap())
+	require.NoError(t, err)
+	require.Equal(t, []common.Hash{b.CurrentHeader().Hash()}, b.selections)
+}
+
+// SYSCOIN: a multi-block simulation can cross an activation after the first call.
+func TestSyscoinSimulationAppliesVaultMigration(t *testing.T) {
+	config := *params.AllEthashProtocolChanges
+	config.SyscoinBlock, config.NexusBlock = big.NewInt(0), big.NewInt(0)
+	config.VaultMigrationBlock, config.VaultManagerV2 = big.NewInt(2), common.HexToAddress("0x1234")
+	reader := common.HexToAddress("0x5678")
+	genesis := &core.Genesis{Config: &config, GasLimit: 5_000_000, Alloc: types.GenesisAlloc{
+		params.VaultManager: {Balance: big.NewInt(42)},
+		reader:              {Code: common.FromHex("6112343160005260206000f3")}, // return BALANCE(0x1234)
+	}}
+	b := newTestBackend(t, 0, genesis, ethash.NewFaker(), nil)
+	t.Cleanup(func() { b.chain.Stop(); b.db.Close(); b.accman.Close() })
+	block := simBlock{Calls: []TransactionArgs{{From: &b.acc.Address, To: &reader, Gas: newUint64(100_000)}}}
+	results, err := NewBlockChainAPI(b).SimulateV1(t.Context(), simOpts{BlockStateCalls: []simBlock{block, block}}, nil)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	for i, amount := range []int64{0, 42} {
+		require.Len(t, results[i].Calls, 1)
+		require.Equal(t, hexutil.Bytes(common.BigToHash(big.NewInt(amount)).Bytes()), results[i].Calls[0].ReturnValue)
 	}
 }

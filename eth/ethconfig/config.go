@@ -196,6 +196,9 @@ type Config struct {
 	// send-transaction variants. The unit is ether.
 	RPCTxFeeCap float64
 
+	// SYSCOIN: Core authorizes NEVM peer startup over this local endpoint.
+	NEVMPubEP string `toml:",omitempty"`
+
 	// EngineMaxReorgDepth is the maximum depth the chain head can be rewound
 	// to an already-canonical ancestor by engine API forkchoiceUpdated calls
 	// (0 = no limit).

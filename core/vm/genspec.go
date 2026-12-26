@@ -100,7 +100,9 @@ func GenForks() []GenFork {
 		}
 		// Activate this field on top of all earlier ones, as a chain does.
 		rv.Field(i).SetBool(true)
-		set, _ := LookupInstructionSet(rules)
+		// SYSCOIN: reflection also visits independent NEVM rule fields. Those
+		// forks use the table loop, not a continuation of the Ethereum schedule.
+		set, _ := ethereumInstructionSet(rules)
 		fork := genFork(strings.TrimPrefix(field.Name, "Is"), field.Name, &set)
 
 		// Skip forks that change nothing over the previous one.

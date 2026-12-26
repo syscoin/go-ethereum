@@ -56,12 +56,18 @@ const (
 	metricsGatheringInterval = 3 * time.Second
 )
 
+// SYSCOIN: preserve backend errors.Is matching while classifying atomic misses.
+var errKeyNotFound = fmt.Errorf("%w: %w", ethdb.ErrKeyNotFound, leveldb.ErrNotFound)
+
 // Database is a persistent key-value store. Apart from basic data storage
 // functionality it also supports batch writes and iterating over the keyspace in
 // binary-alphabetical order.
 type Database struct {
-	fn string      // filename for reporting
-	db *leveldb.DB // LevelDB instance
+	fn       string             // filename for reporting
+	db       *leveldb.DB        // LevelDB instance
+	noSync   bool               // SYSCOIN: disallow durability acknowledgements in unsafe custom mode.
+	readOnly bool               // SYSCOIN: a read-only database cannot acknowledge a durability barrier.
+	storage  *durabilityStorage // SYSCOIN: owns retained WAL writers and the underlying storage.
 
 	compTimeMeter       *metrics.Meter // Meter for measuring the total time spent in database compaction
 	compReadMeter       *metrics.Meter // Meter for measuring the data read during compaction
@@ -120,9 +126,9 @@ func NewCustom(file string, namespace string, customize func(options *opt.Option
 	logger.Info("Allocated cache and file handles", logCtx...)
 
 	// Open the db and recover any potential corruptions
-	db, err := leveldb.OpenFile(file, options)
+	db, store, err := openDurableLevelDB(file, options, false) // SYSCOIN
 	if _, corrupted := err.(*lerrors.ErrCorrupted); corrupted {
-		db, err = leveldb.RecoverFile(file, nil)
+		db, store, err = openDurableLevelDB(file, nil, true) // SYSCOIN
 	}
 	if err != nil {
 		return nil, err
@@ -131,6 +137,9 @@ func NewCustom(file string, namespace string, customize func(options *opt.Option
 	ldb := &Database{
 		fn:       file,
 		db:       db,
+		noSync:   options.GetNoSync(),   // SYSCOIN
+		readOnly: options.GetReadOnly(), // SYSCOIN
+		storage:  store,                 // SYSCOIN
 		log:      logger,
 		quitChan: make(chan chan error),
 	}
@@ -181,7 +190,13 @@ func (db *Database) Close() error {
 		}
 		db.quitChan = nil
 	}
-	return db.db.Close()
+	// SYSCOIN: leveldb.Open does not close caller-owned storage. Stop the engine
+	// first, then release retained journal handles and the filesystem lock.
+	err := db.db.Close()
+	if db.storage != nil {
+		err = errors.Join(err, db.storage.Close())
+	}
+	return err
 }
 
 // Has retrieves if a key is present in the key-value store.
@@ -192,6 +207,10 @@ func (db *Database) Has(key []byte) (bool, error) {
 // Get retrieves the given key if it's present in the key-value store.
 func (db *Database) Get(key []byte) ([]byte, error) {
 	dat, err := db.db.Get(key, nil)
+	// SYSCOIN: only a genuine missing key is normalized; I/O errors are unchanged.
+	if err == leveldb.ErrNotFound {
+		return nil, errKeyNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -328,21 +347,7 @@ func (db *Database) Path() string {
 	return db.fn
 }
 
-// SyncKeyValue flushes all pending writes in the write-ahead-log to disk,
-// ensuring data durability up to that point.
-func (db *Database) SyncKeyValue() error {
-	// In theory, the WAL (Write-Ahead Log) can be explicitly synchronized using
-	// a write operation with SYNC=true. However, there is no dedicated key reserved
-	// for this purpose, and even a nil key (key=nil) is considered a valid
-	// database entry.
-	//
-	// In LevelDB, writes are blocked until the data is written to the WAL, meaning
-	// recent writes won't be lost unless a power failure or system crash occurs.
-	// Additionally, LevelDB is no longer the default database engine and is likely
-	// only used by hash-mode archive nodes. Given this, the durability guarantees
-	// without explicit sync are acceptable in the context of LevelDB.
-	return nil
-}
+// SYSCOIN: SyncKeyValue in durability.go also covers rotated WALs.
 
 // meter periodically retrieves internal leveldb counters and reports them to
 // the metrics subsystem.

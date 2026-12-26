@@ -787,7 +787,34 @@ func TestClientNotificationStorm(t *testing.T) {
 		}
 		defer sub.Unsubscribe()
 
-		// Process each notification, try to run a call in between each of them.
+		echo := func(i int) {
+			t.Helper()
+			var r int
+			if err := client.CallContext(ctx, &r, "nftest_echo", i); err != nil {
+				t.Fatalf("(%d/%d) call error: %v", i, count, err)
+			}
+			if r != i {
+				t.Fatalf("(%d/%d) unexpected echo %d", i, count, r)
+			}
+		}
+
+		if wantError {
+			// SYSCOIN: Keep the channel unread. Draining it between calls makes
+			// overflow depend on the relative speed of the sender and receiver.
+			echo(1)
+			select {
+			case err := <-sub.Err():
+				if err != ErrSubscriptionQueueOverflow {
+					t.Fatalf("got error %v, want %v", err, ErrSubscriptionQueueOverflow)
+				}
+			case <-ctx.Done():
+				t.Fatalf("waiting for subscription overflow: %v", ctx.Err())
+			}
+			echo(2)
+			return
+		}
+
+		// Process each notification, trying a call between each of them.
 		for i := 0; i < count; i++ {
 			select {
 			case val := <-nc:
@@ -795,24 +822,11 @@ func TestClientNotificationStorm(t *testing.T) {
 					t.Fatalf("(%d/%d) unexpected value %d", i, count, val)
 				}
 			case err := <-sub.Err():
-				if wantError && err != ErrSubscriptionQueueOverflow {
-					t.Fatalf("(%d/%d) got error %q, want %q", i, count, err, ErrSubscriptionQueueOverflow)
-				} else if !wantError {
-					t.Fatalf("(%d/%d) got unexpected error %q", i, count, err)
-				}
-				return
+				t.Fatalf("(%d/%d) unexpected subscription error: %v", i, count, err)
+			case <-ctx.Done():
+				t.Fatalf("(%d/%d) waiting for notification: %v", i, count, ctx.Err())
 			}
-			var r int
-			err := client.CallContext(ctx, &r, "nftest_echo", i)
-			if err != nil {
-				if !wantError {
-					t.Fatalf("(%d/%d) call error: %v", i, count, err)
-				}
-				return
-			}
-		}
-		if wantError {
-			t.Fatalf("didn't get expected error")
+			echo(i)
 		}
 	}
 

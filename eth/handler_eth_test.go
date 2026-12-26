@@ -378,7 +378,9 @@ func testTransactionPropagation(t *testing.T, protocol uint) {
 
 		sinks[i].handler.synced.Store(true) // mark synced to accept transactions
 	}
-	// Interconnect all the sink handlers with the source handler
+	// SYSCOIN: A late connection could receive these transactions through
+	// initial sync instead of exercising live propagation.
+	ready := make(chan struct{}, 2*len(sinks))
 	for i, sink := range sinks {
 		sourcePipe, sinkPipe := p2p.MsgPipe()
 		defer sourcePipe.Close()
@@ -390,11 +392,21 @@ func testTransactionPropagation(t *testing.T, protocol uint) {
 		defer sinkPeer.Close()
 
 		go source.handler.runEthPeer(sourcePeer, func(peer *eth.Peer) error {
+			ready <- struct{}{}
 			return eth.Handle((*ethHandler)(source.handler), peer)
 		})
 		go sink.handler.runEthPeer(sinkPeer, func(peer *eth.Peer) error {
+			ready <- struct{}{}
 			return eth.Handle((*ethHandler)(sink.handler), peer)
 		})
+	}
+	deadline := time.After(10 * time.Second)
+	for i := range cap(ready) {
+		select {
+		case <-ready:
+		case <-deadline:
+			t.Fatalf("only %d of %d peer handlers started", i, cap(ready))
+		}
 	}
 	// Subscribe to all the transaction pools
 	txChs := make([]chan core.NewTxsEvent, len(sinks))
@@ -405,10 +417,19 @@ func testTransactionPropagation(t *testing.T, protocol uint) {
 		defer sub.Unsubscribe()
 	}
 	// Fill the source pool with transactions and wait for them at the sinks
+	// SYSCOIN: The real pool recovers senders before admission. Keep that
+	// work outside the propagation deadline on pure-Go 386 as well.
+	signer := types.LatestSigner(source.chain.Config())
 	txs := make([]*types.Transaction, 1024)
 	for nonce := range txs {
 		tx := types.NewTransaction(uint64(nonce), common.Address{}, big.NewInt(0), 100000, big.NewInt(0), nil)
-		tx, _ = types.SignTx(tx, types.HomesteadSigner{}, testKey)
+		tx, err := types.SignTx(tx, types.HomesteadSigner{}, testKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if from, err := types.Sender(signer, tx); err != nil || from != testAddr {
+			t.Fatalf("transaction %d sender %v, error %v", nonce, from, err)
+		}
 		txs[nonce] = tx
 	}
 	source.txpool.Add(txs, false)
@@ -422,6 +443,11 @@ func testTransactionPropagation(t *testing.T, protocol uint) {
 			case <-time.After(2 * time.Second):
 				t.Errorf("sink %d: transaction propagation timed out: have %d, want %d", i, arrived, len(txs))
 				timeout = true
+			}
+		}
+		for _, tx := range txs {
+			if !sinks[i].txpool.Has(tx.Hash()) {
+				t.Fatalf("sink %d missing transaction %s", i, tx.Hash())
 			}
 		}
 	}

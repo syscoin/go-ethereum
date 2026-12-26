@@ -190,6 +190,8 @@ type handler struct {
 
 	handlerStartCh chan struct{}
 	handlerDoneCh  chan struct{}
+	// SYSCOIN: shutdown may precede Core authorization.
+	running atomic.Bool
 }
 
 // newHandler returns a handler for all Ethereum chain management protocol.
@@ -219,6 +221,12 @@ func newHandler(config *handlerConfig) (*handler, error) {
 	if h.downloader.ConfigSyncMode() == ethconfig.SnapSync && (config.Chain.Snapshots() == nil && config.Chain.TrieDB().Scheme() == rawdb.HashScheme) {
 		return nil, errors.New("snap sync not supported with snapshots disabled")
 	}
+	// SYSCOIN: Core owns block import. Keep the event feeds alive while
+	// disabling peer-driven chain sync until normal node shutdown.
+	if h.chain.Config().SyscoinBlock != nil {
+		h.downloader.DisableNEVMSync()
+	}
+
 	fetchTx := func(peer string, hashes []common.Hash) error {
 		p := h.peers.peer(peer)
 		if p == nil {
@@ -500,6 +508,11 @@ func (h *handler) unregisterPeer(id string) {
 }
 
 func (h *handler) Start(maxPeers int) {
+	// SYSCOIN: duplicate authorization must not spawn additional workers.
+	if h.running.Load() {
+		log.Warn("Handler already started")
+		return
+	}
 	h.maxPeers = maxPeers
 
 	// broadcast and announce transactions (only new ones, not resurrected ones)
@@ -523,9 +536,23 @@ func (h *handler) Start(maxPeers int) {
 	// start peer handler tracker
 	h.wg.Add(1)
 	go h.protoTracker()
+	// SYSCOIN: publish readiness after all worker subscriptions exist.
+	h.running.Store(true)
 }
 
 func (h *handler) Stop() {
+	// SYSCOIN: a failed or cancelled authorization has no active subscriptions.
+	if !h.running.Load() {
+		log.Warn("Handler not started or already stopped")
+		h.downloader.Terminate()
+		// Release protocol admission even if delayed startup never reached Start.
+		select {
+		case <-h.quitSync:
+		default:
+			close(h.quitSync)
+		}
+		return
+	}
 	h.txsSub.Unsubscribe() // quits txBroadcastLoop
 	h.blockRange.stop()
 	h.txFetcher.Stop()
@@ -542,7 +569,8 @@ func (h *handler) Stop() {
 	// will exit when they try to register.
 	h.peers.close()
 	h.wg.Wait()
-
+	// SYSCOIN: preserve the lifecycle signal after all workers have exited.
+	h.running.Store(false)
 	log.Info("Ethereum protocol stopped")
 }
 

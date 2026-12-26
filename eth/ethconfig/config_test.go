@@ -17,6 +17,7 @@
 package ethconfig
 
 import (
+	"reflect" // SYSCOIN: match the CLI TOML field-name policy.
 	"strings"
 	"testing"
 
@@ -63,5 +64,28 @@ func TestHistoryModeTOML(t *testing.T) {
 	var broken Config
 	if err := toml.Unmarshal([]byte(`history_mode = "custom"`), &broken); err == nil {
 		t.Error("custom without a point: expected error")
+	}
+}
+
+// SYSCOIN: the Core endpoint must survive config round trips without changing
+// the independent Ethereum engine reorg limit.
+func TestNEVMEndpointTOML(t *testing.T) {
+	// The CLI preserves acronym-heavy field names instead of mapping them
+	// to snake_case using the generic TOML library's default policy.
+	key := func(_ reflect.Type, name string) string { return name }
+	format := toml.Config{NormFieldName: key, FieldToKey: key}
+	cfg := Defaults
+	cfg.NEVMPubEP = "tcp://127.0.0.1:3245"
+	cfg.EngineMaxReorgDepth = 42
+	out, err := format.Marshal(struct{ Eth Config }{cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ Eth Config }
+	if err := format.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Eth.NEVMPubEP != cfg.NEVMPubEP || got.Eth.EngineMaxReorgDepth != cfg.EngineMaxReorgDepth {
+		t.Fatalf("wrong endpoint or engine depth: %q, %d", got.Eth.NEVMPubEP, got.Eth.EngineMaxReorgDepth)
 	}
 }
