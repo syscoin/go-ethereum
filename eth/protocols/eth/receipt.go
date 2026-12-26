@@ -23,6 +23,7 @@ import (
 	"iter"
 	"math/big"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 )
@@ -145,6 +146,14 @@ type ReceiptList struct {
 func NewReceiptList(trs []*types.Receipt) *ReceiptList {
 	rl := new(ReceiptList)
 	for _, tr := range trs {
+		if tr.Type == types.FrameTxType { // SYSCOIN: no summary status or flat log projection on the wire.
+			raw, err := rlp.EncodeToBytes([]any{tr.Type, tr.CumulativeGasUsed, tr.Payer, tr.FrameReceipts})
+			if err != nil {
+				panic(err)
+			}
+			rl.items.AppendRaw(raw)
+			continue
+		}
 		r := newReceipt(tr)
 		encoded, _ := rlp.EncodeToBytes(&r)
 		rl.items.AppendRaw(encoded)
@@ -163,8 +172,8 @@ func (rl *ReceiptList) EncodeRLP(w io.Writer) error {
 }
 
 // EncodeForStorage encodes a list of receipts for the database.
-// It only strips the first element (TxType) from each receipt's
-// raw RLP without the actual decoding and re-encoding.
+// Ordinary receipts only need the first element (TxType) removed.
+// SYSCOIN: Frame receipts additionally need the compact log partition.
 func (rl *ReceiptList) EncodeForStorage() (rlp.RawValue, error) {
 	var out bytes.Buffer
 	w := rlp.NewEncoderBuffer(&out)
@@ -175,9 +184,19 @@ func (rl *ReceiptList) EncodeForStorage() (rlp.RawValue, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bad receipt: %v", err)
 		}
+		if len(content) > 0 && content[0] == types.FrameTxType { // SYSCOIN: only storage flattens Frame logs.
+			if err := storeFrameReceipt(w, content[1:]); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		_, _, rest, err := rlp.Split(content)
 		if err != nil {
 			return nil, fmt.Errorf("bad receipt: %v", err)
+		}
+		// SYSCOIN: ordinary receipts cannot introduce Frame storage metadata.
+		if status, _, err := rlp.SplitString(rest); err != nil || len(status) > common.HashLength {
+			return nil, fmt.Errorf("invalid ordinary receipt status")
 		}
 		inner := w.List()
 		w.Write(rest)
@@ -195,6 +214,11 @@ func (rl *ReceiptList) EncodeForStorage() (rlp.RawValue, error) {
 func (rl *ReceiptList) Derivable() types.DerivableList {
 	var bloomBuf [6]byte
 	return newDerivableRawList(&rl.items, func(data []byte, outbuf *bytes.Buffer) {
+		// SYSCOIN: Frame fields are already canonical after wire validation.
+		if fields, _, err := rlp.SplitList(data); err == nil && len(fields) > 0 && fields[0] == types.FrameTxType {
+			writeFrameTrieValue(outbuf, fields[1:])
+			return
+		}
 		var r Receipt
 		if r.decode(data) != nil {
 			// Write invalid data to corrupt the receipt root
@@ -224,6 +248,14 @@ func (rl *ReceiptList) LogsSize() (uint64, error) {
 		content, _, err := rlp.SplitList(it.Value())
 		if err != nil {
 			return 0, fmt.Errorf("invalid receipt structure: %v", err)
+		}
+		if len(content) > 0 && content[0] == types.FrameTxType { // SYSCOIN: charge logs in all outcomes.
+			n, err := frameLogsSize(content[1:])
+			if err != nil {
+				return 0, err
+			}
+			size += n
+			continue
 		}
 		// then skip over txType, status, cumulativeGasUsed:
 		rest := content
@@ -255,7 +287,7 @@ func blockReceiptsToNetwork(blockReceipts, blockBody rlp.RawValue, q receiptQuer
 	if err != nil {
 		return nil, false, fmt.Errorf("invalid block body: %v", err)
 	}
-	nextTxType, stopTxTypes := iter.Pull(txTypesIter)
+	nextTxType, stopTxTypes := iter.Pull2(txTypesIter)
 	defer stopTxTypes()
 
 	var (
@@ -265,7 +297,7 @@ func blockReceiptsToNetwork(blockReceipts, blockBody rlp.RawValue, q receiptQuer
 	)
 	outer := enc.List()
 	for i := 0; it.Next(); i++ {
-		txType, ok := nextTxType()
+		txType, rawTx, ok := nextTxType()
 		if !ok {
 			return nil, false, fmt.Errorf("block has less txs than receipts (%d)", i)
 		}
@@ -273,7 +305,23 @@ func blockReceiptsToNetwork(blockReceipts, blockBody rlp.RawValue, q receiptQuer
 		if uint64(i) < q.firstIndex {
 			continue
 		}
-		content, _, _ := rlp.SplitList(it.Value())
+		content, _, err := rlp.SplitList(it.Value())
+		if err != nil {
+			return nil, false, err
+		}
+		// SYSCOIN: restore the authoritative partition before sizing a partial response.
+		if txType == types.FrameTxType {
+			var stored types.ReceiptForStorage
+			if err := rlp.DecodeBytes(it.Value(), &stored); err != nil {
+				return nil, false, err
+			}
+			content, err = frameReceiptFields((*types.Receipt)(&stored), rawTx)
+			if err != nil {
+				return nil, false, err
+			}
+		} else if status, _, err := rlp.SplitString(content); err != nil || len(status) > common.HashLength {
+			return nil, false, fmt.Errorf("invalid ordinary storage receipt status")
+		}
 		// Stop appending receipts when they would go over the size limit.
 		// Note we rely on the assumption that the txType is encoded as a single byte,
 		// which is always true because EIP-2718 does not allow tx types > 0x7f.
@@ -297,8 +345,9 @@ func blockReceiptsToNetwork(blockReceipts, blockBody rlp.RawValue, q receiptQuer
 	return out.Bytes(), incomplete, nil
 }
 
-// txTypesInBody parses the transactions list of an encoded block body, returning just the types.
-func txTypesInBody(body rlp.RawValue) (iter.Seq[byte], error) {
+// SYSCOIN: A Frame receipt needs its matching envelope for outcome checks.
+// Other transaction types can still be served without decoding the body.
+func txTypesInBody(body rlp.RawValue) (iter.Seq2[byte, rlp.RawValue], error) {
 	bodyFields, _, err := rlp.SplitList(body)
 	if err != nil {
 		return nil, err
@@ -307,7 +356,7 @@ func txTypesInBody(body rlp.RawValue) (iter.Seq[byte], error) {
 	if err != nil {
 		return nil, err
 	}
-	return func(yield func(byte) bool) {
+	return func(yield func(byte, rlp.RawValue) bool) {
 		for txsIter.Next() {
 			var txType byte
 			switch k, content, _, _ := rlp.Split(txsIter.Value()); k {
@@ -318,7 +367,7 @@ func txTypesInBody(body rlp.RawValue) (iter.Seq[byte], error) {
 					txType = content[0]
 				}
 			}
-			if !yield(txType) {
+			if !yield(txType, txsIter.Value()) {
 				return
 			}
 		}

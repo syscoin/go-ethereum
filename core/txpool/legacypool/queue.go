@@ -151,6 +151,7 @@ func (q *queue) add(tx *types.Transaction) (*common.Hash, error) {
 	return &h, nil
 }
 
+// SYSCOIN: the pending prefix shares a single balance with queued candidates.
 // promoteExecutables iterates over all accounts with queued transactions, selecting
 // for promotion any that are now executable. It also drops any transactions that are
 // deemed too old (nonce too low) or too costly (insufficient funds or over gas limit).
@@ -159,7 +160,7 @@ func (q *queue) add(tx *types.Transaction) (*common.Hash, error) {
 // - all transactions that were removed from the queue and selected for promotion;
 // - all other transactions that were removed from the queue and dropped;
 // - the list of addresses removed.
-func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, currentState *state.StateDB, nonces *noncer) ([]*types.Transaction, []common.Hash, []common.Address) {
+func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, currentState *state.StateDB, nonces *noncer, pending map[common.Address]*list) ([]*types.Transaction, []common.Hash, []common.Address) {
 	// Track the promotable transactions to broadcast them at once
 	var (
 		promotable       []*types.Transaction
@@ -188,7 +189,40 @@ func (q *queue) promoteExecutables(accounts []common.Address, gasLimit uint64, c
 		queuedNofundsMeter.Mark(int64(len(drops)))
 
 		// Gather all executable transactions and promote them
-		readies := list.Ready(nonces.get(addr))
+		// SYSCOIN BEGIN: promotion precedes demotion during a head reset.
+		// Defer promotion when the pending prefix needs trimming first.
+		remaining := currentState.GetBalance(addr).ToBig()
+		pendingValid := true
+		if prefix := pending[addr]; prefix != nil {
+			for _, tx := range prefix.Flatten() {
+				if tx.Nonce() < currentState.GetNonce(addr) {
+					continue
+				}
+				if tx.Gas() > gasLimit || remaining.Sub(remaining, tx.Cost()).Sign() < 0 {
+					pendingValid = false
+					break
+				}
+			}
+		}
+		var readies types.Transactions
+		if pendingValid {
+			readies = list.Ready(nonces.get(addr))
+			for i, tx := range readies {
+				if remaining.Sub(remaining, tx.Cost()).Sign() >= 0 {
+					continue
+				}
+				// Drop just the unaffordable nonce. Later entries remain in
+				// the same queue behind that gap with their original heartbeat.
+				dropped = append(dropped, tx.Hash())
+				queuedNofundsMeter.Mark(1)
+				for _, future := range readies[i+1:] {
+					list.Add(future, q.config.PriceBump)
+				}
+				readies = readies[:i]
+				break
+			}
+		}
+		// SYSCOIN END: apply the cumulative budget before selecting promotions.
 		promotable = append(promotable, readies...)
 		log.Trace("Promoting queued transactions", "count", len(promotable))
 		queuedGauge.Dec(int64(len(readies)))

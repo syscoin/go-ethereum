@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"slices" // SYSCOIN
 	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -39,6 +40,7 @@ func init() {
 }
 
 type callLog struct {
+	source  *types.Log     // SYSCOIN: identify committed logs even when rollback reuses an index.
 	Address common.Address `json:"address"`
 	Topics  []common.Hash  `json:"topics"`
 	Data    hexutil.Bytes  `json:"data"`
@@ -64,6 +66,7 @@ type callFrame struct {
 	// nil if there are non-empty elements after in the struct.
 	Value            *big.Int `json:"value,omitempty" rlp:"optional"`
 	revertedSnapshot bool
+	frameRoot        bool // SYSCOIN: an envelope, not an EVM CALL or CREATE.
 
 	// EIP-8037 settlement of the transaction, set on the top-level frame from
 	// Amsterdam on. Not part of the RLP encoding.
@@ -77,6 +80,9 @@ type callFrame struct {
 }
 
 func (f callFrame) TypeString() string {
+	if f.frameRoot { // SYSCOIN
+		return "FRAME"
+	}
 	return f.Type.String()
 }
 
@@ -129,6 +135,7 @@ type callTracer struct {
 	callstack   []callFrame
 	config      callTracerConfig
 	gasLimit    uint64
+	isFrame     bool // SYSCOIN
 	isAmsterdam bool // whether frames carry an EIP-8037 state gas reservoir
 	depth       int
 	interrupt   atomic.Bool           // Atomic flag to signal execution interruption
@@ -172,6 +179,9 @@ func newCallTracerObject(ctx *tracers.Context, cfg json.RawMessage) (*callTracer
 
 // OnEnter is called when EVM enters a new scope (via call, create or selfdestruct).
 func (t *callTracer) OnEnter(depth int, typ byte, from common.Address, to common.Address, input []byte, gas tracing.Gas, value *big.Int) {
+	if t.isFrame { // SYSCOIN: nest real EVM calls under the envelope.
+		depth++
+	}
 	t.depth = depth
 	if t.config.OnlyTopCall && depth > 0 {
 		return
@@ -203,6 +213,9 @@ func (t *callTracer) OnEnter(depth int, typ byte, from common.Address, to common
 // OnExit is called when EVM exits a scope, even if the scope didn't
 // execute any code.
 func (t *callTracer) OnExit(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+	if t.isFrame { // SYSCOIN
+		depth++
+	}
 	if depth == 0 {
 		t.captureEnd(output, err, reverted)
 		return
@@ -247,6 +260,12 @@ func (t *callTracer) captureEnd(output []byte, err error, reverted bool) {
 func (t *callTracer) OnTxStart(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
 	t.gasLimit = tx.Gas()
 	t.isAmsterdam = env.Rules.IsAmsterdam
+	// SYSCOIN: each EVM invocation starts at depth zero. Proofs and skipped
+	// frames do not invoke the VM, so child positions are not frame indices.
+	t.isFrame = tx.Type() == types.FrameTxType
+	if t.isFrame {
+		t.callstack = append(t.callstack, callFrame{frameRoot: true, From: from, Gas: t.gasLimit})
+	}
 }
 
 func (t *callTracer) OnTxEnd(receipt *types.Receipt, usage *tracing.TxGasUsage, err error) {
@@ -256,6 +275,18 @@ func (t *callTracer) OnTxEnd(receipt *types.Receipt, usage *tracing.TxGasUsage, 
 	}
 	if receipt != nil {
 		t.callstack[0].GasUsed = receipt.GasUsed
+		if t.isFrame { // SYSCOIN: aggregate failure does not undo independent calls.
+			if receipt.Status == types.ReceiptStatusFailed {
+				t.callstack[0].Error = "frame transaction failed"
+			}
+			if t.config.WithLog {
+				committed := make(map[*types.Log]bool, len(receipt.Logs))
+				for _, log := range receipt.Logs {
+					committed[log] = true
+				}
+				retainFrameLogs(&t.callstack[0], committed)
+			}
+		}
 	}
 	if usage != nil {
 		t.callstack[0].RegularGasUsed = &usage.Block.Execution
@@ -287,6 +318,9 @@ func (t *callTracer) OnLog(log *types.Log) {
 		Data:     log.Data,
 		Index:    hexutil.Uint(log.Index),
 		Position: hexutil.Uint(len(t.callstack[len(t.callstack)-1].Calls)),
+	}
+	if t.isFrame { // SYSCOIN
+		l.source = log
 	}
 	t.callstack[len(t.callstack)-1].Logs = append(t.callstack[len(t.callstack)-1].Logs, l)
 }
@@ -324,5 +358,15 @@ func clearFailedLogs(cf *callFrame, parentFailed bool) {
 	}
 	for i := range cf.Calls {
 		clearFailedLogs(&cf.Calls[i], failed)
+	}
+}
+
+// SYSCOIN: a later atomic sibling may roll back a successful call. Its
+// OnExit hook cannot know this yet. The final receipt shares the original
+// StateDB log pointers, even for identical events at a reused log index.
+func retainFrameLogs(call *callFrame, committed map[*types.Log]bool) {
+	call.Logs = slices.DeleteFunc(call.Logs, func(log callLog) bool { return !committed[log.source] })
+	for i := range call.Calls {
+		retainFrameLogs(&call.Calls[i], committed)
 	}
 }

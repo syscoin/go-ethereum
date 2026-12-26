@@ -221,9 +221,9 @@ func TestSyscoinMinerFeeRecipientFlags(t *testing.T) {
 			if err := stack.Start(); err != nil {
 				t.Fatal(err)
 			}
-			block := backend.CreateBlock()
-			if block == nil {
-				t.Fatal("no NEVM block template")
+			block, err := backend.CreateBlock()
+			if err != nil {
+				t.Fatal(err)
 			}
 			if block.Coinbase() != tc.template {
 				t.Errorf("template coinbase = %s, want %s", block.Coinbase(), tc.template)

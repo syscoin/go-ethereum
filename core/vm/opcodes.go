@@ -216,6 +216,16 @@ const (
 	LOG4
 )
 
+// SYSCOIN: type-6 instructions are enabled only by the NEVM frame context.
+const (
+	APPROVE       OpCode = 0xaa
+	TXPARAM       OpCode = 0xb0
+	FRAMEDATALOAD OpCode = 0xb1
+	FRAMEDATACOPY OpCode = 0xb2
+	FRAMEPARAM    OpCode = 0xb3
+	HASCLAIM      OpCode = 0xb4
+)
+
 // 0xd0 range - eof operations.
 const (
 	DATALOAD  OpCode = 0xd0
@@ -423,6 +433,14 @@ var opCodeToString = [256]string{
 	LOG2: "LOG2",
 	LOG3: "LOG3",
 	LOG4: "LOG4",
+
+	// SYSCOIN: Name the gated instructions in traces.
+	APPROVE:       "APPROVE",
+	TXPARAM:       "TXPARAM",
+	FRAMEDATALOAD: "FRAMEDATALOAD",
+	FRAMEDATACOPY: "FRAMEDATACOPY",
+	FRAMEPARAM:    "FRAMEPARAM",
+	HASCLAIM:      "HASCLAIM",
 
 	// 0xd range - eof ops.
 	DATALOAD:  "DATALOAD",
@@ -640,6 +658,14 @@ var stringToOp = map[string]OpCode{
 	"REVERT":          REVERT,
 	"INVALID":         INVALID,
 	"SELFDESTRUCT":    SELFDESTRUCT,
+
+	// SYSCOIN: Keep assembler names in sync with Frame traces.
+	"APPROVE":       APPROVE,
+	"TXPARAM":       TXPARAM,
+	"FRAMEDATALOAD": FRAMEDATALOAD,
+	"FRAMEDATACOPY": FRAMEDATACOPY,
+	"FRAMEPARAM":    FRAMEPARAM,
+	"HASCLAIM":      HASCLAIM,
 
 	// SYSCOIN: accept NEVM disassembly for round trips.
 	"SYSBLOCKHASH": SYSBLOCKHASH,

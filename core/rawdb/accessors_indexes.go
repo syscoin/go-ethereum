@@ -159,7 +159,17 @@ func findTxInBlockBody(blockbody rlp.RawValue, target common.Hash) (*types.Trans
 		if kind == rlp.List { // Legacy transaction
 			txHashPayload = txRLP
 		}
-		if crypto.Keccak256Hash(txHashPayload) == target {
+		// SYSCOIN: only a Frame uses a signing-hash and proof-digest ID.
+		// Its raw trie leaf hash must never be accepted as a lookup alias.
+		if len(txHashPayload) != 0 && txHashPayload[0] == types.FrameTxType {
+			var tx types.Transaction
+			if err := tx.UnmarshalBinary(txHashPayload); err != nil {
+				return nil, 0, err
+			}
+			if tx.Hash() == target {
+				return &tx, txIndex, nil
+			}
+		} else if crypto.Keccak256Hash(txHashPayload) == target {
 			var tx types.Transaction
 			if err := rlp.DecodeBytes(txRLP, &tx); err != nil {
 				return nil, 0, err

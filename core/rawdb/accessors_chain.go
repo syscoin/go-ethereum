@@ -19,6 +19,7 @@ package rawdb
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
@@ -32,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
+	"github.com/syscoin/syscoinwire/syscoin/wire"
 )
 
 const (
@@ -51,6 +53,37 @@ func ReadCanonicalHash(db ethdb.Reader, number uint64) common.Hash {
 		return nil
 	})
 	return common.BytesToHash(data)
+}
+
+// ReadCanonicalHashWithError distinguishes an absent mapping from a failed or
+// malformed lookup, including when the canonical hash lives in the freezer.
+func ReadCanonicalHashWithError(db ethdb.Reader, number uint64) (common.Hash, error) {
+	var data []byte
+	err := db.ReadAncients(func(reader ethdb.AncientReaderOp) error {
+		// SYSCOIN: v1.17 hash rows are retained from zero, independently of
+		// body, receipt and block access list pruning.
+		frozen, err := reader.Ancients()
+		if err != nil && !errors.Is(err, errNotSupported) {
+			return err
+		}
+		if err == nil && number < frozen {
+			data, err = reader.Ancient(ChainFreezerHashTable, number)
+			if err == nil && len(data) != common.HashLength {
+				return fmt.Errorf("invalid ancient canonical hash length %d", len(data))
+			}
+		} else {
+			data, err = readExecutionValue(db, headerHashKey(number), common.HashLength)
+		}
+		return err
+	})
+	if err != nil {
+		return common.Hash{}, err
+	}
+	hash := common.BytesToHash(data)
+	if data != nil && hash == (common.Hash{}) {
+		return common.Hash{}, errors.New("invalid zero canonical hash")
+	}
+	return hash, nil
 }
 
 // WriteCanonicalHash stores the hash assigned to a canonical block number.
@@ -543,6 +576,25 @@ func ReadRawReceipts(db ethdb.Reader, hash common.Hash, number uint64) types.Rec
 	return receipts
 }
 
+// SYSCOIN: ReadRawReceiptsFromKVWithError requires a readable receipt record
+// for managed disconnect, which already refuses frozen blocks. Missing or
+// corrupt receipts must not become a successful rollback without removed logs.
+func ReadRawReceiptsFromKVWithError(db ethdb.KeyValueReader, hash common.Hash, number uint64) (types.Receipts, error) {
+	data, err := db.Get(blockReceiptsKey(number, hash))
+	if err != nil {
+		return nil, err
+	}
+	var stored []*types.ReceiptForStorage
+	if err := rlp.DecodeBytes(data, &stored); err != nil {
+		return nil, err
+	}
+	receipts := make(types.Receipts, len(stored))
+	for i, receipt := range stored {
+		receipts[i] = (*types.Receipt)(receipt)
+	}
+	return receipts, nil
+}
+
 // ReadReceipts retrieves all the transaction receipts belonging to a block, including
 // its corresponding metadata fields. If it is unable to populate these metadata
 // fields then nil is returned.
@@ -836,57 +888,464 @@ func ReadDataHashesRLP(db ethdb.Reader, number uint64) rlp.RawValue {
 	return data
 }
 
-// ReadRawDataHashes retrieves all the data hashes belonging to a block.
-func ReadRawDataHashes(db ethdb.Reader, number uint64) []*common.Hash {
-	// Retrieve the flattened datahash slice
-	data := ReadDataHashesRLP(db, number)
-	if len(data) == 0 {
-		return nil
-	}
-	dataHashes := []*common.Hash{}
-	if err := rlp.DecodeBytes(data, &dataHashes); err != nil {
-		log.Error("Invalid datahash array RLP", "number", number, "err", err)
-		return nil
-	}
-	return dataHashes
+// SYSCOIN: Data-hash membership is consensus-visible through a precompile. Keep the
+// canonical database authoritative; an in-memory cache must never extend membership.
+const (
+	dataHashIndexVersion = byte(1)
+	dataHashIndexSize    = 17 // version + indexed head + retained-history floor
+)
+
+type dataHashIndexState struct {
+	head         uint64
+	historyFloor uint64
 }
 
-func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, dataHashes []*common.Hash) {
-	// prune older data hashes after a safe amount of blocks
-	if n > DataBlockLimit {
-		DeleteDataHashes(dbw, dbr, n-DataBlockLimit)
-	}
-	if len(dataHashes) == 0 {
-		return
-	}
-	bytes, err := rlp.EncodeToBytes(dataHashes)
+type dataHashIndexReader interface {
+	ethdb.Reader
+	ethdb.Iteratee
+}
+
+func readDataHashIndexState(db ethdb.KeyValueReader) (dataHashIndexState, bool, error) {
+	exists, err := db.Has(dataHashIndexStateKey)
 	if err != nil {
-		log.Crit("Failed to encode block dataHashes", "err", err)
+		return dataHashIndexState{}, false, err
 	}
-	// Store the flattened datahash slice
-	if err := dbw.Put(dataHashesKey(n), bytes); err != nil {
-		log.Crit("Failed to store block dataHashes", "err", err)
+	if !exists {
+		return dataHashIndexState{}, false, nil
 	}
-	for _, dataHash := range dataHashes {
-		if err := dbw.Put(dataHashKey(*dataHash), []byte{0}); err != nil {
-			log.Crit("Failed to write dataHash", "err", err)
+	data, err := db.Get(dataHashIndexStateKey)
+	if err != nil {
+		return dataHashIndexState{}, false, err
+	}
+	if len(data) != dataHashIndexSize {
+		return dataHashIndexState{}, false, fmt.Errorf("invalid data-hash index state size %d", len(data))
+	}
+	if data[0] != dataHashIndexVersion {
+		return dataHashIndexState{}, false, fmt.Errorf("unsupported data-hash index version %d", data[0])
+	}
+	return dataHashIndexState{
+		head:         binary.BigEndian.Uint64(data[1:9]),
+		historyFloor: binary.BigEndian.Uint64(data[9:17]),
+	}, true, nil
+}
+
+func writeDataHashIndexState(db ethdb.KeyValueWriter, state dataHashIndexState) error {
+	data := make([]byte, dataHashIndexSize)
+	data[0] = dataHashIndexVersion
+	binary.BigEndian.PutUint64(data[1:9], state.head)
+	binary.BigEndian.PutUint64(data[9:17], state.historyFloor)
+	return db.Put(dataHashIndexStateKey, data)
+}
+
+func dataHashWindowStart(head uint64) uint64 {
+	// Genesis is never delivered through NEVMBlockConnect and cannot contain a
+	// data-hash journal. At head DataBlockLimit it is therefore harmless that the
+	// arithmetic window starts at block 1 while pruning begins on the next block.
+	if head >= DataBlockLimit {
+		return head - DataBlockLimit + 1
+	}
+	return 0
+}
+
+// Hashes are binary strings so the same bytes identify a journal entry and its
+// refcount. Ordinary hashes keep their original RLP and database keys. Receipts
+// retain the wire tag, even if the digest also appears as an ordinary DA hash.
+type dataHashJournal []string
+
+func validPoDAEntry(entry string) bool {
+	return len(entry) == common.HashLength || (len(entry) == common.HashLength+1 && entry[0] == wire.NativeProofReceipt)
+}
+
+func proofEntry(hash common.Hash) string {
+	return string([]byte{wire.NativeProofReceipt}) + string(hash[:])
+}
+
+// Refcounts and journals keep their original keys. Historical lookups need
+// fixed-width prefixes so a 32-byte DA hash cannot prefix a tagged receipt.
+func podaHeightPrefix(entry string) []byte {
+	if len(entry) == common.HashLength {
+		return podaKey("\x00" + entry)
+	}
+	return podaKey(entry)
+}
+
+func (entries dataHashJournal) indexHeights(db ethdb.KeyValueWriter, number uint64, remove bool) error {
+	for _, entry := range entries {
+		key := binary.BigEndian.AppendUint64(podaHeightPrefix(entry), number)
+		if remove {
+			if err := db.Delete(key); err != nil {
+				return err
+			}
+		} else if err := db.Put(key, []byte{1}); err != nil {
+			return err
 		}
 	}
+	return nil
 }
-func DeleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) []*common.Hash {
-	dataHashes := ReadRawDataHashes(dbr, n)
-	if len(dataHashes) == 0 {
+
+func (entries dataHashJournal) ordinary() []*common.Hash {
+	var hashes []*common.Hash
+	for _, entry := range entries {
+		if len(entry) == common.HashLength {
+			hash := common.Hash([]byte(entry))
+			hashes = append(hashes, &hash)
+		}
+	}
+	return hashes
+}
+
+func readDataHashesWithCompleteness(db ethdb.Reader, number uint64, required bool) (dataHashJournal, error) {
+	data, err := db.Get(dataHashesKey(number))
+	if errors.Is(err, ethdb.ErrKeyNotFound) {
+		if required {
+			return nil, fmt.Errorf("missing data-hash journal at block %d; rebuild from canonical Syscoin block data", number)
+		}
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var hashes dataHashJournal
+	if err := rlp.DecodeBytes(data, &hashes); err != nil {
+		return nil, fmt.Errorf("invalid data-hash array RLP at block %d: %w", number, err)
+	}
+	for i, hash := range hashes {
+		if !validPoDAEntry(hash) {
+			return nil, fmt.Errorf("invalid data hash at block %d index %d", number, i)
+		}
+	}
+	return hashes, nil
+}
+
+// SYSCOIN: only genesis is known to be empty without a Core journal. This
+// holds for legacy databases too, where a lost record is indistinguishable
+// from a height at which no record was written.
+func readCompleteDataHashes(db ethdb.Reader, number uint64) (dataHashJournal, error) {
+	hashes, err := readDataHashesWithCompleteness(db, number, number != 0)
+	if err == nil && number == 0 && len(hashes) != 0 {
+		return nil, fmt.Errorf("unexpected data-hash journal entries at genesis")
+	}
+	return hashes, err
+}
+
+// ReadRawDataHashes retrieves all the data hashes belonging to a block.
+func ReadRawDataHashes(db ethdb.Reader, number uint64) []*common.Hash {
+	hashes, err := readDataHashesWithCompleteness(db, number, false)
+	if err != nil {
+		log.Error("Failed to read block data hashes", "number", number, "err", err)
 		return nil
 	}
-	for _, dataHash := range dataHashes {
-		if err := dbw.Delete(dataHashKey(*dataHash)); err != nil {
-			log.Crit("Failed to delete dataHashKey", "err", err)
+	return hashes.ordinary()
+}
+
+func writeDataHashJournal(db ethdb.KeyValueWriter, number uint64, hashes dataHashJournal) error {
+	encoded, err := rlp.EncodeToBytes(hashes)
+	if err != nil {
+		return err
+	}
+	return db.Put(dataHashesKey(number), encoded)
+}
+
+func readDataHashRefCount(db ethdb.KeyValueReader, hash common.Hash) (uint64, error) {
+	return readPoDARefCount(db, dataHashKey(hash))
+}
+
+func readPoDARefCount(db ethdb.KeyValueReader, key []byte) (uint64, error) {
+	// SYSCOIN: one lookup keeps expiry/disconnect from racing a prior Has check.
+	data, err := db.Get(key)
+	if errors.Is(err, ethdb.ErrKeyNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if len(data) != 8 {
+		return 0, fmt.Errorf("invalid data-hash refcount length %d", len(data))
+	}
+	count := binary.BigEndian.Uint64(data)
+	if count == 0 {
+		return 0, fmt.Errorf("zero data-hash refcount")
+	}
+	return count, nil
+}
+
+type dataHashDelta struct{ add, remove uint64 }
+
+func collectDataHashDeltas(deltas map[string]dataHashDelta, hashes dataHashJournal, add bool) error {
+	for _, hash := range hashes {
+		delta := deltas[hash]
+		counter := &delta.remove
+		if add {
+			counter = &delta.add
+		}
+		if *counter == ^uint64(0) {
+			return fmt.Errorf("data-hash delta overflow for %x", hash)
+		}
+		*counter = *counter + 1
+		deltas[hash] = delta
+	}
+	return nil
+}
+
+func applyDataHashDeltas(dbw ethdb.KeyValueWriter, dbr ethdb.KeyValueReader, deltas map[string]dataHashDelta) error {
+	for hash, delta := range deltas {
+		count, err := readPoDARefCount(dbr, podaKey(hash))
+		if err != nil {
+			return fmt.Errorf("read data-hash refcount %x: %w", hash, err)
+		}
+		if delta.remove > count {
+			return fmt.Errorf("data-hash refcount underflow for %x", hash)
+		}
+		count -= delta.remove
+		if ^uint64(0)-count < delta.add {
+			return fmt.Errorf("data-hash refcount overflow for %x", hash)
+		}
+		count += delta.add
+		if count == 0 {
+			if err := dbw.Delete(podaKey(hash)); err != nil {
+				return err
+			}
+			continue
+		}
+		var encoded [8]byte
+		binary.BigEndian.PutUint64(encoded[:], count)
+		if err := dbw.Put(podaKey(hash), encoded[:]); err != nil {
+			return err
 		}
 	}
-	if err := dbw.Delete(dataHashesKey(n)); err != nil {
-		log.Crit("Failed to delete dataHashesKey", "err", err)
+	return nil
+}
+
+// RebuildDataHashIndex reconstructs consensus-visible membership from the
+// retained per-height journal. Callers commit dbw atomically with any head move.
+func RebuildDataHashIndex(dbw ethdb.KeyValueWriter, dbr dataHashIndexReader, head uint64) error {
+	state, initialized, err := readDataHashIndexState(dbr)
+	if err != nil {
+		return err
 	}
-	return dataHashes
+	if initialized && head > state.head {
+		return fmt.Errorf("data-hash index trails canonical head: indexed=%d canonical=%d", state.head, head)
+	}
+	start := dataHashWindowStart(head)
+	if head == 0 {
+		// Resetting to genesis is always reconstructable: genesis cannot carry
+		// NEVM data hashes, and subsequent Core connects rebuild the journal.
+		state.historyFloor = 0
+	} else if !initialized {
+		state.historyFloor = start
+	} else if start < state.historyFloor {
+		return fmt.Errorf("data-hash history unavailable: requested window starts at %d, retained floor is %d", start, state.historyFloor)
+	}
+
+	iterator := dbr.NewIterator(dataHashKeyPrefix, nil)
+	for iterator.Next() {
+		key := iterator.Key()
+		entry := key[len(dataHashKeyPrefix):]
+		height := len(entry) == 1+common.HashLength+8 && (entry[0] == 0 || entry[0] == wire.NativeProofReceipt)
+		if validPoDAEntry(string(entry)) || height {
+			if err := dbw.Delete(bytes.Clone(key)); err != nil {
+				iterator.Release()
+				return err
+			}
+		}
+	}
+	if err := iterator.Error(); err != nil {
+		iterator.Release()
+		return err
+	}
+	iterator.Release()
+
+	counts := make(map[string]uint64)
+	for number := state.historyFloor; ; number++ {
+		hashes, err := readCompleteDataHashes(dbr, number)
+		if err != nil {
+			return err
+		}
+		if err := hashes.indexHeights(dbw, number, false); err != nil {
+			return err
+		}
+		if number < start {
+			continue
+		}
+		for _, hash := range hashes {
+			if counts[hash] == ^uint64(0) {
+				return fmt.Errorf("data-hash refcount overflow for %x", hash)
+			}
+			counts[hash]++
+		}
+		if number == head {
+			break
+		}
+	}
+	for hash, count := range counts {
+		var encoded [8]byte
+		binary.BigEndian.PutUint64(encoded[:], count)
+		if err := dbw.Put(podaKey(hash), encoded[:]); err != nil {
+			return err
+		}
+	}
+	state.head = head
+	return writeDataHashIndexState(dbw, state)
+}
+
+// EnsureDataHashIndex atomically migrates or repairs the index at node startup.
+func EnsureDataHashIndex(db ethdb.Database, head uint64) error {
+	batch := db.NewBatch()
+	if err := RebuildDataHashIndex(batch, db, head); err != nil {
+		return err
+	}
+	return batch.Write()
+}
+
+// SYSCOIN: WriteDataHashes stages the canonical DA append. The caller must
+// discard its batch on error so the index and the paired head advance together.
+func WriteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64, hashes []*common.Hash, proofs ...*common.Hash) error {
+	state, initialized, err := readDataHashIndexState(dbr)
+	if err != nil {
+		return err
+	}
+	if !initialized {
+		return fmt.Errorf("data-hash index is not initialized")
+	}
+	dataHashes := make(dataHashJournal, 0, len(hashes)+len(proofs))
+	for i, hash := range hashes {
+		if hash == nil {
+			return fmt.Errorf("nil data hash at index %d", i)
+		}
+		dataHashes = append(dataHashes, string(hash[:]))
+	}
+	for i, proof := range proofs {
+		if proof == nil {
+			return fmt.Errorf("nil proof receipt at index %d", i)
+		}
+		dataHashes = append(dataHashes, proofEntry(*proof))
+	}
+	deltas := make(map[string]dataHashDelta)
+	switch {
+	case n == state.head:
+		previous, err := readCompleteDataHashes(dbr, n)
+		if err != nil {
+			return err
+		}
+		// SYSCOIN: only an exact retry is idempotent. A replacement must first
+		// disconnect the old canonical height and then append its new pairing.
+		if !slices.Equal(previous, dataHashes) {
+			return fmt.Errorf("conflicting data-hash retry at height %d", n)
+		}
+		return nil
+	case state.head != ^uint64(0) && n == state.head+1:
+		if n > DataBlockLimit {
+			expired, err := readCompleteDataHashes(dbr, n-DataBlockLimit)
+			if err != nil {
+				return err
+			}
+			if err := collectDataHashDeltas(deltas, expired, false); err != nil {
+				return err
+			}
+		}
+		if n > 2*DataBlockLimit {
+			oldest := n - 2*DataBlockLimit
+			if state.historyFloor <= oldest {
+				retired, err := readCompleteDataHashes(dbr, oldest)
+				if err != nil {
+					return err
+				}
+				if err := retired.indexHeights(dbw, oldest, true); err != nil {
+					return err
+				}
+				state.historyFloor = oldest + 1
+			}
+			if err := dbw.Delete(dataHashesKey(oldest)); err != nil {
+				return err
+			}
+		}
+		state.head = n
+	default:
+		return fmt.Errorf("non-sequential data-hash write: indexed head=%d write=%d", state.head, n)
+	}
+	if err := collectDataHashDeltas(deltas, dataHashes, true); err != nil {
+		return err
+	}
+	if err := dataHashes.indexHeights(dbw, n, false); err != nil {
+		return err
+	}
+	if err := writeDataHashJournal(dbw, n, dataHashes); err != nil {
+		return err
+	}
+	if err := applyDataHashDeltas(dbw, dbr, deltas); err != nil {
+		return err
+	}
+	return writeDataHashIndexState(dbw, state)
+}
+
+func deleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) ([]*common.Hash, error) {
+	state, initialized, err := readDataHashIndexState(dbr)
+	if err != nil {
+		return nil, err
+	}
+	if !initialized {
+		return nil, fmt.Errorf("data-hash index is not initialized")
+	}
+	if n == 0 || n != state.head {
+		return nil, fmt.Errorf("non-tail data-hash delete: indexed head=%d delete=%d", state.head, n)
+	}
+	removed, err := readCompleteDataHashes(dbr, n)
+	if err != nil {
+		return nil, err
+	}
+	deltas := make(map[string]dataHashDelta)
+	if err := collectDataHashDeltas(deltas, removed, false); err != nil {
+		return nil, err
+	}
+	if n > DataBlockLimit {
+		restoredNumber := n - DataBlockLimit
+		if restoredNumber < state.historyFloor {
+			return nil, fmt.Errorf("data-hash history unavailable at block %d (retained floor %d); resync required", restoredNumber, state.historyFloor)
+		}
+		restored, err := readCompleteDataHashes(dbr, restoredNumber)
+		if err != nil {
+			return nil, err
+		}
+		if err := collectDataHashDeltas(deltas, restored, true); err != nil {
+			return nil, err
+		}
+	}
+	if err := removed.indexHeights(dbw, n, true); err != nil {
+		return nil, err
+	}
+	if err := dbw.Delete(dataHashesKey(n)); err != nil {
+		return nil, err
+	}
+	if err := applyDataHashDeltas(dbw, dbr, deltas); err != nil {
+		return nil, err
+	}
+	state.head--
+	if err := writeDataHashIndexState(dbw, state); err != nil {
+		return nil, err
+	}
+	return removed.ordinary(), nil
+}
+
+func DeleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) []*common.Hash {
+	hashes, err := TryDeleteDataHashes(dbw, dbr, n)
+	if err != nil {
+		log.Crit("Failed to roll back data-hash index", "number", n, "err", err)
+	}
+	return hashes
+}
+
+// SYSCOIN: TryDeleteDataHashes applies a tail rollback to dbw and returns
+// recoverable history or database errors. Callers may pass an uncommitted batch
+// to preflight the rollback before moving the canonical head.
+func TryDeleteDataHashes(dbw ethdb.KeyValueWriter, dbr ethdb.Reader, n uint64) ([]*common.Hash, error) {
+	return deleteDataHashes(dbw, dbr, n)
+}
+
+// DeleteDataHashesJournal removes a disconnected height before a full index rebuild.
+func DeleteDataHashesJournal(dbw ethdb.KeyValueWriter, n uint64) {
+	if err := dbw.Delete(dataHashesKey(n)); err != nil {
+		log.Crit("Failed to delete data-hash journal", "number", n, "err", err)
+	}
 }
 func ReadSYSHash(db ethdb.Reader, n uint64) []byte {
 	data, err := db.Get(blockNumToSysKey(n))
@@ -968,8 +1427,13 @@ func DeleteBTCCheckpointIndexByBlockNumber(db ethdb.KeyValueWriter, n uint64) {
 	}
 }
 func ReadDataHash(db ethdb.Reader, hash common.Hash) []byte {
-	data, err := db.Get(dataHashKey(hash))
-	if data == nil || err != nil {
+	count, err := readDataHashRefCount(db, hash)
+	if err != nil {
+		// SYSCOIN: this result feeds a consensus-visible precompile. Corrupt or
+		// mixed-schema state must stop the node, not be interpreted as absence.
+		log.Crit("Failed to read data-hash refcount", "hash", hash, "err", err)
+	}
+	if count == 0 {
 		return []byte{}
 	}
 	return hash.Bytes()
@@ -1161,29 +1625,36 @@ func ReadBadBlockWithDetails(db ethdb.Reader, hash common.Hash) *BadBlockDetails
 
 // WriteBadBlock serializes the bad block into the database. If the cumulated
 // bad blocks exceeds the limitation, the oldest will be dropped.
-func WriteBadBlock(db ethdb.KeyValueStore, block *types.Block) {
-	WriteBadBlockWithDetails(db, block, nil)
+// SYSCOIN: Preserve the original validation error and any existing entries
+// if the diagnostic store is unavailable.
+func WriteBadBlock(db ethdb.KeyValueStore, block *types.Block) error {
+	return writeBadBlock(db, block, nil)
 }
 
 // WriteBadBlockWithDetails serializes a bad block into the database together with
 // the execution detail recorded for it, which may be nil for blocks that carry
 // none.
 func WriteBadBlockWithDetails(db ethdb.KeyValueStore, block *types.Block, detail *ExecutionDetail) {
-	blob, err := db.Get(badBlockKey)
-	if err != nil {
-		log.Warn("Failed to load old bad blocks", "error", err)
+	if err := writeBadBlock(db, block, detail); err != nil {
+		log.Warn("Failed to save bad block", "hash", block.Hash(), "err", err)
 	}
+}
+
+// SYSCOIN: allow the importing caller to report diagnostic failures separately.
+func writeBadBlock(db ethdb.KeyValueStore, block *types.Block, detail *ExecutionDetail) error {
+	blob, err := db.Get(badBlockKey)
 	var badBlocks []*badBlock
-	if len(blob) > 0 {
+	if err == nil {
 		if err := rlp.DecodeBytes(blob, &badBlocks); err != nil {
-			log.Warn("Discarding undecodable bad block history", "error", err)
-			badBlocks = nil
+			return fmt.Errorf("decode old bad blocks: %w", err)
 		}
+	} else if !errors.Is(err, ethdb.ErrKeyNotFound) {
+		return fmt.Errorf("load old bad blocks: %w", err)
 	}
 	for _, b := range badBlocks {
 		if b.Header.Number.Uint64() == block.NumberU64() && b.Header.Hash() == block.Hash() {
 			log.Info("Skip duplicated bad block", "number", block.NumberU64(), "hash", block.Hash())
-			return
+			return nil
 		}
 	}
 	// A block's access list is not part of its RLP encoding, so the
@@ -1207,11 +1678,9 @@ func WriteBadBlockWithDetails(db ethdb.KeyValueStore, block *types.Block, detail
 	}
 	data, err := rlp.EncodeToBytes(badBlocks)
 	if err != nil {
-		log.Crit("Failed to encode bad blocks", "err", err)
+		return fmt.Errorf("encode bad blocks: %w", err)
 	}
-	if err := db.Put(badBlockKey, data); err != nil {
-		log.Crit("Failed to write bad blocks", "err", err)
-	}
+	return db.Put(badBlockKey, data)
 }
 
 // ReadHeadHeader returns the current canonical head header.

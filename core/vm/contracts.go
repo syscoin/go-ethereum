@@ -214,7 +214,13 @@ func init() {
 // precompile result cache, forks reusing a set share its cache entries.
 func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
-	// SYSCOIN: Nexus extends the native lookup set independently of Ethereum.
+	// SYSCOIN: proof receipts are gated separately from the original Nexus reads.
+	case rules.IsNEVMFrames && rules.IsProofReceipt:
+		return &precompiledContractsFramesReceipt
+	case rules.IsNEVMFrames:
+		return &precompiledContractsFrames
+	case rules.IsProofReceipt:
+		return &precompiledContractsProofReceipt
 	case rules.IsNexus:
 		return &PrecompiledContractsNexus
 	case rules.IsBogota:
@@ -247,7 +253,13 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 // ActivePrecompiles returns the precompile addresses enabled with the current configuration.
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
-	// SYSCOIN: Nexus extends the native lookup set independently of Ethereum.
+	// SYSCOIN: proof receipts are gated separately from the original Nexus reads.
+	case rules.IsNEVMFrames && rules.IsProofReceipt:
+		return precompiledAddressesFramesReceipt
+	case rules.IsNEVMFrames:
+		return precompiledAddressesFrames
+	case rules.IsProofReceipt:
+		return precompiledAddressesProofReceipt
 	case rules.IsNexus:
 		return PrecompiledAddressesNexus
 	case rules.IsBogota:

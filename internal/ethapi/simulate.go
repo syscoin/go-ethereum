@@ -32,6 +32,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/consensus"
+	"github.com/ethereum/go-ethereum/consensus/misc"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	"github.com/ethereum/go-ethereum/core"
@@ -277,7 +278,8 @@ func (b *gasBudget) consume(amount uint64) error {
 // simulator is a stateful object that simulates a series of blocks.
 // it is not safe for concurrent use.
 type simulator struct {
-	selector       rpc.BlockNumberOrHash // SYSCOIN: pending base state precedes its Core pairing.
+	selector       rpc.BlockNumberOrHash
+	pairedBase     *ChainContext
 	b              Backend
 	state          *state.StateDB
 	base           *types.Header
@@ -306,6 +308,8 @@ func (sim *simulator) execute(ctx context.Context, blocks []simBlock) ([]*simBlo
 	// this makes sure resources are cleaned up.
 	defer cancel()
 
+	// SYSCOIN: Share one historical view across blocks within the simulation deadline.
+	sim.pairedBase = callChainContext(ctx, sim.b, sim.selector)
 	var err error
 	blocks, err = sim.sanitizeChain(blocks)
 	if err != nil {
@@ -362,12 +366,17 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 		}
 		header.ExcessBlobGas = &excess
 	}
-	blockContext := core.NewEVMBlockContext(header, sim.newSimulatedChainContext(ctx, headers), nil)
+	chainContext := sim.newSimulatedChainContext(ctx, headers)
+	blockContext := core.NewEVMBlockContext(header, chainContext, nil)
 	if block.BlockOverrides.BlobBaseFee != nil {
 		blockContext.BlobBaseFee = block.BlockOverrides.BlobBaseFee.ToInt()
 	}
 	precompiles := sim.activePrecompiles(header)
 
+	// SYSCOIN: run canonical vault migrations before applying caller overrides.
+	if sim.chainConfig.IsSyscoin(header.Number) {
+		misc.ApplyBlockHardForks(sim.chainConfig, header.Number, sim.state)
+	}
 	// State overrides are applied prior to execution of a block
 	if err := block.StateOverrides.Apply(sim.state, precompiles); err != nil {
 		return nil, nil, nil, err
@@ -445,6 +454,12 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 			msg.SkipExecutionGasCapCheck()
 		}
 		result, err := applyMessageWithEVM(ctx, evm, msg, timeout, gp)
+		if readErr := chainContext.Error(); readErr != nil {
+			return nil, nil, nil, readErr
+		}
+		if stateErr := sim.state.Error(); stateErr != nil {
+			return nil, nil, nil, stateErr
+		}
 		if err != nil {
 			txErr := txValidationError(err)
 			return nil, nil, nil, txErr
@@ -492,7 +507,6 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	}
 	// Assign total consumed gas to the header
 	header.GasUsed = gp.Used()
-	// SYSCOIN: NEVM headers omit Ethereum blob accounting.
 	if !sim.chainConfig.IsSyscoin(header.Number) && sim.chainConfig.IsCancun(header.Number, header.Time) {
 		header.BlobGasUsed = &blobGasUsed
 	}
@@ -503,7 +517,6 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	// Withdrawals are a post-Shanghai field. Attaching a non-nil withdrawals
 	// slice would cause types.NewBlock to populate WithdrawalsHash on the
 	// header and emit withdrawals fields for pre-Shanghai blocks.
-	// SYSCOIN: NEVM has no consensus-layer withdrawals.
 	if !sim.chainConfig.IsSyscoin(header.Number) && sim.chainConfig.IsShanghai(header.Number, header.Time) {
 		blockBody.Withdrawals = *block.BlockOverrides.Withdrawals
 	}
@@ -525,6 +538,12 @@ func (sim *simulator) processBlock(ctx context.Context, block *simBlock, header,
 	// Assemble the block
 	b := core.AssembleBlock(chainHeadReader, header, sim.state, blockBody, receipts, blockAccessList)
 
+	if readErr := chainContext.Error(); readErr != nil {
+		return nil, nil, nil, readErr
+	}
+	if stateErr := sim.state.Error(); stateErr != nil {
+		return nil, nil, nil, stateErr
+	}
 	repairLogs(callResults, b.Hash())
 	return b, callResults, senders, nil
 }
@@ -659,13 +678,13 @@ func (sim *simulator) makeHeaders(blocks []simBlock) ([]*types.Header, error) {
 		timestamp := (uint64)(*overrides.Time)
 
 		var withdrawalsHash *common.Hash
-		// SYSCOIN
+		// SYSCOIN: NEVM blocks omit Ethereum withdrawal and blob fields.
 		if !sim.chainConfig.IsSyscoin(number) && sim.chainConfig.IsShanghai(number, timestamp) {
 			withdrawalsHash = &types.EmptyWithdrawalsHash
 		}
 
 		var parentBeaconRoot *common.Hash
-		// SYSCOIN
+		// SYSCOIN: NEVM blocks omit Ethereum withdrawal and blob fields.
 		if !sim.chainConfig.IsSyscoin(number) && sim.chainConfig.IsCancun(number, timestamp) {
 			parentBeaconRoot = &common.Hash{}
 			if overrides.BeaconRoot != nil {
@@ -704,18 +723,19 @@ func (sim *simulator) makeHeaders(blocks []simBlock) ([]*types.Header, error) {
 }
 
 func (sim *simulator) newSimulatedChainContext(ctx context.Context, headers []*types.Header) *ChainContext {
-	// SYSCOIN: every synthetic block sees the same checkpoints as the selected base.
-	return callChainContext(ctx, &simBackend{
-		base:    sim.base,
-		b:       sim.b,
-		headers: headers,
-	}, sim.selector, sim.base)
+	return NewChainContext(ctx, &simBackend{
+		base:       sim.base,
+		pairedBase: sim.pairedBase,
+		b:          sim.b,
+		headers:    headers,
+	})
 }
 
 type simBackend struct {
-	b       ChainContextBackend
-	base    *types.Header
-	headers []*types.Header
+	pairedBase *ChainContext
+	b          ChainContextBackend
+	base       *types.Header
+	headers    []*types.Header
 }
 
 func (b *simBackend) Engine() consensus.Engine {
@@ -752,12 +772,27 @@ func (b *simBackend) BTCCheckpointIndex(ctx context.Context, hash common.Hash) (
 func (b *simBackend) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error) {
 	return b.b.ReadBTCCheckpointLastIndex(ctx)
 }
-func (b *simBackend) ReadBTCCheckpointLastIndexAt(ctx context.Context, number uint64, block common.Hash) (uint64, error) {
-	return readBTCCheckpointLastIndexAt(ctx, b.b, number, block)
-}
 func (b *simBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error) {
 	return b.b.ReadBTCCheckpointHashByIndex(ctx, idx)
 }
+
+// Simulated blocks have no additional Core pairings.
+func (b *simBackend) ReadBTCCheckpointLastIndexAt(_ context.Context, _ uint64, _ common.Hash) (uint64, error) {
+	return b.pairedBase.ReadBTCCheckpointLastIndexAt(b.base), b.pairedBase.Error()
+}
+
+func (b *simBackend) NEVMAddressChanges(_ context.Context, _ uint64, _ common.Hash) (map[common.Address][]byte, error) {
+	return b.pairedBase.NEVMAddressChanges(b.base), b.pairedBase.Error()
+}
+
+func (b *simBackend) ReadDataHashAt(_ context.Context, _ uint64, _, hash common.Hash) ([]byte, error) {
+	return b.pairedBase.ReadDataHashAt(b.base, hash), b.pairedBase.Error()
+}
+
+func (b *simBackend) ReadProofHashAt(_ context.Context, _ uint64, _, hash common.Hash) ([]byte, error) {
+	return b.pairedBase.ReadProofHashAt(b.base, hash), b.pairedBase.Error()
+}
+
 func (b *simBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
 	return b.b.ReadDataHash(ctx, hash)
 }

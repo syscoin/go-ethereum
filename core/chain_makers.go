@@ -377,7 +377,6 @@ func GenerateChain(config *params.ChainConfig, parent *types.Block, engine conse
 				}
 			}
 		}
-		// SYSCOIN: generation must apply the same fork transitions as block processing.
 		misc.ApplyBlockHardForks(config, b.header.Number, statedb)
 		if config.IsPrague(b.header.Number, b.header.Time) {
 			// EIP-2935

@@ -88,29 +88,86 @@ func (b *EthAPIBackend) SetHead(number uint64) error {
 }
 
 // SYSCOIN
+func (b *EthAPIBackend) BeginSyscoinMetadataRead() func() error {
+	return b.eth.blockchain.BeginSyscoinMetadataRead()
+}
+
 func (b *EthAPIBackend) ReadSYSHash(ctx context.Context, number rpc.BlockNumber) ([]byte, error) {
-	return b.eth.blockchain.ReadSYSHash(uint64(number)), nil
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
+	hash, err := rawdb.ReadSYSHashWithError(b.eth.chainDb, uint64(number))
+	// Every executed non-genesis Syscoin block has a pair. A block-number
+	// override can also request a height beyond the real canonical head.
+	if err == nil && hash == nil && number > 0 && uint64(number) <= b.CurrentBlock().Number.Uint64() &&
+		b.ChainConfig().IsSyscoin(big.NewInt(int64(number))) {
+		return nil, fmt.Errorf("missing Syscoin pair at height %d", number)
+	}
+	return hash, err
 }
 func (b *EthAPIBackend) BTCCheckpointIndex(ctx context.Context, hash common.Hash) (uint64, error) {
-	return b.eth.blockchain.BTCCheckpointIndex(hash), nil
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
+	if hash == (common.Hash{}) {
+		return 0, nil
+	}
+	index, err := rawdb.ReadBTCCheckpointIndexWithError(b.eth.chainDb, hash)
+	if err == nil && index > b.eth.blockchain.ReadBTCCheckpointLastIndex() {
+		return 0, fmt.Errorf("BTC checkpoint index %d exceeds current last index", index)
+	}
+	return index, err
 }
 
 // SYSCOIN: reject a stale selection rather than reading a different branch.
 func (b *EthAPIBackend) ReadBTCCheckpointLastIndexAt(ctx context.Context, number uint64, block common.Hash) (uint64, error) {
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
 	return b.eth.blockchain.BTCCheckpointLimit(ctx, number, block)
 }
 
 func (b *EthAPIBackend) ReadBTCCheckpointLastIndex(ctx context.Context) (uint64, error) {
-	return b.eth.blockchain.ReadBTCCheckpointLastIndex(), nil
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
+	index, err := rawdb.ReadBTCCheckpointLastIndexWithError(b.eth.chainDb)
+	if err == nil && index != b.eth.blockchain.ReadBTCCheckpointLastIndex() {
+		return 0, fmt.Errorf("inconsistent BTC checkpoint last index %d", index)
+	}
+	return index, err
 }
 func (b *EthAPIBackend) ReadBTCCheckpointHashByIndex(ctx context.Context, idx uint64) ([]byte, error) {
-	return b.eth.blockchain.ReadBTCCheckpointHashByIndex(idx), nil
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
+	if idx == 0 || idx > b.eth.blockchain.ReadBTCCheckpointLastIndex() {
+		return nil, nil
+	}
+	hash, err := rawdb.ReadBTCCheckpointHashWithError(b.eth.chainDb, idx)
+	if err == nil && len(hash) != common.HashLength {
+		return nil, fmt.Errorf("missing BTC checkpoint hash at index %d", idx)
+	}
+	return hash, err
 }
+
+func (b *EthAPIBackend) NEVMAddressChanges(ctx context.Context, number uint64, block common.Hash) (map[common.Address][]byte, error) {
+	// A historical walk may span many blocks. Do not hold the publication lock.
+	check := b.BeginSyscoinMetadataRead()
+	changes, err := rawdb.ReadNEVMAddressChanges(ctx, b.eth.chainDb, b.eth.blockchain.CurrentBlock(), number, block)
+	if changed := check(); changed != nil {
+		return nil, changed
+	}
+	return changes, err
+}
+
+func (b *EthAPIBackend) ReadDataHashAt(ctx context.Context, number uint64, block, hash common.Hash) ([]byte, error) {
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
+	return rawdb.ReadDataHashAt(b.eth.chainDb, number, block, hash)
+}
+
+func (b *EthAPIBackend) ReadProofHashAt(ctx context.Context, number uint64, block, hash common.Hash) ([]byte, error) {
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
+	return rawdb.ReadProofHashAt(b.eth.chainDb, number, block, hash)
+}
+
 func (b *EthAPIBackend) ReadDataHash(ctx context.Context, hash common.Hash) ([]byte, error) {
-	return b.eth.blockchain.ReadDataHash(hash), nil
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
+	return rawdb.ReadDataHashWithError(b.eth.chainDb, hash)
 }
 func (b *EthAPIBackend) GetNEVMAddress(ctx context.Context, address common.Address) ([]byte, error) {
-	return b.eth.blockchain.GetNEVMAddress(address), nil
+	defer b.eth.blockchain.LockSyscoinMetadataRead()()
+	return rawdb.GetNEVMAddressWithError(b.eth.chainDb, address)
 }
 
 func (b *EthAPIBackend) HeaderByNumber(ctx context.Context, number rpc.BlockNumber) (*types.Header, error) {

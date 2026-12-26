@@ -301,7 +301,8 @@ func handleStorageRanges(backend Backend, msg Decoder, peer *Peer) error {
 	if len := res.Proof.Len(); len > 128 {
 		return fmt.Errorf("StorageRangesMsg: invalid proof (length %d)", len)
 	}
-	tresp := tracker.Response{ID: res.ID, MsgCode: StorageRangesMsg, Size: len(res.Slots.Content())}
+	// SYSCOIN: One list per requested account, independent of the byte budget.
+	tresp := tracker.Response{ID: res.ID, MsgCode: StorageRangesMsg, Size: len(res.Slots.Content()), Items: res.Slots.Len()}
 	if err := peer.tracker.Fulfil(tresp); err != nil {
 		return fmt.Errorf("StorageRangesMsg: %w", err)
 	}

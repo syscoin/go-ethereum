@@ -786,6 +786,11 @@ type closeTrackingDB struct {
 	n *Node
 }
 
+// SYSCOIN: preserve the optional hot-storage barrier through the node wrapper.
+func (db *closeTrackingDB) SyncDurableKeyValue() error {
+	return ethdb.SyncKeyValue(db.Database)
+}
+
 func (db *closeTrackingDB) Close() error {
 	err := db.Database.Close()
 	if err == nil {

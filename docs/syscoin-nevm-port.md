@@ -2,19 +2,18 @@
 
 ## Pairing with Core
 
-Use this standalone port with Syscoin Core 5.1.3. Core chooses the chain,
+This version requires the matching Syscoin Core pairing protocol. Core chooses the chain,
 validates Syscoin blocks and sends the embedded NEVM blocks to its managed
 Sysgeth. Upgraded Sysgeth peers exchange transactions using ETH/69 through
 ETH/72. Coordinate the peer upgrade because these versions omit ETH/68.
 Block import still works with no Ethereum peers.
 
-Core 5.1.3 accepts exactly the topic and height in a block status reply.
-Sysgeth reads the execution tip and its paired Syscoin entry together.
-It reports an unavailable height if it cannot obtain a consistent pair.
-The status reply cannot tell Core which branch won an equal-height reorg.
-This version uses the original startnetwork command. Keep these binaries
-together. The later Core and Sysgeth pairing protocol requires a third
-frame containing the block hash and a versioned start command.
+Use the Core version with three-part block status, connect-pair-v1 and
+startnetwork-v1. A height alone cannot identify the winner of an equal-height
+reorg. Core 5.1.3 uses an incompatible two-part reply. Keep the paired builds
+together. For upgrade and rollback requirements see the
+[data-hash index guide](syscoin-data-hash-index-upgrade.md) and
+[finality policy](syscoin-finality-rpc.md).
 
 Use the managed engine for both mainnet (57) and Tanenbaum (5700). Core
 sets the network, data directory and local pairing endpoint. Preserve the

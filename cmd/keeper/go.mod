@@ -1,6 +1,7 @@
 module github.com/ethereum/go-ethereum/cmd/keeper
 
-go 1.25.0
+// SYSCOIN: Match the local Sysgeth module required below.
+go 1.27.0
 
 require (
 	github.com/ProjectZKM/Ziren/crates/go-runtime/zkvm_runtime v0.0.0-20251001021608-1fe7b43fc4d6
@@ -29,7 +30,7 @@ require (
 	github.com/holiman/uint256 v1.3.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/supranational/blst v0.3.16 // indirect
-	github.com/syscoin/syscoinwire v1.0.5 // indirect
+	github.com/syscoin/syscoinwire v1.0.7-0.20261213014646-13f91732a860 // indirect
 	github.com/zeebo/blake3 v0.2.4 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/otel v1.46.0 // indirect

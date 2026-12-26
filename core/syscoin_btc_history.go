@@ -47,7 +47,11 @@ func (h *btcCheckpointHistory) publish(db ethdb.KeyValueWriter, number, index ui
 }
 
 func (hc *HeaderChain) btcCheckpointLimit(ctx context.Context, number uint64, block common.Hash) (uint64, error) {
-	if block == (common.Hash{}) || hc.GetCanonicalHash(number) != block {
+	canonical, err := rawdb.ReadCanonicalHashWithError(hc.chainDb, number)
+	if err != nil {
+		return 0, err
+	}
+	if block == (common.Hash{}) || canonical != block {
 		return 0, fmt.Errorf("noncanonical BTC checkpoint query at block %d", number)
 	}
 	h := &hc.btcHistory
@@ -60,7 +64,11 @@ func (hc *HeaderChain) btcCheckpointLimit(ctx context.Context, number uint64, bl
 		}
 		h.heights = heights
 	}
-	if uint64(len(h.heights)) != hc.ReadBTCCheckpointLastIndex() {
+	last, err := rawdb.ReadBTCCheckpointLastIndexWithError(hc.chainDb)
+	if err != nil {
+		return 0, err
+	}
+	if uint64(len(h.heights)) != last || last != hc.ReadBTCCheckpointLastIndex() {
 		h.heights = nil
 		return 0, fmt.Errorf("inconsistent BTC checkpoint history at block %d", number)
 	}

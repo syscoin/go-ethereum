@@ -19,6 +19,7 @@ package rawdb
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/big"
 	"math/rand"
@@ -214,7 +215,21 @@ func TestBadBlockStorage(t *testing.T) {
 		TxHash:      types.EmptyTxsHash,
 		ReceiptHash: types.EmptyReceiptsHash,
 	})
-	WriteBadBlock(db, blockTwo)
+	// SYSCOIN: An unavailable diagnostic read must not replace the existing list.
+	readErr := errors.New("bad-block diagnostic read unavailable")
+	reader := failingDataHashReader{Database: db, key: badBlockKey, err: readErr}
+	if err := WriteBadBlock(reader, blockTwo); !errors.Is(err, readErr) {
+		t.Fatalf("missing diagnostic read error: %v", err)
+	}
+	if got := ReadAllBadBlocks(db); len(got) != 1 || got[0].Hash() != block.Hash() {
+		t.Fatal("failed diagnostic read changed the bad-block list")
+	}
+	// SYSCOIN: checked writes must preserve upstream execution details.
+	detail := &ExecutionDetail{Reason: "re-import mismatch"}
+	WriteBadBlockWithDetails(db, blockTwo, detail)
+	if got := ReadBadBlockWithDetails(db, blockTwo.Hash()); got == nil || got.Reason != detail.Reason {
+		t.Fatalf("bad block detail lost: %+v", got)
+	}
 
 	// Write the block one again, should be filtered out.
 	WriteBadBlock(db, block)
@@ -244,6 +259,18 @@ func TestBadBlockStorage(t *testing.T) {
 			t.Fatalf("The bad blocks are not sorted #[%d](%d) < #[%d](%d)", i, badBlocks[i].NumberU64(), i+1, badBlocks[i+1].NumberU64())
 		}
 	}
+
+	// SYSCOIN: A corrupt diagnostic must survive a failed append unchanged.
+	damaged := []byte{0xff}
+	if err := db.Put(badBlockKey, damaged); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteBadBlock(db, block); err == nil {
+		t.Fatal("expected an error reading existing bad-block diagnostics")
+	}
+	if got, err := db.Get(badBlockKey); err != nil || !bytes.Equal(got, damaged) {
+		t.Fatalf("damaged diagnostic was overwritten: got %x, err %v", got, err)
+	}
 }
 
 // Tests that canonical numbers can be mapped to hashes and retrieved.
@@ -261,6 +288,10 @@ func TestCanonicalMappingStorage(t *testing.T) {
 		t.Fatalf("Stored canonical mapping not found")
 	} else if entry != hash {
 		t.Fatalf("Retrieved canonical mapping mismatch: have %v, want %v", entry, hash)
+	}
+	// SYSCOIN: the checked path must also support stores without a freezer.
+	if got, err := ReadCanonicalHashWithError(db, number); err != nil || got != hash {
+		t.Fatalf("checked hot hash %x, err %v", got, err)
 	}
 	// Delete the TD and verify the execution
 	DeleteCanonicalHash(db, number)
@@ -366,6 +397,15 @@ func TestBlockReceiptStorage(t *testing.T) {
 	}
 	// Ensure that receipts without metadata can be returned without the block body too
 	raw := ReadRawReceipts(db, hash, 0)
+	// SYSCOIN: a paired disconnect reads receipts before reconstructing
+	// metadata, and must distinguish a missing record from an empty block.
+	checked, err := ReadRawReceiptsFromKVWithError(db, hash, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkReceiptsRLP(checked, raw); err != nil {
+		t.Fatal(err)
+	}
 	for _, r := range raw {
 		r.Bloom = types.CreateBloom(r)
 	}
@@ -378,6 +418,13 @@ func TestBlockReceiptStorage(t *testing.T) {
 	DeleteReceipts(db, hash, 0)
 	if rs := ReadReceipts(db, hash, 0, 0, params.TestChainConfig); len(rs) != 0 {
 		t.Fatalf("deleted receipts returned: %v", rs)
+	}
+	if _, err := ReadRawReceiptsFromKVWithError(db, hash, 0); !errors.Is(err, ethdb.ErrKeyNotFound) {
+		t.Fatalf("expected missing hot receipt, got %v", err)
+	}
+	WriteReceipts(db, hash, 0, nil)
+	if got, err := ReadRawReceiptsFromKVWithError(db, hash, 0); err != nil || len(got) != 0 {
+		t.Fatalf("empty receipt record %v, err %v", got, err)
 	}
 }
 
@@ -494,6 +541,10 @@ func TestWriteAncientHeaderChain(t *testing.T) {
 		}
 		if h := ReadCanonicalHash(db, header.Number.Uint64()); h != header.Hash() {
 			t.Fatalf("no canonical hash returned")
+		}
+		// SYSCOIN: the hash remains addressable without an ancient body.
+		if h, err := ReadCanonicalHashWithError(db, header.Number.Uint64()); err != nil || h != header.Hash() {
+			t.Fatalf("checked frozen hash = %x, err %v", h, err)
 		}
 		if blob := ReadBodyRLP(db, header.Hash(), header.Number.Uint64()); len(blob) != 0 {
 			t.Fatalf("unexpected body returned")

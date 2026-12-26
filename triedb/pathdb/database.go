@@ -118,9 +118,10 @@ type Database struct {
 	isPBT    bool       // Flag if database is used for partitioned binary tree
 	hasher   nodeHasher // Trie node hasher
 
-	config *Config        // Configuration for database
-	diskdb ethdb.Database // Persistent storage for matured trie nodes
-	tree   *layerTree     // The group for all known layers
+	config       *Config        // Configuration for database
+	diskdb       ethdb.Database // Persistent storage for matured trie nodes
+	tree         *layerTree     // The group for all known layers
+	restoredHead *common.Hash   // SYSCOIN: only a successfully loaded journal can be resumed.
 
 	stateFreezer ethdb.ResettableAncientStore // Freezer for storing state histories, nil possible in tests
 	stateIndexer *historyIndexer              // History indexer historical state data, nil possible
@@ -610,6 +611,19 @@ func (db *Database) Recoverable(root common.Hash) bool {
 	if db.stateFreezer == nil {
 		return false
 	}
+	// SYSCOIN: optional trie-node history may start later than state
+	// history. Recovery shortens both stores, so check its range before
+	// reverting any layers. The first required history is target + 1.
+	if db.trienodeFreezer != nil {
+		tail, err := db.trienodeFreezer.Tail(rawdb.DefaultHistoryGroup)
+		if err != nil || *id < tail {
+			return false
+		}
+		head, err := db.trienodeFreezer.Ancients()
+		if err != nil || head < dl.stateID() {
+			return false
+		}
+	}
 	blob := rawdb.ReadStateHistoryMeta(db.stateFreezer, *id+1)
 	if len(blob) == 0 {
 		return false // pruned from the tail or otherwise unavailable
@@ -634,14 +648,21 @@ func (db *Database) Close() error {
 	// be done before terminating the potential background snapshot
 	// generator.
 	dl := db.tree.bottom()
-	if err := dl.terminate(); err != nil {
-		return err
+	// SYSCOIN: a paired flush failure is sticky. Preserve the error,
+	// but drain the writer and release the history locks so the node
+	// can reopen the previous checkpoint.
+	closeErr := dl.terminate()
+	if closeErr != nil && !db.tree.checkpoint {
+		return closeErr
 	}
 	dl.resetCache() // release the memory held by clean cache
 
 	// Terminate the background writer after the scheduled writes
 	if err := db.writer.close(); err != nil {
-		return err
+		if !db.tree.checkpoint {
+			return err
+		}
+		closeErr = errors.Join(closeErr, err)
 	}
 	// Terminate the background state history indexer
 	if db.stateIndexer != nil {
@@ -661,7 +682,7 @@ func (db *Database) Close() error {
 			return err
 		}
 	}
-	return nil
+	return closeErr
 }
 
 // Size returns the current storage size of the memory cache in front of the

@@ -56,6 +56,9 @@ const (
 	degradationWarnInterval = time.Minute
 )
 
+// SYSCOIN: preserve backend errors.Is matching while classifying atomic misses.
+var errKeyNotFound = fmt.Errorf("%w: %w", ethdb.ErrKeyNotFound, pebble.ErrNotFound)
+
 // Database is a persistent key-value store based on the pebble v2 storage engine.
 // Apart from basic data storage functionality it also supports batch writes and
 // iterating over the keyspace in binary-alphabetical order.
@@ -457,6 +460,10 @@ func (d *Database) Get(key []byte) ([]byte, error) {
 		return nil, pebble.ErrClosed
 	}
 	dat, closer, err := d.db.Get(key)
+	// SYSCOIN: only genuine missing keys are classified as absent.
+	if err == pebble.ErrNotFound {
+		return nil, errKeyNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -583,13 +590,14 @@ func (d *Database) Path() string {
 // SyncKeyValue flushes all pending writes in the write-ahead-log to disk,
 // ensuring data durability up to that point.
 func (d *Database) SyncKeyValue() error {
-	// The entry (value=nil) is not written to the database; it is only
-	// added to the WAL. Writing this special log entry in sync mode
-	// automatically flushes all previous writes, ensuring database
-	// durability up to this point.
-	b := d.db.NewBatch()
-	b.LogData(nil, nil)
-	return d.db.Apply(b, pebble.Sync)
+	// SYSCOIN: serialize the upstream WAL barrier with Close. LogData
+	// writes a record even for nil data and releases its internal batch.
+	d.quitLock.RLock()
+	defer d.quitLock.RUnlock()
+	if d.closed {
+		return pebble.ErrClosed
+	}
+	return d.db.LogData(nil, pebble.Sync)
 }
 
 // meter periodically retrieves internal pebble counters and reports them to

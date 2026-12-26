@@ -88,6 +88,9 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, base *st
 		// The optional base statedb is given, mark the start point as parent block
 		statedb, db, tdb, report = base, base.Database(), base.Database().TrieDB(), false
 		current = eth.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1)
+		if current == nil {
+			return nil, nil, fmt.Errorf("missing parent block %v", block.ParentHash())
+		}
 	} else {
 		// Otherwise, try to reexec blocks until we find a state or reach our limit
 		current = block
@@ -144,6 +147,13 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, base *st
 		logged time.Time
 		parent common.Hash
 	)
+	// SYSCOIN: release the replay's last reference on any failure, including
+	// a root mismatch when the caller supplied a reusable trie database.
+	defer func() {
+		if err != nil && parent != (common.Hash{}) {
+			tdb.Dereference(parent)
+		}
+	}()
 	for current.NumberU64() < origin {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -169,10 +179,6 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, base *st
 			return nil, nil, fmt.Errorf("stateAtBlock commit failed, number %d root %v: %w",
 				current.NumberU64(), current.Root().Hex(), err)
 		}
-		statedb, err = state.New(root, db)
-		if err != nil {
-			return nil, nil, fmt.Errorf("state reset after block %d failed: %v", current.NumberU64(), err)
-		}
 		// Hold the state reference and also drop the parent state
 		// to prevent accumulating too many nodes in memory.
 		tdb.Reference(root, common.Hash{})
@@ -180,6 +186,15 @@ func (eth *Ethereum) hashState(ctx context.Context, block *types.Block, base *st
 			tdb.Dereference(parent)
 		}
 		parent = root
+		// SYSCOIN: tip metadata can differ from the historical precompile
+		// inputs. Only the root committed in the block can seed a trace.
+		if root != current.Root() {
+			return nil, nil, fmt.Errorf("historical state unavailable at block %d: replayed root %v, want %v", next, root, current.Root())
+		}
+		statedb, err = state.New(root, db)
+		if err != nil {
+			return nil, nil, fmt.Errorf("state reset after block %d failed: %v", current.NumberU64(), err)
+		}
 	}
 	if report {
 		_, nodes, imgs := tdb.Size() // all memory is contained within the nodes return in hashdb
@@ -241,6 +256,12 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	if block.NumberU64() == 0 {
 		return nil, vm.BlockContext{}, nil, nil, errors.New("no transaction in genesis")
 	}
+	// SYSCOIN: validate before acquiring a trie reference. Index zero also
+	// denotes the starting state of an empty block.
+	txs := block.Transactions()
+	if txIndex < 0 || (txIndex != 0 && txIndex >= len(txs)) {
+		return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+	}
 	// Create the parent state database
 	parent := eth.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1)
 	if parent == nil {
@@ -257,11 +278,16 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 			release()
 		}
 	}()
-	// SYSCOIN: reproduce the vault cutover before the transaction prefix.
+	// SYSCOIN: replay the same fork mutations and metadata reads as block import.
+	var chainContext core.ChainContext = eth.blockchain
+	var reads *core.BlockBuildChainContext
 	if eth.blockchain.Config().IsSyscoin(block.Number()) {
 		misc.ApplyBlockHardForks(eth.blockchain.Config(), block.Number(), statedb)
+		reads = core.NewBlockBuildChainContext(eth.blockchain)
+		reads.BindTraceContext(ctx)
+		chainContext = reads
 	}
-	vmctx := core.NewEVMBlockContext(block.Header(), eth.blockchain, nil)
+	vmctx := core.NewEVMBlockContext(block.Header(), chainContext, nil)
 	evm := vm.NewEVM(vmctx, statedb, eth.blockchain.Config(), vm.Config{})
 	defer evm.Release()
 
@@ -282,15 +308,15 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 	if err := statedb.Error(); err != nil {
 		return nil, vm.BlockContext{}, nil, nil, err
 	}
-	if txIndex == 0 && len(block.Transactions()) == 0 {
+	if reads != nil && reads.Error() != nil {
+		return nil, vm.BlockContext{}, nil, nil, reads.Error()
+	}
+	if len(txs) == 0 {
 		return nil, vmctx, statedb, release, nil
 	}
 	// Recompute transactions up to the target index.
 	signer := types.MakeSigner(eth.blockchain.Config(), block.Number(), block.Time())
-	for idx, tx := range block.Transactions() {
-		if idx == txIndex {
-			return tx, vmctx, statedb, release, nil
-		}
+	for idx, tx := range txs[:txIndex] {
 		// Assemble the transaction call message and return if the requested offset
 		msg, err := core.TransactionToMessage(tx, signer, block.BaseFee())
 		if err != nil {
@@ -307,11 +333,14 @@ func (eth *Ethereum) stateAtTransaction(ctx context.Context, block *types.Block,
 		if stateErr := statedb.Error(); stateErr != nil {
 			return nil, vm.BlockContext{}, nil, nil, stateErr
 		}
+		if reads != nil && reads.Error() != nil {
+			return nil, vm.BlockContext{}, nil, nil, reads.Error()
+		}
 		if err != nil {
 			return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction %#x failed: %w", tx.Hash(), err)
 		}
 		// Ensure any modifications are committed to the state
 		statedb.Finalise(evm.GetRules())
 	}
-	return nil, vm.BlockContext{}, nil, nil, fmt.Errorf("transaction index %d out of range for block %#x", txIndex, block.Hash())
+	return txs[txIndex], vmctx, statedb, release, nil
 }

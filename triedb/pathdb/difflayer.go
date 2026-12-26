@@ -26,6 +26,8 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
+// SYSCOIN: preserve the paired journal across diff persistence.
+
 // diffLayer represents a collection of modifications made to the in-memory tries
 // along with associated state changes after running a block on top.
 //
@@ -176,7 +178,7 @@ func (dl *diffLayer) update(root common.Hash, id uint64, block uint64, nodes *no
 }
 
 // persist flushes the diff layer and all its parent layers to disk layer.
-func (dl *diffLayer) persist(force bool) (*diskLayer, error) {
+func (dl *diffLayer) persist(force bool, journal *liveJournal) (*diskLayer, error) {
 	if parent, ok := dl.parentLayer().(*diffLayer); ok {
 		// Hold the lock to prevent any read operation until the new
 		// parent is linked correctly.
@@ -185,7 +187,7 @@ func (dl *diffLayer) persist(force bool) (*diskLayer, error) {
 		// The merging of diff layers starts at the bottom-most layer,
 		// therefore we recurse down here, flattening on the way up
 		// (diffToDisk).
-		result, err := parent.persist(force)
+		result, err := parent.persist(force, journal)
 		if err != nil {
 			dl.lock.Unlock()
 			return nil, err
@@ -193,7 +195,7 @@ func (dl *diffLayer) persist(force bool) (*diskLayer, error) {
 		dl.parent = result
 		dl.lock.Unlock()
 	}
-	return diffToDisk(dl, force)
+	return diffToDisk(dl, force, journal)
 }
 
 // size returns the approximate memory size occupied by this diff layer.
@@ -203,10 +205,10 @@ func (dl *diffLayer) size() uint64 {
 
 // diffToDisk merges a bottom-most diff into the persistent disk layer underneath
 // it. The method will panic if called onto a non-bottom-most diff layer.
-func diffToDisk(layer *diffLayer, force bool) (*diskLayer, error) {
+func diffToDisk(layer *diffLayer, force bool, journal *liveJournal) (*diskLayer, error) {
 	disk, ok := layer.parentLayer().(*diskLayer)
 	if !ok {
 		panic(fmt.Sprintf("unknown layer type: %T", layer.parentLayer()))
 	}
-	return disk.commit(layer, force)
+	return disk.commit(layer, force, journal)
 }

@@ -195,3 +195,22 @@ func TestHistoryImportAndExport(t *testing.T) {
 		})
 	}
 }
+
+// SYSCOIN: Reject unpaired history before the archive is opened.
+func TestSyscoinHistoryImportRequiresPairedExecution(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	cfg := *params.TestChainConfig
+	cfg.SyscoinBlock = big.NewInt(0)
+	genesis := &core.Genesis{Config: &cfg}
+	chain, err := core.NewBlockChain(db, genesis, ethash.NewFaker(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chain.Stop()
+	// Reject before opening an Era directory, without requiring an archive.
+	nonexistent := filepath.Join(t.TempDir(), "not-an-era")
+	if err := ImportHistory(chain, nonexistent, "syscoin", onedb.From); err != core.ErrSyscoinUnpairedHistory {
+		t.Fatalf("Syscoin history import error = %v, want %v", err, core.ErrSyscoinUnpairedHistory)
+	}
+}

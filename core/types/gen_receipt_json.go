@@ -14,35 +14,41 @@ import (
 var _ = (*receiptMarshaling)(nil)
 
 // MarshalJSON marshals as JSON.
-func (r Receipt) MarshalJSON() ([]byte, error) {
-	type Receipt struct {
-		Type              hexutil.Uint64 `json:"type,omitempty"`
-		PostState         hexutil.Bytes  `json:"root"`
-		Status            hexutil.Uint64 `json:"status"`
-		CumulativeGasUsed hexutil.Uint64 `json:"cumulativeGasUsed" gencodec:"required"`
-		Bloom             Bloom          `json:"logsBloom"         gencodec:"required"`
-		Logs              []*Log         `json:"logs"              gencodec:"required"`
-		TxHash            common.Hash    `json:"transactionHash" gencodec:"required"`
-		ContractAddress   common.Address `json:"contractAddress"`
-		GasUsed           hexutil.Uint64 `json:"gasUsed" gencodec:"required"`
-		EffectiveGasPrice *hexutil.Big   `json:"effectiveGasPrice"`
-		BlobGasUsed       hexutil.Uint64 `json:"blobGasUsed,omitempty"`
-		BlobGasPrice      *hexutil.Big   `json:"blobGasPrice,omitempty"`
-		BlockHash         common.Hash    `json:"blockHash,omitempty"`
-		BlockNumber       *hexutil.Big   `json:"blockNumber,omitempty"`
-		TransactionIndex  hexutil.Uint   `json:"transactionIndex"`
+func (r receiptJSON) MarshalJSON() ([]byte, error) {
+	type receiptJSON struct {
+		Type              receiptTypeJSON `json:"type,omitempty"`
+		PostState         hexutil.Bytes   `json:"root"`
+		Status            hexutil.Uint64  `json:"status"`
+		CumulativeGasUsed hexutil.Uint64  `json:"cumulativeGasUsed" gencodec:"required"`
+		Bloom             Bloom           `json:"logsBloom"         gencodec:"required"`
+		Logs              []*Log          `json:"logs"              gencodec:"required"`
+		Payer             *common.Address `json:"payer,omitempty"`
+		FrameReceipts     []FrameReceipt  `json:"frameReceipts,omitempty"`
+		TxHash            common.Hash     `json:"transactionHash" gencodec:"required"`
+		ContractAddress   common.Address  `json:"contractAddress"`
+		GasUsed           hexutil.Uint64  `json:"gasUsed" gencodec:"required"`
+		EffectiveGasPrice *hexutil.Big    `json:"effectiveGasPrice"`
+		FrameFeePaid      *hexutil.Big    `json:"frameFeePaid,omitempty"`
+		BlobGasUsed       hexutil.Uint64  `json:"blobGasUsed,omitempty"`
+		BlobGasPrice      *hexutil.Big    `json:"blobGasPrice,omitempty"`
+		BlockHash         common.Hash     `json:"blockHash,omitempty"`
+		BlockNumber       *hexutil.Big    `json:"blockNumber,omitempty"`
+		TransactionIndex  hexutil.Uint    `json:"transactionIndex"`
 	}
-	var enc Receipt
-	enc.Type = hexutil.Uint64(r.Type)
+	var enc receiptJSON
+	enc.Type = receiptTypeJSON(r.Type)
 	enc.PostState = r.PostState
 	enc.Status = hexutil.Uint64(r.Status)
 	enc.CumulativeGasUsed = hexutil.Uint64(r.CumulativeGasUsed)
 	enc.Bloom = r.Bloom
 	enc.Logs = r.Logs
+	enc.Payer = r.Payer
+	enc.FrameReceipts = r.FrameReceipts
 	enc.TxHash = r.TxHash
 	enc.ContractAddress = r.ContractAddress
 	enc.GasUsed = hexutil.Uint64(r.GasUsed)
 	enc.EffectiveGasPrice = (*hexutil.Big)(r.EffectiveGasPrice)
+	enc.FrameFeePaid = (*hexutil.Big)(r.FrameFeePaid)
 	enc.BlobGasUsed = hexutil.Uint64(r.BlobGasUsed)
 	enc.BlobGasPrice = (*hexutil.Big)(r.BlobGasPrice)
 	enc.BlockHash = r.BlockHash
@@ -52,25 +58,28 @@ func (r Receipt) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON unmarshals from JSON.
-func (r *Receipt) UnmarshalJSON(input []byte) error {
-	type Receipt struct {
-		Type              *hexutil.Uint64 `json:"type,omitempty"`
-		PostState         *hexutil.Bytes  `json:"root"`
-		Status            *hexutil.Uint64 `json:"status"`
-		CumulativeGasUsed *hexutil.Uint64 `json:"cumulativeGasUsed" gencodec:"required"`
-		Bloom             *Bloom          `json:"logsBloom"         gencodec:"required"`
-		Logs              []*Log          `json:"logs"              gencodec:"required"`
-		TxHash            *common.Hash    `json:"transactionHash" gencodec:"required"`
-		ContractAddress   *common.Address `json:"contractAddress"`
-		GasUsed           *hexutil.Uint64 `json:"gasUsed" gencodec:"required"`
-		EffectiveGasPrice *hexutil.Big    `json:"effectiveGasPrice"`
-		BlobGasUsed       *hexutil.Uint64 `json:"blobGasUsed,omitempty"`
-		BlobGasPrice      *hexutil.Big    `json:"blobGasPrice,omitempty"`
-		BlockHash         *common.Hash    `json:"blockHash,omitempty"`
-		BlockNumber       *hexutil.Big    `json:"blockNumber,omitempty"`
-		TransactionIndex  *hexutil.Uint   `json:"transactionIndex"`
+func (r *receiptJSON) UnmarshalJSON(input []byte) error {
+	type receiptJSON struct {
+		Type              *receiptTypeJSON `json:"type,omitempty"`
+		PostState         *hexutil.Bytes   `json:"root"`
+		Status            *hexutil.Uint64  `json:"status"`
+		CumulativeGasUsed *hexutil.Uint64  `json:"cumulativeGasUsed" gencodec:"required"`
+		Bloom             *Bloom           `json:"logsBloom"         gencodec:"required"`
+		Logs              []*Log           `json:"logs"              gencodec:"required"`
+		Payer             *common.Address  `json:"payer,omitempty"`
+		FrameReceipts     []FrameReceipt   `json:"frameReceipts,omitempty"`
+		TxHash            *common.Hash     `json:"transactionHash" gencodec:"required"`
+		ContractAddress   *common.Address  `json:"contractAddress"`
+		GasUsed           *hexutil.Uint64  `json:"gasUsed" gencodec:"required"`
+		EffectiveGasPrice *hexutil.Big     `json:"effectiveGasPrice"`
+		FrameFeePaid      *hexutil.Big     `json:"frameFeePaid,omitempty"`
+		BlobGasUsed       *hexutil.Uint64  `json:"blobGasUsed,omitempty"`
+		BlobGasPrice      *hexutil.Big     `json:"blobGasPrice,omitempty"`
+		BlockHash         *common.Hash     `json:"blockHash,omitempty"`
+		BlockNumber       *hexutil.Big     `json:"blockNumber,omitempty"`
+		TransactionIndex  *hexutil.Uint    `json:"transactionIndex"`
 	}
-	var dec Receipt
+	var dec receiptJSON
 	if err := json.Unmarshal(input, &dec); err != nil {
 		return err
 	}
@@ -84,30 +93,39 @@ func (r *Receipt) UnmarshalJSON(input []byte) error {
 		r.Status = uint64(*dec.Status)
 	}
 	if dec.CumulativeGasUsed == nil {
-		return errors.New("missing required field 'cumulativeGasUsed' for Receipt")
+		return errors.New("missing required field 'cumulativeGasUsed' for receiptJSON")
 	}
 	r.CumulativeGasUsed = uint64(*dec.CumulativeGasUsed)
 	if dec.Bloom == nil {
-		return errors.New("missing required field 'logsBloom' for Receipt")
+		return errors.New("missing required field 'logsBloom' for receiptJSON")
 	}
 	r.Bloom = *dec.Bloom
 	if dec.Logs == nil {
-		return errors.New("missing required field 'logs' for Receipt")
+		return errors.New("missing required field 'logs' for receiptJSON")
 	}
 	r.Logs = dec.Logs
+	if dec.Payer != nil {
+		r.Payer = dec.Payer
+	}
+	if dec.FrameReceipts != nil {
+		r.FrameReceipts = dec.FrameReceipts
+	}
 	if dec.TxHash == nil {
-		return errors.New("missing required field 'transactionHash' for Receipt")
+		return errors.New("missing required field 'transactionHash' for receiptJSON")
 	}
 	r.TxHash = *dec.TxHash
 	if dec.ContractAddress != nil {
 		r.ContractAddress = *dec.ContractAddress
 	}
 	if dec.GasUsed == nil {
-		return errors.New("missing required field 'gasUsed' for Receipt")
+		return errors.New("missing required field 'gasUsed' for receiptJSON")
 	}
 	r.GasUsed = uint64(*dec.GasUsed)
 	if dec.EffectiveGasPrice != nil {
 		r.EffectiveGasPrice = (*big.Int)(dec.EffectiveGasPrice)
+	}
+	if dec.FrameFeePaid != nil {
+		r.FrameFeePaid = (*big.Int)(dec.FrameFeePaid)
 	}
 	if dec.BlobGasUsed != nil {
 		r.BlobGasUsed = uint64(*dec.BlobGasUsed)

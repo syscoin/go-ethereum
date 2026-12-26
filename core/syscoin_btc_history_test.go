@@ -21,8 +21,14 @@ func TestBTCCheckpointExecutionHeight(t *testing.T) {
 	for _, n := range []uint64{8, 9, 10, 99, 100, 101} {
 		rawdb.WriteCanonicalHash(hc.chainDb, common.BigToHash(new(big.Int).SetUint64(n)), n)
 	}
-	hc.WriteBTCCheckpoint(hc.chainDb, 9, first)
-	hc.WriteBTCCheckpoint(hc.chainDb, 100, second)
+
+	if err := hc.WriteBTCCheckpoint(hc.chainDb, 9, first); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := hc.WriteBTCCheckpoint(hc.chainDb, 100, second); err != nil {
+		t.Fatal(err)
+	}
 	hc.SetCurrentHeader(&types.Header{Number: big.NewInt(101), Difficulty: big.NewInt(1)})
 	check := func(h *HeaderChain, n, want uint64) {
 		t.Helper()
@@ -78,8 +84,14 @@ func TestBTCCheckpointHistoryPublication(t *testing.T) {
 	}
 	at(0)
 	batch := hc.newSyscoinCacheBatch(db.NewBatch())
-	hc.WriteBTCCheckpoint(batch, 9, testBTCCheckpointHash(1))
-	hc.WriteBTCCheckpoint(batch, 100, testBTCCheckpointHash(2))
+
+	if err := hc.WriteBTCCheckpoint(batch, 9, testBTCCheckpointHash(1)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := hc.WriteBTCCheckpoint(batch, 100, testBTCCheckpointHash(2)); err != nil {
+		t.Fatal(err)
+	}
 	at(0)
 	if err := batch.Write(); err != nil {
 		t.Fatal(err)
@@ -88,14 +100,23 @@ func TestBTCCheckpointHistoryPublication(t *testing.T) {
 	if _, err := hc.btcCheckpointLimit(t.Context(), 90, testBTCCheckpointHash(93)); err == nil {
 		t.Fatal("accepted a different canonical branch")
 	}
-	hc.DeleteBTCCheckpoint(db, 100)
+
+	if err := hc.DeleteBTCCheckpoint(db, 100); err != nil {
+		t.Fatal(err)
+	}
 	at(1)
 	failed := hc.newSyscoinCacheBatch(&failingBTCCheckpointBatch{Batch: db.NewBatch(), err: errors.New("write failure")})
-	hc.WriteBTCCheckpoint(failed, 80, testBTCCheckpointHash(3))
+
+	if err := hc.WriteBTCCheckpoint(failed, 80, testBTCCheckpointHash(3)); err != nil {
+		t.Fatal(err)
+	}
 	if err := failed.Write(); err == nil {
 		t.Fatal("injected failure did not fail")
 	}
 	at(1)
-	hc.WriteBTCCheckpoint(db, 80, testBTCCheckpointHash(3))
+
+	if err := hc.WriteBTCCheckpoint(db, 80, testBTCCheckpointHash(3)); err != nil {
+		t.Fatal(err)
+	}
 	at(2)
 }

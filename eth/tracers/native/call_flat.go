@@ -260,7 +260,15 @@ func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx 
 	case vm.CALL, vm.STATICCALL, vm.CALLCODE, vm.DELEGATECALL:
 		frame = newFlatCall(input)
 	default:
-		return nil, fmt.Errorf("unrecognized call frame type: %s", input.Type)
+		// SYSCOIN: the envelope has no EVM opcode or single destination.
+		if !input.frameRoot {
+			return nil, fmt.Errorf("unrecognized call frame type: %s", input.Type)
+		}
+		frame = &flatCallFrame{
+			Type:   "frame",
+			Action: flatCallAction{From: &input.From, Gas: &input.Gas},
+			Result: &flatCallResult{GasUsed: &input.GasUsed},
+		}
 	}
 
 	frame.TraceAddress = traceAddress
@@ -273,7 +281,7 @@ func flatFromNested(input *callFrame, traceAddress []int, convertErrs bool, ctx 
 
 	// Revert output contains useful information (revert reason).
 	// Otherwise discard result.
-	if input.Error != "" && input.Error != vm.ErrExecutionReverted.Error() {
+	if !input.frameRoot && input.Error != "" && input.Error != vm.ErrExecutionReverted.Error() { // SYSCOIN: retain envelope gas.
 		frame.Result = nil
 	}
 
