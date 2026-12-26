@@ -133,8 +133,11 @@ func TestFrameReceiptProjection(t *testing.T) {
 	if err := rs.DeriveFields(params.TestChainConfig, head, 7, 42, big.NewInt(20), nil, []*Transaction{NewTx(&LegacyTx{To: &vault}), tx}); err != nil {
 		t.Fatal(err)
 	}
-	if r.FrameFeePaid.Cmp(big.NewInt(5000001)) != 0 || r.EffectiveGasPrice.Cmp(big.NewInt(72)) != 0 {
-		t.Fatalf("lost frame fee remainder, paid=%v price=%v", r.FrameFeePaid, r.EffectiveGasPrice)
+	// SYSCOIN: GASPRICE uses the full gas limit, even when unused gas
+	// lets the final charge per unit exceed that price.
+	wantPrice := new(big.Int).Quo(big.NewInt(5000001), new(big.Int).SetUint64(tx.Gas()))
+	if wantPrice.Uint64() >= 72 || r.FrameFeePaid.Cmp(big.NewInt(5000001)) != 0 || r.EffectiveGasPrice.Cmp(wantPrice) != 0 {
+		t.Fatalf("paid=%v price=%v, want 5000001 and %v", r.FrameFeePaid, r.EffectiveGasPrice, wantPrice)
 	}
 	l := r.FrameReceipts[1].Logs[0]
 	if r.ContractAddress != (common.Address{}) || r.GasUsed != 69000 || l != r.Logs[0] || l.Index != 1 || l.TxIndex != 1 || l.TxHash != tx.Hash() || l.BlockNumber != 7 || l.BlockHash != head || l.BlockTimestamp != 42 {
@@ -158,6 +161,16 @@ func TestFrameReceiptProjection(t *testing.T) {
 		single.ContractAddress != (common.Address{}) || *single.Payer != sender ||
 		!sameFrameLog(single.FrameReceipts[1].Logs[0], l) || single.FrameReceipts[1].Logs[0] != single.Logs[0] {
 		t.Fatal("indexed receipt disagrees with full Frame derivation")
+	}
+	// SYSCOIN: without a tip, the execution price and charge stay proportional.
+	noTip := tx.FrameTx()
+	noTip.Tip = new(big.Int)
+	ctx.Tx = NewTx(noTip)
+	if err := single.DeriveFields(signer, ctx); err != nil {
+		t.Fatal(err)
+	}
+	if single.EffectiveGasPrice.Cmp(ctx.BaseFee) != 0 || single.FrameFeePaid.Cmp(big.NewInt(69000*20)) != 0 {
+		t.Fatalf("zero-tip receipt paid=%v price=%v", single.FrameFeePaid, single.EffectiveGasPrice)
 	}
 	ctx.GasUsed = 0
 	if err := single.DeriveFields(signer, ctx); err == nil {

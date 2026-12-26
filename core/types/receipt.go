@@ -318,13 +318,9 @@ func (r *Receipt) DeriveFields(signer Signer, context DeriveReceiptContext) erro
 	r.Type = context.Tx.Type()
 	r.TxHash = context.Tx.Hash()
 	r.GasUsed = context.GasUsed
-	if paid != nil {
-		// SYSCOIN: a capped charge can leave a remainder. Keep the
-		// full charge alongside its lossy per-gas projection.
-		r.EffectiveGasPrice = new(big.Int).Quo(paid, new(big.Int).SetUint64(r.GasUsed))
-	} else {
-		r.EffectiveGasPrice = context.Tx.inner.effectiveGasPrice(new(big.Int), context.BaseFee)
-	}
+	// SYSCOIN: GASPRICE uses the signed gas limit. A capped Frame may
+	// still pay a larger tip per unit used. FrameFeePaid carries that charge.
+	r.EffectiveGasPrice = context.Tx.inner.effectiveGasPrice(new(big.Int), context.BaseFee)
 
 	// EIP-4844 blob transaction fields
 	if context.Tx.Type() == BlobTxType {
