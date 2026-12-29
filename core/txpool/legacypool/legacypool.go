@@ -236,10 +236,11 @@ type LegacyPool struct {
 	signer      types.Signer
 	mu          sync.RWMutex
 
-	currentHead   atomic.Pointer[types.Header] // Current head of the blockchain
-	currentState  *state.StateDB               // Current state in the blockchain head
-	pendingNonces *noncer                      // Pending state tracking virtual nonces
-	reserver      txpool.Reserver              // Address reserver to ensure exclusivity across subpools
+	currentHead    atomic.Pointer[types.Header] // Current head of the blockchain
+	frameAdmission frameAdmission               // SYSCOIN: separate unpaid work from the pool lock.
+	currentState   *state.StateDB               // Current state in the blockchain head
+	pendingNonces  *noncer                      // Pending state tracking virtual nonces
+	reserver       txpool.Reserver              // Address reserver to ensure exclusivity across subpools
 
 	pending map[common.Address]*list // All currently processable transactions
 	queue   *queue
@@ -273,6 +274,7 @@ func New(config Config, chain BlockChain) *LegacyPool {
 		config:          config,
 		chain:           chain,
 		chainconfig:     chain.Config(),
+		frameAdmission:  newFrameAdmission(),
 		signer:          signer,
 		pending:         make(map[common.Address]*list),
 		queue:           newQueue(config, signer),
@@ -567,7 +569,7 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 
 // validateTx checks whether a transaction is valid according to the consensus
 // rules and adheres to some heuristic limits of the local node (price and size).
-func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
+func (pool *LegacyPool) validateTx(tx *types.Transaction, frames *frameBatch) error {
 	// SYSCOIN: reinjections bypass Add and the head may have changed since
 	// its preliminary check. Keep approval and pricing on the same parent.
 	if tx.Type() == types.FrameTxType {
@@ -616,7 +618,7 @@ func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 		},
 	}
 	// SYSCOIN END: Include queued-prefix costs in upstream stateful validation.
-	if err := txpool.ValidateTransactionWithState(tx, pool.signer, opts); err != nil {
+	if err := frames.validate(tx, pool.signer, opts); err != nil {
 		return err
 	}
 	return pool.validateAuth(tx)
@@ -731,6 +733,10 @@ func (pool *LegacyPool) unaffordableQueueAfter(addr common.Address, tx *types.Tr
 // pending promotion and execution. If the transaction is a replacement for an already
 // pending or queued one, it overwrites the previous transaction if its price is higher.
 func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
+	return pool.addChecked(tx, nil)
+}
+
+func (pool *LegacyPool) addChecked(tx *types.Transaction, frames *frameBatch) (replaced bool, err error) {
 	// If the transaction is already known, discard it
 	hash := tx.Hash()
 	if pool.all.Get(hash) != nil {
@@ -740,7 +746,7 @@ func (pool *LegacyPool) add(tx *types.Transaction) (replaced bool, err error) {
 	}
 
 	// If the transaction fails basic validation, discard it
-	if err := pool.validateTx(tx); err != nil {
+	if err := pool.validateTx(tx, frames); err != nil {
 		log.Trace("Discarding invalid transaction", "hash", hash, "err", err)
 		invalidTxMeter.Mark(1)
 		return false, err
@@ -1034,8 +1040,8 @@ func (pool *LegacyPool) addRemoteSync(tx *types.Transaction) error {
 func (pool *LegacyPool) Add(txs []*types.Transaction, sync bool) []error {
 	// Filter out known ones without obtaining the pool lock or recovering signatures
 	var (
-		hasValid bool
-		errs     = make([]error, len(txs))
+		hasValid, hasFrames bool
+		errs                = make([]error, len(txs))
 	)
 	for i, tx := range txs {
 		// If the transaction is known, pre-set the error slot
@@ -1054,14 +1060,20 @@ func (pool *LegacyPool) Add(txs []*types.Transaction, sync bool) []error {
 			continue
 		}
 		hasValid = true
+		hasFrames = hasFrames || tx.Type() == types.FrameTxType
 	}
 	if !hasValid {
 		return errs
 	}
 
-	// Process all the new transaction and merge any errors into the original slice
+	// SYSCOIN: approval executes user code. Only the final checks and
+	// insertion must be atomic with changes to the live pool.
+	var frames *frameBatch
+	if hasFrames {
+		frames = pool.approveFrames(txs, errs)
+	}
 	pool.mu.Lock()
-	dirtyAddrs := pool.addTxsLocked(txs, errs)
+	dirtyAddrs := pool.addBatchLocked(txs, errs, frames)
 	pool.mu.Unlock()
 
 	// Reorg the pool internals if needed and return
@@ -1079,6 +1091,10 @@ func (pool *LegacyPool) Add(txs []*types.Transaction, sync bool) []error {
 // If adding the transaction returns an error, we set the error in the errs slice.
 // Requires len(txs) == len(errs).
 func (pool *LegacyPool) addTxsLocked(txs []*types.Transaction, errs []error) *accountSet {
+	return pool.addBatchLocked(txs, errs, nil)
+}
+
+func (pool *LegacyPool) addBatchLocked(txs []*types.Transaction, errs []error, frames *frameBatch) *accountSet {
 	var (
 		dirty = newAccountSet(pool.signer)
 		valid int64
@@ -1089,7 +1105,7 @@ func (pool *LegacyPool) addTxsLocked(txs []*types.Transaction, errs []error) *ac
 		if errs[i] != nil {
 			continue
 		}
-		replaced, err := pool.add(tx)
+		replaced, err := pool.addChecked(tx, frames)
 		errs[i] = err
 		if err == nil {
 			if !replaced {
@@ -1588,7 +1604,7 @@ func (pool *LegacyPool) revalidateFrames() {
 		return true
 	})
 	for _, tx := range frames {
-		if err := pool.validateTx(tx); err != nil {
+		if err := pool.validateTx(tx, nil); err != nil {
 			pool.removeTx(tx.Hash(), false, true)
 		}
 	}

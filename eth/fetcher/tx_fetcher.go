@@ -22,6 +22,7 @@ import (
 	"math"
 	mrand "math/rand"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -177,6 +178,10 @@ type txDrop struct {
 //     only ever one concurrently. This ensures we can immediately know what is
 //     missing from a reply and reschedule it.
 type TxFetcher struct {
+	// SYSCOIN: broadcasts and fetched replies share a bounded per-peer budget.
+	frameMu      sync.Mutex
+	frameBudgets lru.BasicLRU[string, *txpool.FrameBudget]
+
 	notify  chan *txAnnounce
 	cleanup chan *txDelivery
 	drop    chan *txDrop
@@ -248,6 +253,7 @@ func NewTxFetcherForTests(
 		fetching:       make(map[common.Hash]string),
 		requests:       make(map[string]*txRequest),
 		alternates:     make(map[common.Hash]map[string]struct{}),
+		frameBudgets:   lru.NewBasicLRU[string, *txpool.FrameBudget](1024),
 		underpriced:    lru.NewCache[common.Hash, time.Time](maxTxUnderpricedSetSize),
 		txOnChainCache: lru.NewCache[common.Hash, struct{}](txOnChainCacheLimit),
 		chain:          chain,
@@ -353,6 +359,52 @@ type deliveryMetrics struct {
 	noCapacityMeter  *metrics.Meter
 }
 
+// SYSCOIN: preserve delivery bookkeeping and error indices when a peer's
+// Frame budget is exhausted. Other transaction types remain eligible.
+func (f *TxFetcher) addPeerTxs(peer string, txs []*types.Transaction) []error {
+	var budget *txpool.FrameBudget
+	var allowed []*types.Transaction
+	var errs []error
+	var now time.Time
+	for i, tx := range txs {
+		if tx.Type() == types.FrameTxType {
+			if budget == nil {
+				f.frameMu.Lock()
+				var ok bool
+				if budget, ok = f.frameBudgets.Get(peer); !ok {
+					budget = txpool.NewFrameBudget(1)
+					f.frameBudgets.Add(peer, budget)
+				}
+				f.frameMu.Unlock()
+				now = f.realTime()
+			}
+			if !budget.Allow(now, tx.Gas()) {
+				if errs == nil {
+					errs = make([]error, len(txs))
+					allowed = append(make([]*types.Transaction, 0, len(txs)), txs[:i]...)
+				}
+				errs[i] = txpool.ErrFrameBusy
+				continue
+			}
+		}
+		if errs != nil {
+			allowed = append(allowed, tx)
+		}
+	}
+	if errs == nil {
+		return f.addTxs(txs)
+	}
+	if len(allowed) > 0 {
+		results := f.addTxs(allowed)
+		for i, err := range errs {
+			if err == nil {
+				errs[i], results = results[0], results[1:]
+			}
+		}
+	}
+	return errs
+}
+
 // Enqueue imports a batch of received transaction into the transaction pool
 // and the fetcher. This method may be called by both transaction broadcasts and
 // direct request replies. The differentiation is important so the fetcher can
@@ -410,7 +462,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		batch = append(poolTxs, blobTxs...)
 
 		// Add regular tx to pool, blob tx to buffer.
-		errs := append(f.addTxs(poolTxs), f.buffer.AddTx(blobTxs, peer)...)
+		errs := append(f.addPeerTxs(peer, poolTxs), f.buffer.AddTx(blobTxs, peer)...)
 
 		hashes := make([]common.Hash, len(batch))
 		for j := range batch {
@@ -502,7 +554,7 @@ func (f *TxFetcher) handleAddErrors(txs []common.Hash, errs []error, metrics del
 		// Refused for lack of room, not for anything wrong with the tx. It is
 		// not added to the underpriced set, so it can be fetched again when
 		// announced again.
-		case errors.Is(err, txpool.ErrOutOfCapacity):
+		case errors.Is(err, txpool.ErrOutOfCapacity), errors.Is(err, txpool.ErrFrameBusy):
 			nocapacity++
 
 		default:
