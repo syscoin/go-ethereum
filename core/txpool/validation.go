@@ -284,6 +284,20 @@ type ValidationOptionsWithState struct {
 // This check is public to allow different transaction pools to check the stateful
 // rules without duplicating code and running the risk of missed updates.
 func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, opts *ValidationOptionsWithState) error {
+	if err := ValidateTransactionBalance(tx, signer, opts); err != nil {
+		return err
+	}
+	if tx.Type() == types.FrameTxType {
+		// SYSCOIN: require an actual account approval before admission.
+		return core.ValidateNEVMFrame(opts.Config, opts.Head, opts.State, tx)
+	}
+	return nil
+}
+
+// ValidateTransactionBalance checks nonce, available slots and funds, including
+// live pool expenditure. SYSCOIN: this alone never authenticates a Frame. Only
+// use it directly to recheck an already approved transaction on the same parent.
+func ValidateTransactionBalance(tx *types.Transaction, signer types.Signer, opts *ValidationOptionsWithState) error {
 	// Ensure the transaction adheres to nonce ordering
 	from, err := types.Sender(signer, tx) // already validated (and cached), but cleaner to check
 	if err != nil {
@@ -341,10 +355,6 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 				return fmt.Errorf("%w: pooled %d txs", ErrAccountLimitExceeded, used)
 			}
 		}
-	}
-	if tx.Type() == types.FrameTxType {
-		// SYSCOIN: require an actual account approval before admission.
-		return core.ValidateNEVMFrame(opts.Config, opts.Head, opts.State, tx)
 	}
 	return nil
 }
