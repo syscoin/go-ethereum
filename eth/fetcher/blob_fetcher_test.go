@@ -19,6 +19,7 @@ package fetcher
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/mclock"
@@ -506,7 +507,7 @@ func TestBlobFetcherPartialDelivery(t *testing.T) {
 				},
 			},
 			// Delivery from E -> complete
-			doWait{time: blobFetchTimeout / 2, step: true},
+			doWait{time: blobFetchTimeout / 2, step: false},
 			doBlobEnqueue{
 				peer:    "E",
 				hashes:  []common.Hash{testBlobTxHashes[0]},
@@ -779,10 +780,27 @@ func TestBlobFetcherFetchTimeout(t *testing.T) {
 	})
 }
 
+// SYSCOIN: one clock advance may fire both availability and request timers.
+// Wait for each loop iteration before assertions inspect the loop-owned maps.
+// Simulated.Run executes these callbacks synchronously on the test goroutine.
+type blobFetcherTestClock struct {
+	*mclock.Simulated
+	step  <-chan struct{}
+	fired int
+}
+
+func (c *blobFetcherTestClock) AfterFunc(d time.Duration, fn func()) mclock.Timer {
+	return c.Simulated.AfterFunc(d, func() {
+		fn()
+		<-c.step
+		c.fired++
+	})
+}
+
 // testBlobFetcher is the generic test runner for blob fetcher tests
 func testBlobFetcher(t *testing.T, tt blobFetcherTest) {
-	clock := new(mclock.Simulated)
 	wait := make(chan struct{})
+	clock := &blobFetcherTestClock{Simulated: new(mclock.Simulated), step: wait}
 
 	// Create a fetcher and boot it up
 	fetcher := tt.init()
@@ -1050,9 +1068,10 @@ func testBlobFetcher(t *testing.T, tt blobFetcherTest) {
 			}
 
 		case doWait:
+			before := clock.fired
 			clock.Run(step.time)
-			if step.step {
-				<-wait
+			if (clock.fired > before) != step.step {
+				t.Fatalf("step %d: processed %d timer callbacks, expected activity %v", i, clock.fired-before, step.step)
 			}
 
 		case doDrop:
