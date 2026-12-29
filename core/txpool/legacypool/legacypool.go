@@ -553,6 +553,10 @@ func (pool *LegacyPool) Pending(filter txpool.PendingFilter) (map[common.Address
 // This check is meant as an early check which only needs to be performed once,
 // and does not require the pool mutex to be held.
 func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
+	return pool.validateTxBasics(tx, pool.currentHead.Load())
+}
+
+func (pool *LegacyPool) validateTxBasics(tx *types.Transaction, head *types.Header) error {
 	opts := &txpool.ValidationOptions{
 		Config: pool.chainconfig,
 		Accept: 0 |
@@ -564,7 +568,7 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 		MaxSize: txMaxSize,
 		MinTip:  pool.gasTip.Load().ToBig(),
 	}
-	return txpool.ValidateTransaction(tx, pool.currentHead.Load(), pool.signer, opts)
+	return txpool.ValidateTransaction(tx, head, pool.signer, opts)
 }
 
 // validateTx checks whether a transaction is valid according to the consensus
@@ -1391,6 +1395,8 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 	defer close(done)
 
 	var promoteAddrs []common.Address
+	var resetFrames types.Transactions
+	var previouslyPending map[common.Hash]struct{}
 	if dirtyAccounts != nil && reset == nil {
 		// Only dirty accounts need to be promoted, unless we're resetting.
 		// For resets, all addresses in the tx queue will be promoted and
@@ -1416,8 +1422,19 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 				}
 			}
 		}
+		// SYSCOIN: temporary detachment must not announce existing pending
+		// transactions again after every head. Original queued events remain
+		// intact, and actual reorg reinjections still announce normally.
+		if pool.chainconfig.NEVMFramesBlock != nil {
+			previouslyPending = make(map[common.Hash]struct{})
+			for _, list := range pool.pending {
+				for _, tx := range list.Flatten() {
+					previouslyPending[tx.Hash()] = struct{}{}
+				}
+			}
+		}
 		// Reset from the old head to the new, rescheduling any reorged transactions
-		pool.reset(reset.oldHead, reset.newHead)
+		resetFrames = pool.reset(reset.oldHead, reset.newHead)
 
 		// Nonces were reset, discard any events that became stale
 		for addr := range events {
@@ -1465,8 +1482,26 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 	pool.changesSinceReorg = 0 // Reset change counter
 	pool.mu.Unlock()
 
+	// SYSCOIN: reset has removed old authorizations from selection. Execute
+	// retained and reorged Frames through the same bounded path as new arrivals.
+	// Capacity failures evict candidates for rebroadcast instead of building
+	// an unbounded recheck backlog. Neither execution nor waiting holds mu.
+	if len(resetFrames) != 0 {
+		errs := make([]error, len(resetFrames))
+		frames := pool.approveFrames(resetFrames, errs)
+		pool.mu.Lock()
+		dirty := pool.addBatchLocked(resetFrames, errs, frames)
+		promoted = append(promoted, pool.promoteExecutables(dirty.flatten())...)
+		pool.truncatePending()
+		pool.truncateQueue()
+		pool.mu.Unlock()
+	}
+
 	// Notify subsystems for newly added transactions
 	for _, tx := range promoted {
+		if _, known := previouslyPending[tx.Hash()]; known {
+			continue
+		}
 		addr, _ := types.Sender(pool.signer, tx)
 		if _, ok := events[addr]; !ok {
 			events[addr] = NewSortedMap()
@@ -1491,7 +1526,8 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 
 // reset retrieves the current state of the blockchain and ensures the content
 // of the transaction pool is valid with regard to the chain state.
-func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
+// SYSCOIN: returns detached Frames for bounded authorization outside pool.mu.
+func (pool *LegacyPool) reset(oldHead, newHead *types.Header) types.Transactions {
 	// If we're reorging an old state, reinject all dropped transactions
 	var reinject types.Transactions
 
@@ -1517,7 +1553,7 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 					// If we reorged to a same or higher number, then it's not a case of setHead
 					log.Warn("Transaction pool reset with missing old head",
 						"old", oldHead.Hash(), "oldnum", oldNum, "new", newHead.Hash(), "newnum", newNum)
-					return
+					return nil
 				}
 				// If the reorg ended up on a lower number, it's indicative of setHead being the cause
 				log.Debug("Skipping transaction reset caused by setHead",
@@ -1530,33 +1566,33 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 					// reorg caused by sync-reversion or explicit sethead back to an
 					// earlier block.
 					log.Warn("Transaction pool reset with missing new head", "number", newHead.Number, "hash", newHead.Hash())
-					return
+					return nil
 				}
 				var discarded, included types.Transactions
 				for rem.NumberU64() > add.NumberU64() {
 					discarded = append(discarded, rem.Transactions()...)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						log.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return
+						return nil
 					}
 				}
 				for add.NumberU64() > rem.NumberU64() {
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						log.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return
+						return nil
 					}
 				}
 				for rem.Hash() != add.Hash() {
 					discarded = append(discarded, rem.Transactions()...)
 					if rem = pool.chain.GetBlock(rem.ParentHash(), rem.NumberU64()-1); rem == nil {
 						log.Error("Unrooted old chain seen by tx pool", "block", oldHead.Number, "hash", oldHead.Hash())
-						return
+						return nil
 					}
 					included = append(included, add.Transactions()...)
 					if add = pool.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 						log.Error("Unrooted new chain seen by tx pool", "block", newHead.Number, "hash", newHead.Hash())
-						return
+						return nil
 					}
 				}
 				lost := make([]*types.Transaction, 0, len(discarded))
@@ -1576,26 +1612,42 @@ func (pool *LegacyPool) reset(oldHead, newHead *types.Header) {
 	statedb, err := pool.chain.StateAt(newHead.Root, newHead.Number, newHead.Time)
 	if err != nil {
 		log.Error("Failed to reset txpool state", "err", err)
-		return
+		return nil
 	}
 	pool.currentHead.Store(newHead)
 	pool.currentState = statedb
 	pool.pendingNonces = newNoncer(statedb)
-	// SYSCOIN: replay approvals against the new parent.
-	if pool.chainconfig.NEVMFramesBlock != nil {
-		pool.revalidateFrames()
+	// SYSCOIN: authorization depends on the parent, even when balance and
+	// nonce are unchanged. A detached Frame cannot enter a block or propagate
+	// while its new-parent approval is pending.
+	frames := pool.detachFrames()
+	seen := make(map[common.Hash]struct{}, len(frames))
+	for _, tx := range frames {
+		seen[tx.Hash()] = struct{}{}
+	}
+	ordinary := reinject[:0]
+	for _, tx := range reinject {
+		if tx.Type() != types.FrameTxType {
+			ordinary = append(ordinary, tx)
+		} else if _, ok := seen[tx.Hash()]; !ok {
+			seen[tx.Hash()] = struct{}{}
+			frames = append(frames, tx)
+		}
 	}
 
-	// Inject any transactions discarded due to reorgs
+	// Inject any ordinary transactions discarded due to reorgs.
 	log.Debug("Reinjecting stale transactions", "count", len(reinject))
-	core.SenderCacher().Recover(pool.signer, reinject)
-	pool.addTxsLocked(reinject, make([]error, len(reinject)))
+	core.SenderCacher().Recover(pool.signer, ordinary)
+	pool.addTxsLocked(ordinary, make([]error, len(ordinary)))
+	return frames
 }
 
-// SYSCOIN: an approval may cease to be valid without any change in the
-// sender's balance or nonce. Recheck pending and queued Frames before
-// promotion, without holding the lookup lock during account execution.
-func (pool *LegacyPool) revalidateFrames() {
+// SYSCOIN: removal also demotes the sender's dependent pending suffix. Snapshot
+// first because removal changes both lookup and account lists.
+func (pool *LegacyPool) detachFrames() types.Transactions {
+	if pool.chainconfig.NEVMFramesBlock == nil {
+		return nil
+	}
 	var frames types.Transactions
 	pool.all.Range(func(_ common.Hash, tx *types.Transaction) bool {
 		if tx.Type() == types.FrameTxType {
@@ -1604,10 +1656,9 @@ func (pool *LegacyPool) revalidateFrames() {
 		return true
 	})
 	for _, tx := range frames {
-		if err := pool.validateTx(tx, nil); err != nil {
-			pool.removeTx(tx.Hash(), false, true)
-		}
+		pool.removeTx(tx.Hash(), true, true)
 	}
+	return frames
 }
 
 // promoteExecutables moves transactions that have become processable from the

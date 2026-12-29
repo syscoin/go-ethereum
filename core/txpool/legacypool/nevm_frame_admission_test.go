@@ -126,3 +126,66 @@ func TestNEVMFramePoolAdmissionCapacity(t *testing.T) {
 		t.Fatal("slot was not released")
 	}
 }
+
+// A retained authorization must leave the selectable pool while its new-parent
+// check is running. Observe EVM reads to avoid timing-dependent assertions.
+func TestNEVMFramePoolResetApprovalOutsideLock(t *testing.T) {
+	for _, name := range []string{"valid", "revoked"} {
+		t.Run(name, func(t *testing.T) {
+			pool, head, f := framePoolFixture(t, big.NewInt(1000000))
+			tx := types.NewTx(f)
+			if err := pool.addRemoteSync(tx); err != nil {
+				t.Fatal(err)
+			}
+			code := pool.currentState.GetCode(f.Sender)
+			if name == "revoked" {
+				code = []byte{0}
+			}
+			reads := 0
+			reader := &approvalReader{pool.currentState.Reader(), f.Sender, code, func() {
+				reads++
+				if !pool.mu.TryRLock() {
+					t.Error("reset executes Frame approval under pool mutex")
+					return
+				}
+				pool.mu.RUnlock()
+				if pool.Has(tx.Hash()) {
+					t.Error("unvalidated Frame remained in pool")
+				}
+				if _, count := pool.Pending(txpool.PendingFilter{}); count != 0 {
+					t.Error("unvalidated Frame remained selectable")
+				}
+			}}
+			pool.chain = &approvalChain{pool.chain, reader}
+			next := types.CopyHeader(head)
+			next.Number, next.ParentHash = new(big.Int).Add(head.Number, common.Big1), head.Hash()
+			pool.Reset(head, next)
+			if reads == 0 || pool.Has(tx.Hash()) != (name == "valid") {
+				t.Fatalf("reads=%d retained=%v", reads, pool.Has(tx.Hash()))
+			}
+		})
+	}
+}
+
+func TestNEVMFramePoolNoLockedApprovalFallback(t *testing.T) {
+	pool, _, f := framePoolFixture(t, big.NewInt(1000000))
+	tx := types.NewTx(f)
+	pool.mu.Lock()
+	_, err := pool.addChecked(tx, nil)
+	pool.mu.Unlock()
+	if !errors.Is(err, errFrameHeadChanged) || pool.Has(tx.Hash()) {
+		t.Fatalf("missing outside-lock approval: %v", err)
+	}
+	errs := make([]error, 1)
+	batch := pool.approveFrames([]*types.Transaction{tx}, errs)
+	if errs[0] != nil {
+		t.Fatal(errs[0])
+	}
+	pool.mu.Lock()
+	pool.currentState = pool.currentState.Copy()
+	_, err = pool.addChecked(tx, batch)
+	pool.mu.Unlock()
+	if !errors.Is(err, errFrameHeadChanged) || pool.Has(tx.Hash()) {
+		t.Fatalf("approval reused after live state replacement: %v", err)
+	}
+}

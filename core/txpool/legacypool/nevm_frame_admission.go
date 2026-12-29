@@ -27,7 +27,7 @@ func newFrameAdmission() frameAdmission {
 
 var errFrameHeadChanged = errors.New("Frame parent changed during admission, retry")
 
-// Only valid for one Add call. A reset replaces the parent or its live state,
+// Only valid for one admission batch. A reset replaces the parent or live state,
 // even when the replacement has the same height.
 type frameBatch struct {
 	head     *types.Header
@@ -53,6 +53,10 @@ func (pool *LegacyPool) approveFrames(txs []*types.Transaction, errs []error) *f
 		}
 		if pool.currentHead.Load() != batch.head {
 			errs[i] = errFrameHeadChanged
+			continue
+		}
+		if err := pool.validateTxBasics(tx, batch.head); err != nil {
+			errs[i] = err
 			continue
 		}
 		if !pool.frameAdmission.budget.Allow(now, tx.Gas()) {
@@ -98,11 +102,14 @@ func (pool *LegacyPool) approveFrames(txs []*types.Transaction, errs []error) *f
 	return batch
 }
 
-// validate runs under the lock. Reorg reinjection and revalidation have no
-// external batch, so they still require full authorization on the new head.
+// validate runs under the lock. Every Frame path must supply an approval
+// obtained outside that lock; there is no synchronous EVM fallback.
 func (batch *frameBatch) validate(tx *types.Transaction, signer types.Signer, opts *txpool.ValidationOptionsWithState) error {
-	if batch == nil || tx.Type() != types.FrameTxType {
+	if tx.Type() != types.FrameTxType {
 		return txpool.ValidateTransactionWithState(tx, signer, opts)
+	}
+	if batch == nil {
+		return errFrameHeadChanged
 	}
 	if _, ok := batch.approved[tx]; !ok || opts.Head != batch.head || opts.State != batch.live {
 		return errFrameHeadChanged
