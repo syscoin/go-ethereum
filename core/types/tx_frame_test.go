@@ -497,3 +497,78 @@ func TestFrameTxJSONProfile(t *testing.T) {
 	delete(fields, "type")
 	reject()
 }
+
+func TestFrameRequireTrueScope(t *testing.T) {
+	target := common.Address{19: 42}
+	// Include an extra frame so an otherwise legal continuation bit can
+	// never be the reason a malformed checked call is rejected.
+	for _, mode := range []uint8{FrameModeDefault, FrameModeVerify, FrameModeSender, FrameModeProof} {
+		f := basicFrameTx()
+		f.Frames = append(f.Frames, Frame{Mode: FrameModeSender, Value: new(big.Int)})
+		first := &f.Frames[0]
+		if mode == FrameModeProof {
+			*first = testFrameProof()
+		}
+		first.Mode = mode
+		for _, address := range []*common.Address{nil, &f.Sender, &target} {
+			first.Target = address
+			for flags := 0; flags <= math.MaxUint8; flags++ {
+				if flags&8 == 0 {
+					continue
+				}
+				first.Flags = uint8(flags)
+				allowed := mode == FrameModeSender && address != nil && *address != f.Sender && (flags == 8 || flags == 12)
+				if (f.Validate() == nil) != allowed {
+					t.Fatalf("invalid flag decision mode=%d target=%v flags=%#x", mode, address, flags)
+				}
+				body, err := rlp.EncodeToBytes(f.fields(false))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var tx Transaction
+				if (tx.UnmarshalBinary(append([]byte{FrameTxType}, body...)) == nil) != allowed {
+					t.Fatalf("wire mismatch mode=%d target=%v flags=%#x", mode, address, flags)
+				}
+			}
+		}
+	}
+}
+
+func TestFrameRequireTrueWire(t *testing.T) {
+	if FrameRequireTrue != 0x08 {
+		t.Fatal("changed signed return flag")
+	}
+	for _, flags := range []uint8{0, FrameAtomicBatch} {
+		f := basicFrameTx()
+		f.Frames = []Frame{
+			{Mode: FrameModeSender, Target: &common.Address{19: 42}, Flags: flags, Value: big.NewInt(11), ExecutionGas: 22000, Data: []byte{1, 2, 3}},
+			{Mode: FrameModeSender, Value: new(big.Int)},
+		}
+		old := NewTx(f)
+		f.Frames[0].Flags |= FrameRequireTrue
+		tx := NewTx(f)
+		if tx.FrameSigningHash() == old.FrameSigningHash() || tx.Hash() == old.Hash() || tx.Gas() != old.Gas() || tx.Size() != old.Size() {
+			t.Fatal("return flag must bind both hashes at the same gas and wire size")
+		}
+		raw, err := tx.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var binaryTx, jsonTx Transaction
+		if err = binaryTx.UnmarshalBinary(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(data, &jsonTx); err != nil {
+			t.Fatal(err)
+		}
+		for _, decoded := range []*Transaction{&binaryTx, &jsonTx} {
+			if decoded.Hash() != tx.Hash() || decoded.FrameSigningHash() != tx.FrameSigningHash() || decoded.FrameTx().Frames[0].Flags != flags|FrameRequireTrue {
+				t.Fatal("lost signed flag")
+			}
+		}
+	}
+}

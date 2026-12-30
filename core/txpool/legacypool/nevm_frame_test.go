@@ -182,3 +182,25 @@ func TestNEVMFramePoolRewind(t *testing.T) {
 		t.Fatalf("approval failed after return to activation height: %v", err)
 	}
 }
+
+func TestNEVMFramePoolRequireTrue(t *testing.T) {
+	pool, _, f := framePoolFixture(t, big.NewInt(1000000))
+	f.Frames = append(f.Frames, types.Frame{Mode: types.FrameModeSender, Flags: types.FrameRequireTrue, ExecutionGas: 60000, StateGas: 100000})
+	if err := pool.addRemoteSync(types.NewTx(f)); err == nil {
+		t.Fatal("accepted checked self-call")
+	}
+	// A paid application failure does not invalidate sender approval.
+	// The target writes and returns false. Admission must not retain writes.
+	target := common.Address{19: 0x44, 18: 0x44}
+	pool.currentState.SetCode(target, common.FromHex("60015f5560205ff3"), tracing.CodeChangeGenesis)
+	f.Frames[1].Target = &target
+	tx := types.NewTx(f)
+	if err := pool.addRemoteSync(tx); err != nil {
+		t.Fatal(err)
+	}
+	if !pool.Has(tx.Hash()) || pool.currentState.GetNonce(f.Sender) != 1 ||
+		pool.currentState.GetState(target, common.Hash{}) != (common.Hash{}) ||
+		pool.currentState.GetBalance(f.Sender).Uint64() != 1e12 {
+		t.Fatal("pool preflight retained effects or lost authorized transaction")
+	}
+}

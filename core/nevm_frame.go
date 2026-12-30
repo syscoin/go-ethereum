@@ -249,7 +249,14 @@ func (st *frameTransition) call(caller, target common.Address, f *types.Frame) (
 	case f.Mode == types.FrameModeVerify:
 		_, left, err = st.evm.StaticCall(caller, target, f.Data, vm.NewGasBudget(f.ExecutionGas-entry, 0))
 	default:
-		_, left, err = st.evm.Call(caller, target, f.Data, vm.NewGasBudget(f.ExecutionGas-entry, 0), uint256.MustFromBig(f.Value))
+		var output []byte
+		output, left, err = st.evm.Call(caller, target, f.Data, vm.NewGasBudget(f.ExecutionGas-entry, 0), uint256.MustFromBig(f.Value))
+		// A successful EVM call can still fail the signed return condition.
+		// Reuse the frame rollback boundary and retain actual execution gas.
+		if err == nil && f.Flags&types.FrameRequireTrue != 0 &&
+			(len(output) != common.HashLength || common.Hash(output) != (common.Hash{31: 1})) {
+			err = vm.ErrExecutionReverted
+		}
 	}
 	if err != nil {
 		db.RevertToSnapshot(checkpoint)

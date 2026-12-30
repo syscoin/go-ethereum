@@ -101,6 +101,19 @@ func TestNEVMFrameGating(t *testing.T) {
 	}
 }
 
+func TestNEVMFrameRequireTrueIntrospection(t *testing.T) {
+	evm, c, _ := newFrameVM(t)
+	c.tx.Frames[2].Target = &common.Address{1}
+	// FRAMEPARAM exposes the signed bit only in the full flags word.
+	for _, atomic := range []uint8{0, types.FrameAtomicBatch} {
+		flags := types.FrameRequireTrue | atomic
+		c.tx.Frames[2].Flags = flags
+		checkFrameWord(t, evm, c, "60036002b3", uint64(flags))
+		checkFrameWord(t, evm, c, "60066002b3", 0)
+		checkFrameWord(t, evm, c, "60076002b3", uint64(atomic>>2))
+	}
+}
+
 func TestNEVMFrameIntrospection(t *testing.T) {
 	evm, c, _ := newFrameVM(t)
 	for param, want := range map[int]uint64{0: 6, 1: 42, 2: 0x1000, 3: 3, 4: 10000000, 7: 0, 8: 0xabcd, 9: 4, 10: 1, 11: 400000} {

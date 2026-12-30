@@ -260,6 +260,15 @@ func testNEVMFrameBlocks(t *testing.T, cfg *params.ChainConfig, w *nevmWalletFix
 			}
 		}
 		nevmCheck(t, core.ValidateNEVMFrame(cfg, prev.Header(), before, tx))
+		// A relayer cannot opt an authorized call into stricter semantics
+		// after signing, even though the gas budget and wire size match.
+		changed := tx.FrameTx()
+		changed.Frames[len(changed.Frames)-1].Flags ^= types.FrameRequireTrue
+		nevmCheck(t, changed.Validate())
+		altered := types.NewTx(changed)
+		if err := core.ValidateNEVMFrame(cfg, prev.Header(), before, altered); !errors.Is(err, core.ErrFrameAuthorization) {
+			t.Fatalf("accepted modified return flag on signed %s: %v", row.Kind, err)
+		}
 		if before.IntermediateRoot(cfg.Rules(prev.Number(), true, prev.Time())) != prev.Root() || len(before.Logs()) != 0 {
 			t.Fatal("authorization changed the parent state")
 		}

@@ -30,6 +30,11 @@ const (
 	FrameApprovePayment uint8 = 1 << iota
 	FrameApproveExecution
 	FrameAtomicBatch
+	// FrameRequireTrue opts an external SENDER call into strict ABI bool
+	// return checking. It may also participate in an atomic group.
+	FrameRequireTrue
+
+	frameKnownFlags = FrameApprovePayment | FrameApproveExecution | FrameAtomicBatch | FrameRequireTrue
 )
 
 const (
@@ -293,11 +298,14 @@ func (tx *FrameTx) GasLimits() (intrinsic, floor, maxGas uint64, err error) {
 	var value big.Int
 	var atomic, nonProof, expiry bool
 	for i, f := range tx.Frames {
-		if f.Mode > FrameModeProof || f.Flags & ^uint8(7) != 0 || !frameUint256(f.Value) ||
+		if f.Mode > FrameModeProof || f.Flags&^frameKnownFlags != 0 || !frameUint256(f.Value) ||
 			(f.Mode != FrameModeSender && f.Value.Sign() != 0) {
 			return 0, 0, 0, errFrameWire
 		}
 		external := f.Target != nil && *f.Target != tx.Sender
+		if f.Flags&FrameRequireTrue != 0 && (!external || f.Mode != FrameModeSender || f.Flags&(FrameApprovePayment|FrameApproveExecution) != 0) {
+			return 0, 0, 0, errFrameWire
+		}
 		if external && f.Flags&FrameApproveExecution != 0 {
 			return 0, 0, 0, errFrameWire
 		}
