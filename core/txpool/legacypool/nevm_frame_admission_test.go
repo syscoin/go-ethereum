@@ -5,11 +5,15 @@ package legacypool
 
 import (
 	"errors"
+	"math"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -122,8 +126,22 @@ func TestNEVMFramePoolAdmissionCapacity(t *testing.T) {
 	if err := pool.addRemoteSync(tx); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-	if len(pool.frameAdmission.slots) != 1 {
+	if len(pool.frameAdmission.slots) != cap(pool.frameAdmission.slots)-1 {
 		t.Fatal("slot was not released")
+	}
+}
+
+func TestNEVMFramePoolCheapRejectPrecedesExecutionBudget(t *testing.T) {
+	pool, _, f := framePoolFixture(t, big.NewInt(1000000))
+	pool.mu.Lock()
+	pool.currentState.SetBalance(f.Sender, uint256.NewInt(0), tracing.BalanceChangeUnspecified)
+	pool.mu.Unlock()
+	pool.frameAdmission.budget = txpool.NewFrameBudget(1)
+	if !pool.frameAdmission.budget.Allow(time.Now().Add(time.Hour), math.MaxUint64) {
+		t.Fatal("could not consume budget")
+	}
+	if err := pool.addRemoteSync(types.NewTx(f)); !errors.Is(err, core.ErrInsufficientFunds) {
+		t.Fatalf("cheap funding rejection lost to execution pressure: %v", err)
 	}
 }
 

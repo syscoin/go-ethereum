@@ -104,7 +104,7 @@ func TestNEVMFramePoolReorgApprovalOutsideLock(t *testing.T) {
 	}
 }
 
-func TestNEVMFramePoolResetAdmissionLimits(t *testing.T) {
+func TestNEVMFramePoolResetArrivalCapacityIsolation(t *testing.T) {
 	for _, path := range []string{"retained", "reorg"} {
 		for _, limit := range []string{"budget", "slots"} {
 			t.Run(path+"/"+limit, func(t *testing.T) {
@@ -124,18 +124,15 @@ func TestNEVMFramePoolResetAdmissionLimits(t *testing.T) {
 					}
 				}
 				pool.Reset(old, next)
-				if reads != 0 || pool.Has(tx.Hash()) {
-					t.Fatalf("saturated %s performed %d approval reads or retained Frame=%v", limit, reads, pool.Has(tx.Hash()))
+				if reads == 0 || !pool.Has(tx.Hash()) {
+					t.Fatalf("arrival saturation %s prevented reset approval: reads=%d retained=%v", limit, reads, pool.Has(tx.Hash()))
 				}
-				if _, count := pool.Pending(txpool.PendingFilter{}); count != 0 {
-					t.Fatal("saturated reset left a selectable Frame")
+				if _, count := pool.Pending(txpool.PendingFilter{}); count != 1 {
+					t.Fatal("freshly approved reset did not restore pending Frame")
 				}
 				pool.frameAdmission.budget = txpool.NewFrameBudget(4)
 				for len(pool.frameAdmission.slots) != 0 {
 					<-pool.frameAdmission.slots
-				}
-				if err := pool.addRemoteSync(tx); err != nil || !pool.Has(tx.Hash()) || reads == 0 {
-					t.Fatalf("retry after capacity recovered: error=%v retained=%v reads=%d", err, pool.Has(tx.Hash()), reads)
 				}
 			})
 		}

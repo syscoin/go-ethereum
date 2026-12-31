@@ -22,7 +22,9 @@ type frameAdmission struct {
 }
 
 func newFrameAdmission() frameAdmission {
-	return frameAdmission{slots: make(chan struct{}, 2), budget: txpool.NewFrameBudget(4)}
+	// SYSCOIN: partition the total two-worker/four-share ceiling between
+	// arrivals and revalidation, so arrivals cannot consume both lanes.
+	return frameAdmission{slots: make(chan struct{}, 1), budget: txpool.NewFrameBudget(2)}
 }
 
 var errFrameHeadChanged = errors.New("Frame parent changed during admission, retry")
@@ -36,6 +38,10 @@ type frameBatch struct {
 }
 
 func (pool *LegacyPool) approveFrames(txs []*types.Transaction, errs []error) *frameBatch {
+	return pool.approveFramesUsing(txs, errs, &pool.frameAdmission)
+}
+
+func (pool *LegacyPool) approveFramesUsing(txs []*types.Transaction, errs []error, admission *frameAdmission) *frameBatch {
 	pool.mu.RLock()
 	batch := &frameBatch{pool.currentHead.Load(), pool.currentState, make(map[*types.Transaction]struct{})}
 	pool.mu.RUnlock()
@@ -59,14 +65,11 @@ func (pool *LegacyPool) approveFrames(txs []*types.Transaction, errs []error) *f
 			errs[i] = err
 			continue
 		}
-		if !pool.frameAdmission.budget.Allow(now, tx.Gas()) {
-			errs[i] = txpool.ErrFrameBusy
-			continue
-		}
 		if snapshot == nil {
+			// SYSCOIN: bound state-reader creation as well as EVM execution.
 			select {
-			case pool.frameAdmission.slots <- struct{}{}:
-				defer func() { <-pool.frameAdmission.slots }()
+			case admission.slots <- struct{}{}:
+				defer func() { <-admission.slots }()
 			default:
 				unavailable = txpool.ErrFrameBusy
 				errs[i] = unavailable
@@ -93,6 +96,15 @@ func (pool *LegacyPool) approveFrames(txs []*types.Transaction, errs []error) *f
 			State: snapshot, Config: pool.chainconfig, Head: batch.head,
 			ExistingExpenditure: func(common.Address) *big.Int { return new(big.Int) },
 			ExistingCost:        func(common.Address, uint64) *big.Int { return nil },
+		}
+		// Claimed senders are not authenticated yet. Cheap canonical failures
+		// must not consume execution capacity needed by valid envelopes.
+		if errs[i] = txpool.ValidateTransactionBalance(tx, pool.signer, opts); errs[i] != nil {
+			continue
+		}
+		if !admission.budget.Allow(now, tx.Gas()) {
+			errs[i] = txpool.ErrFrameBusy
+			continue
 		}
 		errs[i] = txpool.ValidateTransactionWithState(tx, pool.signer, opts)
 		if errs[i] == nil {
