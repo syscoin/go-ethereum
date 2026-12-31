@@ -236,11 +236,14 @@ type LegacyPool struct {
 	signer      types.Signer
 	mu          sync.RWMutex
 
-	currentHead    atomic.Pointer[types.Header] // Current head of the blockchain
-	frameAdmission frameAdmission               // SYSCOIN: separate unpaid work from the pool lock.
-	currentState   *state.StateDB               // Current state in the blockchain head
-	pendingNonces  *noncer                      // Pending state tracking virtual nonces
-	reserver       txpool.Reserver              // Address reserver to ensure exclusivity across subpools
+	currentHead       atomic.Pointer[types.Header] // Current head of the blockchain
+	frameAdmission    frameAdmission               // SYSCOIN: separate unpaid work from the pool lock.
+	frameRevalidation frameAdmission               // SYSCOIN: arrivals cannot consume reset capacity.
+	frameRechecks     []frameRecheck               // SYSCOIN: bounded, nonselectable, guarded by mu.
+	frameRecheckSlots int                          // SYSCOIN: includes retries executing outside mu.
+	currentState      *state.StateDB               // Current state in the blockchain head
+	pendingNonces     *noncer                      // Pending state tracking virtual nonces
+	reserver          txpool.Reserver              // Address reserver to ensure exclusivity across subpools
 
 	pending map[common.Address]*list // All currently processable transactions
 	queue   *queue
@@ -271,20 +274,21 @@ func New(config Config, chain BlockChain) *LegacyPool {
 	// Create the transaction pool with its initial settings
 	signer := types.LatestSigner(chain.Config())
 	pool := &LegacyPool{
-		config:          config,
-		chain:           chain,
-		chainconfig:     chain.Config(),
-		frameAdmission:  newFrameAdmission(),
-		signer:          signer,
-		pending:         make(map[common.Address]*list),
-		queue:           newQueue(config, signer),
-		all:             newLookup(),
-		reqResetCh:      make(chan *txpoolResetRequest),
-		reqPromoteCh:    make(chan *accountSet),
-		queueTxEventCh:  make(chan *types.Transaction),
-		reorgDoneCh:     make(chan chan struct{}),
-		reorgShutdownCh: make(chan struct{}),
-		initDoneCh:      make(chan struct{}),
+		config:            config,
+		chain:             chain,
+		chainconfig:       chain.Config(),
+		frameAdmission:    newFrameAdmission(),
+		frameRevalidation: newFrameAdmission(),
+		signer:            signer,
+		pending:           make(map[common.Address]*list),
+		queue:             newQueue(config, signer),
+		all:               newLookup(),
+		reqResetCh:        make(chan *txpoolResetRequest),
+		reqPromoteCh:      make(chan *accountSet),
+		queueTxEventCh:    make(chan *types.Transaction),
+		reorgDoneCh:       make(chan chan struct{}),
+		reorgShutdownCh:   make(chan struct{}),
+		initDoneCh:        make(chan struct{}),
 	}
 	pool.priced = newPricedList(pool.all)
 
@@ -808,7 +812,7 @@ func (pool *LegacyPool) addChecked(tx *types.Transaction, frames *frameBatch) (r
 	}
 	// If the transaction pool is full, discard underpriced transactions
 	// SYSCOIN BEGIN: Credit the displaced transaction when calculating required pool capacity.
-	projectedSlots := pool.all.Slots() + numSlots(tx) - dropSlots
+	projectedSlots := pool.all.Slots() + pool.frameRecheckSlots + numSlots(tx) - dropSlots
 	if old != nil {
 		// A successful replacement removes its predecessor, so only its net
 		// slot growth needs to evict another transaction.
@@ -1320,6 +1324,10 @@ func (pool *LegacyPool) queueTxEvent(tx *types.Transaction) {
 // requestPromoteExecutables instead.
 func (pool *LegacyPool) scheduleReorgLoop() {
 	defer pool.wg.Done()
+	// SYSCOIN: retry without rebroadcast or another head change. The existing
+	// scheduler serializes this work with resets and promotions.
+	retryFrames := time.NewTicker(time.Second)
+	defer retryFrames.Stop()
 
 	var (
 		curDone       chan struct{} // non-nil while runReorg is active
@@ -1375,6 +1383,14 @@ func (pool *LegacyPool) scheduleReorgLoop() {
 
 		case <-curDone:
 			curDone = nil
+
+		case <-retryFrames.C:
+			// Pending replacements send queueTxEvent while holding mu.
+			// Never block the receiving scheduler on that same mutex.
+			if pool.mu.TryRLock() {
+				launchNextRun = launchNextRun || len(pool.frameRechecks) != 0
+				pool.mu.RUnlock()
+			}
 
 		case <-pool.reorgShutdownCh:
 			// Wait for current run to finish.
@@ -1480,17 +1496,39 @@ func (pool *LegacyPool) runReorg(done chan struct{}, reset *txpoolResetRequest, 
 
 	dropBetweenReorgHistogram.Update(int64(pool.changesSinceReorg))
 	pool.changesSinceReorg = 0 // Reset change counter
+	// A replacement may be pending but still awaiting its first event. Carry
+	// that obligation through a busy reset instead of marking it announced.
+	for _, set := range events {
+		for _, tx := range set.Flatten() {
+			delete(previouslyPending, tx.Hash())
+		}
+	}
+	rechecks := pool.takeFrameRechecks(resetFrames, previouslyPending)
 	pool.mu.Unlock()
 
 	// SYSCOIN: reset has removed old authorizations from selection. Execute
-	// retained and reorged Frames through the same bounded path as new arrivals.
-	// Capacity failures evict candidates for rebroadcast instead of building
-	// an unbounded recheck backlog. Neither execution nor waiting holds mu.
-	if len(resetFrames) != 0 {
-		errs := make([]error, len(resetFrames))
-		frames := pool.approveFrames(resetFrames, errs)
+	// retained and reorged Frames with reserved capacity. Busy candidates stay
+	// bounded and nonselectable until a later exact-parent approval.
+	if len(rechecks) != 0 {
+		txs := make([]*types.Transaction, len(rechecks))
+		for i, check := range rechecks {
+			txs[i] = check.tx
+		}
+		errs := make([]error, len(txs))
+		frames := pool.approveFramesUsing(txs, errs, &pool.frameRevalidation)
 		pool.mu.Lock()
-		dirty := pool.addBatchLocked(resetFrames, errs, frames)
+		// All candidates remain reserved until insertion becomes atomic.
+		pool.frameRecheckSlots = 0
+		dirty := pool.addBatchLocked(txs, errs, frames)
+		pool.retainFrameRechecks(rechecks, errs)
+		if previouslyPending == nil {
+			previouslyPending = make(map[common.Hash]struct{})
+		}
+		for _, check := range rechecks {
+			if check.announced {
+				previouslyPending[check.tx.Hash()] = struct{}{}
+			}
+		}
 		promoted = append(promoted, pool.promoteExecutables(dirty.flatten())...)
 		pool.truncatePending()
 		pool.truncateQueue()
